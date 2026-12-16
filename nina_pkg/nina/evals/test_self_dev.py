@@ -24,6 +24,7 @@ if str(NINA_PKG) not in sys.path:
     sys.path.insert(0, str(NINA_PKG))
 
 from nina.config import NinaConfig  # noqa: E402
+from nina.kernel import _synthesize_from_tools  # noqa: E402
 from nina.tools import ToolContext, execute_tool  # noqa: E402
 from nina.vault import NinaVault  # noqa: E402
 
@@ -154,6 +155,36 @@ class TestSelfDev(unittest.TestCase):
         actions = [("run_command", {"command": "python3 -c 'import os; print(os.getcwd())'"})]
         res = run_self_dev_action("no_python_c", actions, [], expect_error_actions={0})
         self.assertTrue(res.ok, res.detail)
+
+
+def test_synthesize_from_tools_never_empty() -> None:
+    """Regression: empty model synthesis after tool calls must still produce
+    a real answer listing what was done (root cause of 'Completed.')."""
+    from nina.kernel import _synthesize_from_tools
+
+    trace = [
+        {"name": "fs_glob", "mode": "parallel_read", "ok": True, "duration_ms": 12},
+        {"name": "fs_read", "mode": "parallel_read", "ok": True, "duration_ms": 8},
+        {"name": "fs_patch", "mode": "serial_write", "ok": True, "duration_ms": 5},
+        {"name": "run_checks", "mode": "serial_write", "ok": False, "duration_ms": 900},
+    ]
+    out = _synthesize_from_tools(trace)
+    assert isinstance(out, str)
+    assert out != "Completed."
+    assert "Done" in out
+    assert "fs_glob (ok)" in out
+    assert "run_checks (FAILED)" in out
+
+
+def test_synthesize_from_tools_empty_trace() -> None:
+    """Empty tool trace yields an honest non-empty answer (not 'Completed.')."""
+    from nina.kernel import _synthesize_from_tools
+
+    out = _synthesize_from_tools([])
+    assert isinstance(out, str)
+    assert out != "Completed."
+    assert "Done" in out
+
 
 if __name__ == "__main__":
     unittest.main()

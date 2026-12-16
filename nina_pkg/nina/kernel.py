@@ -38,6 +38,42 @@ class AgentTurnResult:
     model: str
 
 
+def _synthesize_from_tools(tool_trace: list[dict[str, Any]]) -> str:
+    """Build a real answer from tool traces when the model returns empty synthesis.
+
+    Lists what was read/written and whether each call succeeded, so the user
+    never gets an empty "Completed." after tool execution.
+    """
+    lines: list[str] = []
+    read_count = 0
+    write_count = 0
+    for t in tool_trace:
+        name = t.get("name", "?")
+        ok = t.get("ok", False)
+        mode = t.get("mode", "")
+        if mode == "parallel_read" or name in {
+            "fs_read",
+            "fs_glob",
+            "fs_grep",
+            "fs_symbols",
+            "vault_query",
+            "web_search",
+            "web_fetch",
+            "github_inspect",
+        }:
+            read_count += 1
+        else:
+            write_count += 1
+        status = "ok" if ok else "FAILED"
+        lines.append(f"- {name} ({status})")
+    summary = [
+        f"Done — {read_count} read(s), {write_count} write(s).",
+        "",
+    ]
+    summary.extend(lines)
+    return "\n".join(summary)
+
+
 class NinaKernel:
     def __init__(
         self,
@@ -201,7 +237,10 @@ class NinaKernel:
                             continue
                     final_content = (res.get("content") or "").strip()
                     if not final_content:
-                        final_content = "Completed."
+                        if tool_trace:
+                            final_content = _synthesize_from_tools(tool_trace)
+                        else:
+                            final_content = "Completed."
                     break
 
                 # Execute tool calls (reads in parallel, writes serially) and loop again
