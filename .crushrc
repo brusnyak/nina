@@ -47,7 +47,8 @@ mcp add github --type http \
 # Filesystem MCP: read/write project files from Crush side.
 mcp add nina-fs --type stdio \
   --command npx \
-  --args -y @modelcontextprotocol/server-filesystem \
+  --args "-y" \
+  --args "@modelcontextprotocol/server-filesystem" \
   --args /Users/yegor/Developer/nina
 
 # --- Skills ------------------------------------------------------------------
