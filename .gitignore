@@ -1,27 +1,11 @@
-# Dependencies & JS/Node build outputs
+# Node & Vite build caches (keep Web UI source files tracked for Mac/Oracle VPS sync)
 node_modules/
 build/
 dist/
 coverage/
 .vite/
-
-# React & Web UI (excluded per repo focus on standalone Python Nina core)
-/src/App.tsx
-/src/main.tsx
-/src/index.css
-/src/types.ts
-/src/components/
-/src/assets/
-/src/server/
-/server.ts
-/index.html
-/vite.config.ts
-/tsconfig.json
-/package.json
 /package-lock.json
 /bun.lock
-/public/
-/metadata.json
 
 # Legacy duplicated workspace & local runtime data
 agent_workspace/

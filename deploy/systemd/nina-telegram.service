@@ -1,0 +1,18 @@
+[Unit]
+Description=Nina Telegram Bot Long-Poller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/nina
+Environment=NINA_HOME=/home/ubuntu/.nina
+Environment=NINA_WORKDIR=/home/ubuntu/nina
+# Restrict access by setting TELEGRAM_ALLOWED_CHAT_IDS in /home/ubuntu/.nina/.env
+ExecStart=/home/ubuntu/.nina/venv/bin/nina telegram
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

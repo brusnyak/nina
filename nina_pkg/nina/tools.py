@@ -1,10 +1,11 @@
 """Scoped self-development toolset with path confinement, pre-edit snapshots, verification, and rollback."""
 from __future__ import annotations
 
-import ipaddress
 import ast
+import ipaddress
 import json
 import os
+import py_compile
 import re
 import shlex
 import socket
@@ -18,7 +19,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import NinaConfig
+from .config import SECRET_ENV_KEYS, NinaConfig
 from .vault import NinaVault
 
 IGNORED_DIRS = {
@@ -408,6 +409,22 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "external_call",
+            "description": "Call an external local app, CLI, HTTP API, or MCP stdio server configured in ~/.nina/config.yaml (external_apps / mcp_servers). Use target='list' to inspect configured integrations.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Configured integration name, or 'list'."},
+                    "action": {"type": "string", "description": "MCP method ('tools/list' or tool name), HTTP path (e.g. '/status'), or CLI subcommand."},
+                    "args": {"type": "object", "description": "Optional JSON arguments object."},
+                },
+                "required": ["target"],
+            },
+        },
+    },
 ]
 
 
@@ -526,6 +543,16 @@ def tool_fs_symbols(ctx: ToolContext, path: str) -> dict[str, Any]:
     return {"path": str(full.relative_to(ctx.workdir.resolve())), "symbols": symbols}
 
 
+def _check_py_syntax(full: Path) -> dict[str, Any]:
+    if full.suffix != ".py":
+        return {}
+    try:
+        py_compile.compile(str(full), doraise=True)
+        return {"syntax_ok": True}
+    except py_compile.PyCompileError as err:
+        return {"syntax_ok": False, "syntax_error": str(err)[:400]}
+
+
 def tool_fs_write(ctx: ToolContext, path: str, content: str) -> dict[str, Any]:
     full = resolve_safe_path(ctx.workdir, path)
     ctx.snapshot_before_write(full)
@@ -535,7 +562,9 @@ def tool_fs_write(ctx: ToolContext, path: str, content: str) -> dict[str, Any]:
     if rel not in ctx.mutated_files:
         ctx.mutated_files.append(rel)
     ctx.verified = False
-    return {"path": rel, "bytes": len(content.encode("utf-8")), "snapshotted": True}
+    out: dict[str, Any] = {"path": rel, "bytes": len(content.encode("utf-8")), "snapshotted": True}
+    out.update(_check_py_syntax(full))
+    return out
 
 
 def tool_fs_patch(ctx: ToolContext, path: str, old_text: str, new_text: str) -> dict[str, Any]:
@@ -555,20 +584,32 @@ def tool_fs_patch(ctx: ToolContext, path: str, old_text: str, new_text: str) -> 
     if rel not in ctx.mutated_files:
         ctx.mutated_files.append(rel)
     ctx.verified = False
-    return {"path": rel, "replaced": True, "snapshotted": True}
+    out: dict[str, Any] = {"path": rel, "replaced": True, "snapshotted": True}
+    out.update(_check_py_syntax(full))
+    return out
+
+
+def _sanitized_subprocess_env() -> dict[str, str]:
+    """Return process environment with known API secrets scrubbed."""
+    return {k: v for k, v in os.environ.items() if k not in SECRET_ENV_KEYS}
 
 
 def run_repo_checks(workdir: Path, include_tests: bool = True) -> dict[str, Any]:
     base = workdir.resolve()
     pkg_dir = base / "nina_pkg" if (base / "nina_pkg").is_dir() else base
+    safe_env = _sanitized_subprocess_env()
 
-    compile_proc = subprocess.run(
-        [sys.executable, "-m", "compileall", "-q", str(pkg_dir)],
-        cwd=str(base),
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
+    try:
+        compile_proc = subprocess.run(
+            [sys.executable, "-m", "compileall", "-q", str(pkg_dir)],
+            cwd=str(base),
+            env=safe_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "stage": "compileall", "stdout": "", "stderr": "compileall timed out after 20s."}
     if compile_proc.returncode != 0:
         return {
             "ok": False,
@@ -579,22 +620,27 @@ def run_repo_checks(workdir: Path, include_tests: bool = True) -> dict[str, Any]
 
     tests_dir = pkg_dir / "tests"
     if include_tests and tests_dir.is_dir():
-        test_proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", str(tests_dir)],
-            cwd=str(pkg_dir),
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        # Fallback to unittest if pytest is not installed in this Python environment
-        if test_proc.returncode != 0 and "No module named pytest" in (test_proc.stderr or ""):
+        try:
             test_proc = subprocess.run(
-                [sys.executable, "-m", "unittest", "discover", "-s", str(tests_dir)],
+                [sys.executable, "-m", "pytest", "-q", str(tests_dir)],
                 cwd=str(pkg_dir),
+                env=safe_env,
                 capture_output=True,
                 text=True,
                 timeout=45,
             )
+            # Fallback to unittest if pytest is not installed in this Python environment
+            if test_proc.returncode != 0 and "No module named pytest" in (test_proc.stderr or ""):
+                test_proc = subprocess.run(
+                    [sys.executable, "-m", "unittest", "discover", "-s", str(tests_dir)],
+                    cwd=str(pkg_dir),
+                    env=safe_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "stage": "tests", "returncode": 124, "stdout": "", "stderr": "Test suite timed out after 45s."}
         return {
             "ok": test_proc.returncode == 0,
             "stage": "tests",
@@ -666,13 +712,19 @@ def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
     if exe in {"python", "python3"}:
         argv[0] = sys.executable
 
-    proc = subprocess.run(
-        argv,
-        cwd=str(ctx.workdir.resolve()),
-        capture_output=True,
-        text=True,
-        timeout=25,
-    )
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(ctx.workdir.resolve()),
+            env=_sanitized_subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+    except FileNotFoundError:
+        return {"error": f"Command `{exe}` is not installed on PATH in this environment."}
+    except subprocess.TimeoutExpired:
+        return {"error": f"Command `{exe}` timed out after 25s."}
     return {
         "returncode": proc.returncode,
         "stdout": proc.stdout[-2500:],
@@ -726,6 +778,23 @@ def tool_git_commit(ctx: ToolContext, branch_name: str, message: str) -> dict[st
         return {
             "error": f"Refusing to commit to protected branch '{branch}'. "
             f"Use a feature branch (e.g. 'feature/...' or 'fix/...').",
+        }
+
+    # Single active feature branch constraint: avoid parallel unmerged self-dev branches.
+    br_proc = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/feature/", "refs/heads/fix/"],
+        cwd=str(base),
+        env=_sanitized_subprocess_env(),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    existing_branches = [b.strip() for b in (br_proc.stdout or "").splitlines() if b.strip()]
+    other_active = [b for b in existing_branches if b != branch]
+    if other_active:
+        return {
+            "error": f"Single active feature branch policy: branch '{other_active[0]}' already exists. "
+            "Merge or remove it before creating another self-dev branch."
         }
 
     # Create or switch to the target branch (allowed even when starting on main).
@@ -820,8 +889,11 @@ def tool_github_inspect(repo: str, mode: str = "summary", path: str = "") -> dic
         url = f"https://api.github.com/repos/{repo}"
 
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=10.0) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as err:
+        return {"error": f"GitHub inspect failed for {repo}: {err}"}
     if isinstance(data, dict) and mode == "summary":
         return {
             "full_name": data.get("full_name"),
@@ -1062,6 +1134,178 @@ def tool_web_search(query: str, max_results: int = 5) -> dict[str, Any]:
     return {"query": clean_q, "results": results[:limit]}
 
 
+def _configured_external_targets(cfg: NinaConfig) -> dict[str, dict[str, Any]]:
+    targets: dict[str, dict[str, Any]] = {}
+    extra = cfg.extra if isinstance(cfg.extra, dict) else {}
+    for section in ("mcp_servers", "external_apps", "local_apps"):
+        block = extra.get(section)
+        if isinstance(block, dict):
+            for name, spec in block.items():
+                if isinstance(spec, dict):
+                    merged = dict(spec)
+                    merged.setdefault("transport", "mcp_stdio" if section == "mcp_servers" else "http")
+                    targets[str(name)] = merged
+    return targets
+
+
+def _mcp_stdio_call(spec: dict[str, Any], action: str, args: dict[str, Any]) -> dict[str, Any]:
+    cmd = str(spec.get("command") or "").strip()
+    if not cmd:
+        return {"error": "MCP server config missing 'command'."}
+    raw_args = spec.get("args")
+    argv = [cmd] + ([str(a) for a in raw_args] if isinstance(raw_args, list) else [])
+
+    init_req = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "nina-agent", "version": "0.3.0"},
+            },
+        }
+    )
+    init_notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    act = (action or "tools/list").strip()
+    if act == "tools/list":
+        call_req = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    else:
+        call_req = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": act, "arguments": args or {}},
+            }
+        )
+    stdin_data = f"{init_req}\n{init_notif}\n{call_req}\n"
+
+    try:
+        proc = subprocess.run(
+            argv,
+            input=stdin_data,
+            env=_sanitized_subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except FileNotFoundError:
+        return {"error": f"MCP command `{cmd}` not found on PATH."}
+    except subprocess.TimeoutExpired:
+        return {"error": f"MCP stdio server `{cmd}` timed out after 20s."}
+    responses: list[dict[str, Any]] = []
+    for line in (proc.stdout or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                responses.append(parsed)
+        except json.JSONDecodeError:
+            continue
+    for msg in reversed(responses):
+        if msg.get("id") == 2:
+            if "error" in msg:
+                return {"error": str(msg["error"])}
+            return {"result": msg.get("result")}
+    return {
+        "error": "No JSON-RPC response id=2 from MCP server.",
+        "returncode": proc.returncode,
+        "stderr": (proc.stderr or "")[-600:],
+    }
+
+
+def tool_external_call(ctx: ToolContext, target: str, action: str = "", args: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Call a user-configured external MCP server, local HTTP API, or CLI app."""
+    targets = _configured_external_targets(ctx.cfg)
+    clean_target = target.strip()
+    if clean_target in {"", "list"}:
+        return {
+            "configured": [
+                {"name": k, "transport": v.get("transport"), "description": v.get("description", "")}
+                for k, v in sorted(targets.items())
+            ]
+        }
+
+    spec = targets.get(clean_target)
+    if not spec:
+        return {
+            "error": f"External target '{clean_target}' is not configured in ~/.nina/config.yaml.",
+            "available": sorted(targets.keys()),
+        }
+
+    transport = str(spec.get("transport") or "http").lower()
+    payload_args = args or {}
+
+    if transport == "mcp_stdio":
+        return _mcp_stdio_call(spec, action, payload_args)
+
+    if transport == "http":
+        base_url = str(spec.get("url") or "").strip().rstrip("/")
+        if not base_url:
+            return {"error": f"Target '{clean_target}' missing 'url'."}
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in {"http", "https"}:
+            return {"error": "Only http/https local URLs are allowed."}
+        path_part = ("/" + action.lstrip("/")) if action.strip() else ""
+        full_url = f"{base_url}{path_part}"
+        method = str(spec.get("method") or ("POST" if payload_args else "GET")).upper()
+        headers = {"Accept": "application/json", "User-Agent": "nina-external-client/0.3"}
+        data = None
+        if method in {"POST", "PUT", "PATCH"}:
+            data = json.dumps(payload_args).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(full_url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                raw = resp.read(200_000).decode("utf-8", errors="replace")
+        except Exception as err:
+            return {"error": f"HTTP external_call failed for '{clean_target}' ({full_url}): {err}"}
+        try:
+            return {"status": "ok", "url": full_url, "data": json.loads(raw)}
+        except json.JSONDecodeError:
+            return {"status": "ok", "url": full_url, "text": raw[:4000]}
+
+    if transport == "cli":
+        cmd = str(spec.get("command") or "").strip()
+        if not cmd:
+            return {"error": f"Target '{clean_target}' missing 'command'."}
+        argv = [cmd]
+        if isinstance(spec.get("args"), list):
+            argv.extend(str(a) for a in spec["args"])
+        if action.strip():
+            argv.extend(shlex.split(action.strip()))
+        for k, v in payload_args.items():
+            argv.append(f"--{k}")
+            argv.append(str(v))
+        for tok in argv:
+            if any(ch in tok for ch in "|&;<>$()`\\"):
+                return {"error": f"Unsafe character in argument {tok!r}."}
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(ctx.workdir.resolve()),
+                env=_sanitized_subprocess_env(),
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+        except FileNotFoundError:
+            return {"error": f"External CLI command `{cmd}` not found on PATH."}
+        except subprocess.TimeoutExpired:
+            return {"error": f"External CLI command `{cmd}` timed out after 25s."}
+        return {
+            "returncode": proc.returncode,
+            "stdout": proc.stdout[-3000:],
+            "stderr": proc.stderr[-1500:],
+        }
+
+    return {"error": f"Unsupported external_call transport: {transport}"}
+
+
 def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     started = time.perf_counter()
     try:
@@ -1148,26 +1392,38 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
             else:
                 out = {"status": "skipped_duplicate"}
         elif name == "github_inspect":
-            out = tool_github_inspect(
-                str(args.get("repo", "")),
-                str(args.get("mode", "summary")),
-                str(args.get("path", "")),
-            )
+            if os.environ.get("NINA_NO_NET") == "1":
+                out = {"error": "Network access disabled (NINA_NO_NET=1)."}
+            else:
+                out = tool_github_inspect(
+                    str(args.get("repo", "")),
+                    str(args.get("mode", "summary")),
+                    str(args.get("path", "")),
+                )
         elif name == "github_ingest_issues":
-            out = tool_github_ingest_issues(
-                str(args.get("repo", "")),
-                int(args.get("limit", 5) or 5),
-            )
+            if os.environ.get("NINA_NO_NET") == "1":
+                out = {"error": "Network access disabled (NINA_NO_NET=1)."}
+            else:
+                out = tool_github_ingest_issues(
+                    str(args.get("repo", "")),
+                    int(args.get("limit", 5) or 5),
+                )
         elif name == "web_search":
-            out = tool_web_search(
-                str(args.get("query", "")),
-                int(args.get("max_results", 5) or 5),
-            )
+            if os.environ.get("NINA_NO_NET") == "1":
+                out = {"error": "Network access disabled (NINA_NO_NET=1)."}
+            else:
+                out = tool_web_search(
+                    str(args.get("query", "")),
+                    int(args.get("max_results", 5) or 5),
+                )
         elif name == "web_fetch":
-            out = tool_web_fetch(
-                str(args.get("url", "")),
-                int(args.get("max_chars", 6000) or 6000),
-            )
+            if os.environ.get("NINA_NO_NET") == "1":
+                out = {"error": "Network access disabled (NINA_NO_NET=1)."}
+            else:
+                out = tool_web_fetch(
+                    str(args.get("url", "")),
+                    int(args.get("max_chars", 6000) or 6000),
+                )
         elif name == "delegate_org_tickets":
             if ctx.org_runner is None:
                 out = {"error": "Elastic Org runner is not configured in this context."}
@@ -1176,6 +1432,13 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
                 run = ctx.org_runner(str(args.get("goal", "")), specs, ctx)
                 ctx.org_run = run
                 out = run
+        elif name == "external_call":
+            out = tool_external_call(
+                ctx,
+                target=str(args.get("target", "")),
+                action=str(args.get("action", "")),
+                args=args.get("args") if isinstance(args.get("args"), dict) else {},
+            )
         else:
             out = {"error": f"Unknown tool: {name}"}
     except Exception as err:

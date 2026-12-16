@@ -21,93 +21,84 @@ provider=nim · model=auto (chat-filtered) · facts=1 · rules=4 · /help
 | **Verified self-development** | Path-confined reads/patches/writes, allowlisted commands (`python3`, `pytest`, `git`, `pip`), mandatory `compileall` + unit-test verification, snapshot + automatic rollback on failure. **Git commit-to-feature-branch** (`git_commit` tool, never `main`/`master`, never pushes). |
 | **Code intelligence** | `fs_symbols` AST-based symbol index (functions, classes, methods with line numbers) for precise code navigation instead of grep-only edits. |
 | **Issue → task pipeline** | `github_ingest_issues` fetches open GitHub issues and shapes them into Elastic Budgeted Org ticket specs for `delegate_org_tickets`, so nina can pick up real issues and self-dev them. |
-| **Proactive EVI daemon** | Computes Expected Value of Information across local repo checks and GitHub releases/commits; optionally dispatches alerts to Telegram. |
-| **Self-update** | `nina update` pulls via `git pull --ff-only` or a signed zipball, syntax-verifies (`compileall`) before overwriting, and never touches your secrets. |
+| **Skills loader (`SKILL.md`)** | Auto-discovers `nina/skills/*/SKILL.md` bundles into the Vault (including `security_audit` and `ai-session-audit`) and injects matched procedures directly into the system prompt. |
+| **External app client (`external_call`)** | Calls user-configured stdio MCP servers, local HTTP APIs, and CLI apps from `~/.nina/config.yaml` (`mcp_servers` / `external_apps`) without exposing Nina as an open server. |
+| **Proactive EVI daemon & Telegram** | Computes Expected Value of Information across local checks, GitHub, and web topics; dispatches alerts with inline action buttons (`Run Pulse`, `Acknowledge`), chat allowlists (`TELEGRAM_ALLOWED_CHAT_IDS`), and slash commands. |
+| **Custom Web Workspace UI** | Optional lightweight React + Express server (`server.ts`, port `3000`) backed directly by `python3 -m nina.bridge` for Overview, Agent Console, Vault & Skills, EVI Pulse, and Diagnostics. |
+| **Self-update** | `nina update` upgrades cleanly via `pipx` from PyPI or `sync.update_source` and checks `nina --help` after updating. |
 
 ## Personality
 
-Nina speaks like an engineer to an engineer: terse, direct, no filler. A one-line question gets a one-line answer. Finished work gets a short report of what changed, what's verified, and what's left — never a replay of the process. No "Great question," no restating the request, no narrating tool calls you can see. Plain claims over adjectives; when unsure, she says so plainly.
+Nina speaks like an engineer to an engineer: terse, direct, no filler. A one-line question gets a one-line answer. Finished work gets a short report of what changed, what's verified, and what's left — never a replay of the process. Plain claims over adjectives; when unsure, she says so plainly.
 
-## Install
+## Install & Local Sync (macOS / Oracle Linux VPS)
 
-### Recommended — pipx (isolated, one command)
-
-```bash
-pipx install "git+https://github.com/brusnyak/nina.git"
-nina setup          # pick provider, paste API key -> ~/.nina/.env
-nina doctor         # verify provider, key, self-checks
-nina                # start interactive CLI
-```
-
-### Alternative — uv
-
-```bash
-uv tool install "git+https://github.com/brusnyak/nina.git"
-nina setup && nina doctor && nina
-```
-
-### Alternative — install.sh (from a local clone)
+### From a local clone (recommended for Mac dev & Oracle VPS)
 
 ```bash
 git clone https://github.com/brusnyak/nina.git
 cd nina
-bash install.sh
+bash install.sh     # detects ./nina_pkg, creates ~/.nina/venv, links ~/.local/bin/nina
+nina setup          # pick provider, paste API key -> ~/.nina/.env (chmod 600)
+nina doctor         # verify provider, live chat ping, full unit test suite, GitHub, Telegram
+nina                # start interactive CLI
 ```
 
-**What `install.sh` does:** validates Python 3.11+, creates an isolated venv at `~/.nina/venv`, installs `nina-agent[tui]`, and symlinks `~/.local/bin/nina`. No `curl | bash` of remote code by default.
-
-> ⚠️ The README's older `npx`/`npm` launcher and remote `curl -fsSL ... \| bash install.sh` options reference a `npm/` layout that does not ship in the published `nina-agent` package. Use pipx or `uv tool install` instead.
-
-## First run
+### Alternatives (`pipx`, `uv`, or Node launcher)
 
 ```bash
-# 1. Configure provider + API key (key stored in ~/.nina/.env, chmod 600)
-nina setup
+pipx install -e "./nina_pkg[all]"
+# or: uv tool install -e "./nina_pkg[all]"
+# or: node npm/bin/nina.mjs doctor
+```
 
-# 2. Verify provider discovery, live chat ping, and Python self-checks
+## Running Commands & Services
+
+```bash
+# CLI diagnostics & live NVIDIA NIM verification
 nina doctor
-
-# 3. Run unit tests + live tool-calling smoke test
 nina test --live
 
-# 4. Run a proactive EVI watcher sweep, or the continuous daemon
+# Non-interactive task or interactive REPL
+export NINA_WORKDIR=/path/to/your/project
+nina -p "Run security audit and summarize findings"
+nina
+
+# Human-approved merge gate for a verified self-dev branch
+nina approve-merge feature/my-change
+
+# Proactive EVI watcher sweep or continuous daemon
 nina pulse
 nina daemon --interval 300
 
-# 5. Start the interactive REPL
-nina
+# Standalone Telegram bot bridge (set TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_IDS)
+nina telegram
 ```
 
-## Working against a project (not your home dir)
+### Custom Web Workspace UI (Port 3000)
 
 ```bash
-export NINA_WORKDIR=/path/to/your/project
-nina --workdir /path/to/your/project
+npm install
+npm run dev         # dev mode (Vite + Express on http://localhost:3000)
+# For Oracle VPS production:
+npm run build && NODE_ENV=production npm start
 ```
 
-`nina doctor` scopes `compileall` + `pytest` to the Nina package directory — it never scans your whole home tree.
+Service templates for macOS (`launchd` under `deploy/launchd/`) and Oracle Linux / Ubuntu (`systemd` under `deploy/systemd/`), plus `deploy/config.example.yaml` for connecting local MCP/HTTP/CLI apps via `external_call`, are included in `deploy/`.
 
 ## Security
 
-**Threat model:** Nina is a single-tenant personal agent. The only real security boundary is the OS (user account / container / sandbox). In-process heuristics (allowlists, approval gate, secret redaction) prevent accidents, not determined attackers. If you feed Nina untrusted web content or inbound messages, run her under whole-process isolation (Docker / OpenShell / container), not the default local backend.
+**Threat model:** Nina is a single-tenant personal agent. In-process confinement (path confinement, command allowlist, `NINA_NO_NET=1` offline toggle, secret env scrubbing from subprocesses, single-feature-branch commits, human `approve-merge` gate, secret redaction) prevents accidents; run under an OS-level sandbox (`sandbox-exec`, `bwrap`, or container) if processing untrusted inputs.
 
-**Before you paste an API key:**
+**Secrets resolution precedence:** shell env `>` `~/.nina/.env` `>` workspace `.env`. `.env` and `.env.*` (except `.env.example`) are blocked from Nina's file/command tools and excluded from git (`.gitignore`).
 
-1. Use a key you can rotate/revoke — don't use a primary account key if avoidable.
-2. `nina setup` writes it to `~/.nina/.env` with mode `0o600`. Verify after setup: `ls -la ~/.nina/.env`.
-3. `doctor` masks all known secret env keys (`NVIDIA_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `TELEGRAM_BOT_TOKEN`, `GITHUB_TOKEN`, …) in error output.
-4. `run_command` allowlists only `python3`, `pytest`, `git`, `pip`; blocks `-c`, shell metacharacters, destructive git subcommands, and `pip install`. `pip` is read-only (`list`/`show`/`check`).
-5. `web_fetch` blocks localhost/private IP resolution, including on HTTP redirects (SSRF guard).
-6. `update` rejects zipball members that escape the staging directory (zip-slip guard) and syntax-verifies before overwriting.
-
-**Secrets resolution precedence:** shell env `>` `~/.nina/.env` `>` workspace `.env`. `.env` and `.env.*` are never readable through Nina's file tools and are excluded from git (`.gitignore`).
-
-```
+```bash
 # ~/.nina/.env (chmod 600, never committed)
 NVIDIA_API_KEY=...
 GEMINI_API_KEY=...
 OPENROUTER_API_KEY=...
 TELEGRAM_BOT_TOKEN=...
+TELEGRAM_ALLOWED_CHAT_IDS=123456789
 ```
 
 ## Documentation
@@ -116,32 +107,15 @@ TELEGRAM_BOT_TOKEN=...
 - `docs/architecture/system.md` — system architecture, tool categories, security boundaries, data flow
 - `docs/personality/jarvis.md` — Jarvis vs Ultron vs Friday, vault rules, system prompt persona
 - `docs/self-dev/safety.md` — self-development safety constraints, breakout hardening, evals
-- `docs/shipable/checklist.md` — shipable-without-babysitting checklist, reliability definition, observability
-- `nina_CLI_SCOPE.md` — CLI fix scope & plan (historical)
+- `docs/shipable/checklist.md` — reliability contract, current coverage, and remaining gaps
 
-## Working with nina
+## Verification
 
 ```bash
-export NINA_WORKDIR=/path/to/your/project
-nina --workdir /path/to/your/project
+PYTHONPATH=nina_pkg python3 -m unittest discover -s nina_pkg/tests -v
+PYTHONPATH=nina_pkg python3 -m unittest discover -s nina_pkg/nina/evals -v
+node --test npm/test/nina.test.mjs
 ```
-
-Give nina tasks via `nina chat` (interactive) or `nina -p "<prompt>"` (non-interactive). She will read, patch, run `compileall`+`pytest`, roll back on red, and commit to a feature branch (never `main`, never push). You review via `git diff`/`git log` and merge when ready.
-
-### Self-development (nina developing nina)
-
-Set `NINA_WORKDIR` to nina's own repo and give her tasks like:
-
-- "Add unit tests for `fs_symbols` in `nina_pkg/tests/test_tools_and_kernel.py`, run checks, commit to `feature/nina-tests`."
-- "Fix the post-tool synthesis in `kernel.py` so it never returns 'Completed.', verify, commit to `feature/kernel-fix`."
-
-Constraints: read-first, exact-match patch, compileall+pytest gate, auto-rollback on red, single feature branch, never `main`, never push. Human approval required to merge to `main`.
-
-## Contributing
-
-- Security reports: please open privately via GitHub Security Advisories, not public issues.
-- All dependencies in `pyproject.toml` are exact-pinned (no ranges) to avoid supply-chain surprises.
-- Run `pytest nina_pkg/tests/` before submitting changes.
 
 ## License
 

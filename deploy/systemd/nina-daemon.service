@@ -1,0 +1,17 @@
+[Unit]
+Description=Nina Proactive EVI Watcher Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/nina
+Environment=NINA_HOME=/home/ubuntu/.nina
+Environment=NINA_WORKDIR=/home/ubuntu/nina
+ExecStart=/home/ubuntu/.nina/venv/bin/nina daemon --interval 300
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from .config import get_api_key_for_provider, load_config, save_config
 from .daemon import run_pulse_sweep
 from .kernel import NinaKernel
 from .providers import chat_completion, discover_models, resolve_model
+from .telegram_bridge import TelegramBotBridge
 from .tools import run_repo_checks
 from .vault import NinaVault
 
@@ -82,6 +84,19 @@ def main(argv: list[str] | None = None) -> int:
     clear_p = sub.add_parser("clear-session")
     clear_p.add_argument("--session", default="studio_terminal")
 
+    msg_p = sub.add_parser("session-messages")
+    msg_p.add_argument("--session", default="studio_main")
+    msg_p.add_argument("--limit", type=int, default=30)
+
+    prop_p = sub.add_parser("resolve-proposal")
+    prop_p.add_argument("--id", required=True)
+    prop_p.add_argument("--decision", choices=["approved", "rejected"], required=True)
+
+    watch_p = sub.add_parser("toggle-watcher")
+    watch_p.add_argument("--id", required=True)
+
+    sub.add_parser("vault-details")
+    sub.add_parser("telegram-status")
     sub.add_parser("state")
 
     args = parser.parse_args(argv)
@@ -127,6 +142,78 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": True, "session": args.session}))
         return 0
 
+    if args.action == "session-messages":
+        vault = NinaVault()
+        limit = max(1, min(100, int(args.limit)))
+        msgs = vault.get_recent_messages(args.session, limit=limit)
+        print(json.dumps({"session": args.session, "messages": msgs}))
+        return 0
+
+    if args.action == "resolve-proposal":
+        vault = NinaVault()
+        out = vault.resolve_proposal(args.id, args.decision)
+        if not out:
+            print(json.dumps({"ok": False, "error": "Proposal not found"}))
+            return 1
+        print(json.dumps({"ok": True, **out}))
+        return 0
+
+    if args.action == "toggle-watcher":
+        vault = NinaVault()
+        updated = vault.toggle_watcher(args.id)
+        if not updated:
+            print(json.dumps({"ok": False, "error": "Watcher not found"}))
+            return 1
+        print(json.dumps({"ok": True, "watcher": updated}))
+        return 0
+
+    if args.action == "vault-details":
+        vault = NinaVault()
+        with vault._connect() as conn:
+            skills = [dict(r) for r in conn.execute("SELECT id, name, description, usage_count, verification_assertion, created_at FROM skills ORDER BY usage_count DESC").fetchall()]
+            episodes = [dict(r) for r in conn.execute("SELECT id, goal, surface, voc_tier, voc_score, steps_count, verified, summary, tokens_used, timestamp FROM episodes ORDER BY timestamp DESC LIMIT 25").fetchall()]
+        print(
+            json.dumps(
+                {
+                    "facts": vault.query_active("", limit=25),
+                    "rules": vault.get_active_rules(),
+                    "skills": skills,
+                    "episodes": episodes,
+                    "org_runs": vault.list_org_runs(limit=10),
+                    "proposals": vault.list_proposals(),
+                }
+            )
+        )
+        return 0
+
+    if args.action == "telegram-status":
+        load_config()
+        vault = NinaVault()
+        token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        chat_id_set = bool(
+            os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+            or (vault.get_setting("telegram_owner_chat_id") or "").strip()
+        )
+        if not token:
+            print(json.dumps({"configured": False, "chat_id_set": chat_id_set}))
+            return 0
+        try:
+            me = TelegramBotBridge(token).get_me()
+            print(
+                json.dumps(
+                    {
+                        "configured": True,
+                        "ok": True,
+                        "username": me.get("username"),
+                        "first_name": me.get("first_name"),
+                        "chat_id_set": chat_id_set,
+                    }
+                )
+            )
+        except Exception as err:
+            print(json.dumps({"configured": True, "ok": False, "error": str(err), "chat_id_set": chat_id_set}))
+        return 0
+
     if args.action == "state":
         cfg = load_config()
         vault = NinaVault()
@@ -134,8 +221,13 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "provider": cfg.provider,
+                    "model": cfg.model or "auto",
+                    "workdir": str(cfg.resolved_workdir()),
+                    "evi_threshold": cfg.evi_threshold,
                     "has_nvidia_key": bool(get_api_key_for_provider("nim")),
                     "has_gemini_key": bool(get_api_key_for_provider("gemini")),
+                    "has_openrouter_key": bool(get_api_key_for_provider("openrouter")),
+                    "has_telegram_token": bool(os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()),
                     "stats": vault.stats(),
                     "watchers": vault.list_watchers(),
                     "evi_logs": vault.list_evi_logs(limit=15),
@@ -147,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "turn":
+        from .config import mask_secrets
+
         cfg = load_config()
         if args.provider in {"nim", "gemini", "openrouter", "openai_compatible"}:
             cfg.provider = args.provider
@@ -157,6 +251,9 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             print(json.dumps({"aborted": True}))
             return 130
+        except Exception as err:
+            print(json.dumps({"error": mask_secrets(str(err))}))
+            return 1
         new_proposals = [
             p for p in vault.list_proposals(status="pending") if p.get("id") in set(res.proposed_ids)
         ]

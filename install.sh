@@ -95,7 +95,11 @@ install_nina() {
     "$VENV_PY" -m pip install --upgrade --quiet "$spec"
 }
 
-if [ "$CHANNEL" = stable ]; then
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -d "$SCRIPT_DIR/nina_pkg" ]; then
+    log "Installing local Nina package from $SCRIPT_DIR/nina_pkg..."
+    "$VENV_PY" -m pip install --upgrade --quiet -e "$SCRIPT_DIR/nina_pkg[tui]"
+elif [ "$CHANNEL" = stable ]; then
     install_nina "nina-agent[tui]"
 else
     install_nina "git+${REPO_URL}@main#egg=nina-agent[tui]"

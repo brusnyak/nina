@@ -1,0 +1,32 @@
+# Example ~/.nina/config.yaml for local Mac / Oracle VPS deployment
+# API keys belong in ~/.nina/.env (chmod 600), NEVER in this file.
+model:
+  provider: "nim"
+  default: ""
+  base_url: "https://integrate.api.nvidia.com/v1"
+org:
+  default_budget: 12000
+sync:
+  server_url: "http://localhost:3000"
+  update_source: ""
+workdir: "/path/to/your/nina-repo"
+evi_threshold: 0.45
+max_steps: 10
+
+# Optional client-only integrations called via `external_call`:
+mcp_servers:
+  mac_vision:
+    command: "python3"
+    args: ["-m", "vision_app.mcp_server"]
+    description: "Local macOS vision app exposed over stdio MCP"
+
+external_apps:
+  vision_api:
+    transport: "http"
+    url: "http://127.0.0.1:8765"
+    description: "Local vision HTTP API"
+  mac_cli_helper:
+    transport: "cli"
+    command: "vision-ctl"
+    args: []
+    description: "Local CLI control helper"

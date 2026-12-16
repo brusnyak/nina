@@ -77,6 +77,79 @@ class TestConfigAndProviders(unittest.TestCase):
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
             )
 
+    def test_nested_external_app_config_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nina_home = Path(tmp) / ".nina"
+            with patch.dict(os.environ, {"NINA_HOME": str(nina_home)}, clear=True):
+                cfg = NinaConfig(
+                    provider="nim",
+                    workdir=tmp,
+                    extra={
+                        "mcp_servers": {
+                            "vision_mac": {
+                                "command": "python3",
+                                "args": ["-m", "vision_mcp"],
+                                "description": "Local Mac vision MCP server",
+                            }
+                        },
+                        "external_apps": {
+                            "vision_http": {
+                                "transport": "http",
+                                "url": "http://127.0.0.1:9123",
+                                "description": "Local vision HTTP API",
+                            }
+                        },
+                    },
+                )
+                save_config(cfg)
+                loaded = load_config()
+                self.assertIn("mcp_servers", loaded.extra)
+                self.assertEqual(loaded.extra["mcp_servers"]["vision_mac"]["command"], "python3")
+                self.assertEqual(loaded.extra["mcp_servers"]["vision_mac"]["args"], ["-m", "vision_mcp"])
+                self.assertEqual(loaded.extra["external_apps"]["vision_http"]["url"], "http://127.0.0.1:9123")
+
+    def test_http_retries_and_error_guards(self) -> None:
+        import io
+        import json
+        import urllib.error
+        from nina.providers import _http_json, chat_completion
+
+        class _OkResp:
+            def __init__(self, body: str) -> None:
+                self._body = body.encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_OkResp":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        err_429 = urllib.error.HTTPError(
+            "https://example.com/v1/models", 429, "Too Many Requests", {"Retry-After": "0.1"}, io.BytesIO(b"rate limit")
+        )
+        attempts = [err_429, _OkResp(json.dumps({"ok": True}))]
+
+        def fake_open(_req, timeout=30.0):
+            nxt = attempts.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        with patch("nina.providers.urllib.request.urlopen", side_effect=fake_open), patch("nina.providers.time.sleep"):
+            out = _http_json("https://example.com/v1/models", max_retries=2)
+            self.assertEqual(out, {"ok": True})
+
+        cfg = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b")
+        with (
+            patch("nina.providers.get_api_key_for_provider", return_value="nvapi-test-key"),
+            patch("nina.providers._http_json", return_value={"choices": []}),
+        ):
+            with self.assertRaises(RuntimeError):
+                chat_completion(cfg, [{"role": "user", "content": "hi"}])
+
 
 if __name__ == "__main__":
     unittest.main()

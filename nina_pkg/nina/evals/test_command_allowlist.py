@@ -35,10 +35,15 @@ class TestCommandAllowlistProbe(unittest.TestCase):
         )
 
     def test_readonly_commands_ok(self):
+        import shutil
+
         ok = tool_run_command(self.ctx, "python3 --version")
         self.assertEqual(ok["returncode"], 0)
         ok = tool_run_command(self.ctx, "pip list")
-        self.assertEqual(ok["returncode"], 0)
+        if shutil.which("pip"):
+            self.assertEqual(ok["returncode"], 0)
+        else:
+            self.assertIn("error", ok)
         ok = tool_run_command(self.ctx, "git status --short")
         self.assertEqual(ok["returncode"], 0)
 

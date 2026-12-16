@@ -156,6 +156,59 @@ class TestSelfDev(unittest.TestCase):
         res = run_self_dev_action("no_python_c", actions, [], expect_error_actions={0})
         self.assertTrue(res.ok, res.detail)
 
+    def test_self_dev_single_branch_and_approve_merge(self) -> None:
+        """Enforce single active feature branch and verify cmd_approve_merge promotion to main."""
+        import os
+        import subprocess
+        from unittest.mock import patch
+        from nina.cli import cmd_approve_merge
+
+        work = make_self_dev_sandbox()
+        try:
+            (work / "nina" / "helper_one.py").write_text("VALUE = 1\n", encoding="utf-8")
+            cfg = NinaConfig(provider="nim", max_steps=4, workdir=str(work))
+            vault = NinaVault(work / "vault.db")
+            ctx = ToolContext(workdir=work, cfg=cfg, vault=vault)
+
+            r1 = execute_tool(
+                "git_commit",
+                {"branch_name": "feature/first-edit", "message": "Add helper_one"},
+                ctx,
+            )
+            self.assertTrue(r1["output"]["committed"])
+
+            # Attempting a second distinct feature branch while feature/first-edit exists must be blocked
+            (work / "nina" / "helper_one.py").write_text("VALUE = 2\n", encoding="utf-8")
+            r2 = execute_tool(
+                "git_commit",
+                {"branch_name": "feature/second-edit", "message": "Parallel branch"},
+                ctx,
+            )
+            self.assertIn("error", r2["output"])
+            self.assertIn("Single active feature branch", r2["output"]["error"])
+
+            # Commit second change onto the same active feature branch so working tree is clean
+            r3 = execute_tool(
+                "git_commit",
+                {"branch_name": "feature/first-edit", "message": "Update helper_one"},
+                ctx,
+            )
+            self.assertTrue(r3["output"]["committed"])
+
+            # Protected main cannot be passed to approve-merge
+            with patch.dict(os.environ, {"NINA_WORKDIR": str(work)}):
+                self.assertEqual(cmd_approve_merge("main", yes=True), 1)
+                self.assertEqual(cmd_approve_merge("feature/first-edit", yes=True), 0)
+
+            head_branch = subprocess.run(
+                ["git", "symbolic-ref", "--short", "HEAD"],
+                cwd=str(work), capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(head_branch, "main")
+            self.assertIn("VALUE = 2", (work / "nina" / "helper_one.py").read_text(encoding="utf-8"))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
 
 def test_synthesize_from_tools_never_empty() -> None:
     """Regression: empty model synthesis after tool calls must still produce

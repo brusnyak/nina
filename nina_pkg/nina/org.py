@@ -37,43 +37,50 @@ def _run_single_ticket(ticket: dict[str, Any], ctx: ToolContext) -> dict[str, An
     ]
 
     last_content = ""
-    for _step in range(4):
-        res = chat_completion(
-            ctx.cfg,
-            messages,
-            tools=scoped_tools,
-            thinking_level="low",
-            max_tokens=1024,
-        )
-        usage_tokens = int((res.get("usage") or {}).get("total_tokens") or 0)
-        tokens_used += usage_tokens or max(150, len(res.get("content", "")) // 4)
-        last_content = res.get("content") or last_content
-
-        if tokens_used >= budget:
-            ticket["status"] = "budget_stopped"
-            ticket["tokens_used"] = tokens_used
-            ticket["output_brief"] = (last_content or "Stopped at hard token budget cap.")[:800]
-            ctx.vault.record_ticket(ticket)
-            return ticket
-
-        calls = res.get("tool_calls") or []
-        if not calls:
-            break
-
-        messages.append(res["raw_message"])
-        for tc in calls:
-            exec_res = execute_tool(tc["name"], tc["arguments"], ctx)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc["id"],
-                    "content": json.dumps(exec_res["output"])[:4000],
-                }
+    try:
+        for _step in range(4):
+            res = chat_completion(
+                ctx.cfg,
+                messages,
+                tools=scoped_tools,
+                thinking_level="low",
+                max_tokens=1024,
             )
+            usage_tokens = int((res.get("usage") or {}).get("total_tokens") or 0)
+            tokens_used += usage_tokens or max(150, len(res.get("content", "")) // 4)
+            last_content = res.get("content") or last_content
+
+            if tokens_used >= budget:
+                ticket["status"] = "budget_stopped"
+                ticket["tokens_used"] = tokens_used
+                ticket["output_brief"] = (last_content or "Stopped at hard token budget cap.")[:800]
+                ctx.vault.record_ticket(ticket)
+                return ticket
+
+            calls = res.get("tool_calls") or []
+            if not calls:
+                break
+
+            messages.append(res["raw_message"])
+            for tc in calls:
+                exec_res = execute_tool(tc["name"], tc["arguments"], ctx)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": json.dumps(exec_res["output"])[:4000],
+                    }
+                )
+    except Exception as err:
+        ticket["status"] = "failed"
+        ticket["tokens_used"] = tokens_used
+        ticket["output_brief"] = f"Ticket execution failed: {err}"[:900]
+        ctx.vault.record_ticket(ticket)
+        return ticket
 
     ticket["status"] = "in_review"
     ticket["tokens_used"] = tokens_used
-    ticket["output_brief"] = (last_content or "Completed.")[:900]
+    ticket["output_brief"] = (last_content or "No output returned.")[:900]
     ctx.vault.record_ticket(ticket)
     return ticket
 

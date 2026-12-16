@@ -1,6 +1,7 @@
 """Multi-provider BYOK client & live model discovery (NVIDIA NIM, Gemini, OpenRouter, OpenAI-compatible)."""
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -73,15 +74,33 @@ def _http_json(
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw_text = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as err:
+                last_err = RuntimeError(f"Malformed JSON from {url}: {err}")
+                if attempt < max_retries:
+                    time.sleep(1.0 * (2**attempt))
+                    continue
+                raise last_err from err
+            if not isinstance(parsed, dict):
+                raise RuntimeError(f"Unexpected JSON type from {url}: {type(parsed).__name__}")
+            return parsed
         except urllib.error.HTTPError as err:
             body = err.read().decode("utf-8", errors="replace")[:400]
             last_err = RuntimeError(f"HTTP {err.code} from {url}: {body}")
             if err.code in {429, 500, 502, 503, 504} and attempt < max_retries:
-                time.sleep(1.0 * (2**attempt))
+                retry_after_raw = err.headers.get("Retry-After") if err.headers else None
+                delay = 1.0 * (2**attempt)
+                if retry_after_raw:
+                    try:
+                        delay = min(15.0, max(0.5, float(retry_after_raw)))
+                    except ValueError:
+                        pass
+                time.sleep(delay)
                 continue
             raise last_err from err
-        except (urllib.error.URLError, TimeoutError) as err:
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
             last_err = RuntimeError(f"Network error contacting {url}: {err}")
             if attempt < max_retries:
                 time.sleep(1.0 * (2**attempt))
@@ -228,7 +247,12 @@ def chat_completion(
         payload=payload,
         timeout=timeout,
     )
-    choice = (res.get("choices") or [{}])[0]
+    if res.get("error"):
+        raise RuntimeError(f"Provider error ({provider}): {res['error']}")
+    choices = res.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(f"Provider ({provider}) returned no completion choices.")
+    choice = choices[0] if isinstance(choices[0], dict) else {}
     msg = choice.get("message") or {}
     tool_calls = _parse_tool_calls(msg.get("tool_calls") or [])
 

@@ -213,7 +213,8 @@ def cmd_doctor(ping_chat: bool = True) -> int:
         workdir = Path(__file__).resolve().parent.parent / "nina"
     else:
         workdir = raw_wd
-    pkg_dir = Path(__file__).resolve().parent.parent / "nina"
+    pkg_root = Path(__file__).resolve().parent.parent
+    pkg_dir = pkg_root / "nina"
     print(f"\n{BOLD}Nina Diagnostics{RESET}\n")
     print(f"  Config file : {get_config_path()} ({'exists' if get_config_path().exists() else 'defaults'})")
     print(f"  Env secrets : {get_env_path()} ({'exists' if get_env_path().exists() else 'fallback to .env / env'})")
@@ -244,7 +245,7 @@ def cmd_doctor(ping_chat: bool = True) -> int:
         env_name = PROVIDER_DEFAULTS.get(cfg.provider, {}).get("env_key", "API_KEY")
         print(f"  BYOK key    : {AMBER}missing {env_name}{RESET}")
 
-    checks = run_repo_checks(pkg_dir, include_tests=True)
+    checks = run_repo_checks(pkg_root, include_tests=True)
     if checks.get("ok"):
         print(f"  Self-checks : {GREEN}ok{RESET} ({checks.get('stage')})")
     else:
@@ -380,13 +381,170 @@ def cmd_update() -> int:
     return 0
 
 
-def cmd_telegram() -> int:
+def cmd_approve_merge(branch: str, yes: bool = False) -> int:
+    """Human-approved merge gate for Nina self-dev feature branches."""
     cfg = load_config()
-    vault = NinaVault()
-    bridge = TelegramBotBridge()
+    workdir = cfg.resolved_workdir()
+    target = (branch or "").strip()
+    if not target or target.lower() in {"main", "master", "head"}:
+        print(f"{RED}Refusing invalid or protected branch '{target}'.{RESET}")
+        return 1
 
+    root_proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(workdir), capture_output=True, text=True, timeout=10,
+    )
+    if root_proc.returncode != 0:
+        print(f"{RED}Workdir {workdir} is not a git repository.{RESET}")
+        return 1
+
+    verify_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", f"refs/heads/{target}"],
+        cwd=str(workdir), capture_output=True, text=True, timeout=10,
+    )
+    if verify_proc.returncode != 0:
+        print(f"{RED}Feature branch '{target}' does not exist locally.{RESET}")
+        return 1
+
+    dirty_proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(workdir), capture_output=True, text=True, timeout=10,
+    )
+    if (dirty_proc.stdout or "").strip():
+        print(f"{RED}Working tree has uncommitted changes. Commit or clean before merging.{RESET}")
+        return 1
+
+    base_branch = "main"
+    if subprocess.run(
+        ["git", "rev-parse", "--verify", "refs/heads/main"],
+        cwd=str(workdir), capture_output=True, text=True, timeout=10,
+    ).returncode != 0:
+        base_branch = "master"
+
+    stat_proc = subprocess.run(
+        ["git", "diff", "--stat", f"{base_branch}...{target}"],
+        cwd=str(workdir), capture_output=True, text=True, timeout=15,
+    )
+    log_proc = subprocess.run(
+        ["git", "log", "--oneline", f"{base_branch}..{target}"],
+        cwd=str(workdir), capture_output=True, text=True, timeout=15,
+    )
+    print(f"\n{BOLD}Approve-Merge Review:{RESET} {target} -> {base_branch}\n")
+    if (log_proc.stdout or "").strip():
+        print(log_proc.stdout.strip())
+    if (stat_proc.stdout or "").strip():
+        print(stat_proc.stdout.strip())
+
+    checks = run_repo_checks(workdir, include_tests=True)
+    if not checks.get("ok"):
+        print(f"{RED}Verification gate failed ({checks.get('stage')}). Aborting merge.{RESET}")
+        return 1
+    print(f"{GREEN}Verification gate passed ({checks.get('stage')}).{RESET}")
+
+    if not yes:
+        try:
+            ans = input(f"Merge '{target}' into '{base_branch}'? [y/N]: ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in {"y", "yes"}:
+            print(f"{SLATE}Merge cancelled.{RESET}")
+            return 1
+
+    co_proc = subprocess.run(
+        ["git", "checkout", base_branch],
+        cwd=str(workdir), capture_output=True, text=True, timeout=15,
+    )
+    if co_proc.returncode != 0:
+        print(f"{RED}Failed to checkout {base_branch}: {(co_proc.stderr or co_proc.stdout).strip()}{RESET}")
+        return 1
+
+    merge_proc = subprocess.run(
+        ["git", "merge", "--no-ff", target, "-m", f"Merge verified branch {target}"],
+        cwd=str(workdir), capture_output=True, text=True, timeout=20,
+    )
+    if merge_proc.returncode != 0:
+        print(f"{RED}Merge failed: {(merge_proc.stderr or merge_proc.stdout).strip()}{RESET}")
+        return 1
+
+    subprocess.run(["git", "branch", "-d", target], cwd=str(workdir), capture_output=True, text=True, timeout=10)
+    print(f"{GREEN}Merged '{target}' into '{base_branch}' and cleaned up branch.{RESET}")
+    return 0
+
+
+def build_telegram_handlers(cfg: NinaConfig, vault: NinaVault):
     def handle_msg(chat_id: int | str, _msg_id: int, text: str):
-        kernel = NinaKernel(cfg, vault=vault, session_id=f"tg:{chat_id}")
+        vault.set_setting("telegram_owner_chat_id", str(chat_id))
+        clean = text.strip()
+        cmd = clean.split()[0].lower() if clean.startswith("/") else ""
+        session_id = f"tg:{chat_id}"
+
+        if cmd in {"/start", "/help"}:
+            help_text = (
+                "Nina Telegram Commands:\n"
+                "/status - provider, model, workdir, and vault stats\n"
+                "/doctor - run repo compile/tests and provider key check\n"
+                "/pulse - run proactive EVI watcher sweep\n"
+                "/sessions - list recent saved sessions\n"
+                "/evolve - review pending evolution proposals\n"
+                "/new or /clear - reset this Telegram chat session"
+            )
+            return help_text, "👍", None
+
+        if cmd == "/status":
+            st = vault.stats()
+            resolved = cfg.model or "auto"
+            body = (
+                f"Provider: {cfg.provider} ({resolved})\n"
+                f"Workdir: {cfg.resolved_workdir()}\n"
+                f"Vault: {st['active_facts']} facts, {st['rules']} rules, {st['skills']} skills, "
+                f"{st['watchers']} watchers, {st['pending_proposals']} pending proposals"
+            )
+            return body, "👍", None
+
+        if cmd == "/doctor":
+            pkg_root = Path(__file__).resolve().parent.parent
+            checks = run_repo_checks(pkg_root, include_tests=True)
+            has_key = bool(get_api_key_for_provider(cfg.provider))
+            ok = bool(checks.get("ok")) and has_key
+            body = (
+                f"Provider key ({cfg.provider}): {'ok' if has_key else 'missing'}\n"
+                f"Self-checks ({checks.get('stage')}): {'ok' if checks.get('ok') else 'failed'}"
+            )
+            return body, ("👍" if ok else "❌"), None
+
+        if cmd == "/pulse":
+            logs = run_pulse_sweep(cfg, vault, force=True, notify_telegram=False)
+            lines = [f"Checked {len(logs)} watcher(s):"]
+            for log in logs:
+                flag = "DISPATCHED" if log.get("dispatched") else "ok"
+                lines.append(f"- {log['watcher_label']}: EVI={log['evi_score']} ({flag}) - {log['summary'][:120]}")
+            return "\n".join(lines), "👍", None
+
+        if cmd == "/sessions":
+            sessions = vault.list_sessions(limit=6)
+            if not sessions:
+                return f"No saved sessions yet (active: {session_id}).", "👍", None
+            lines = [f"Sessions (active: {session_id}):"]
+            for s in sessions:
+                lines.append(f"- {s['session_id']}: {s['message_count']} msgs")
+            return "\n".join(lines), "👍", None
+
+        if cmd in {"/new", "/clear"}:
+            vault.clear_session(session_id)
+            return f"Session {session_id} cleared.", "👍", None
+
+        if cmd == "/evolve":
+            pending = vault.list_proposals(status="pending")
+            if not pending:
+                return "No pending evolution proposals.", "👍", None
+            p = pending[0]
+            kb = [[
+                {"text": "Approve", "callback_data": f"evolve:approved:{p['id']}"},
+                {"text": "Reject", "callback_data": f"evolve:rejected:{p['id']}"},
+            ]]
+            return f"Proposal: {p['title']}\nDelta: {p['expected_delta']}\n+ {p['proposed_value']}", "👍", kb
+
+        kernel = NinaKernel(cfg, vault=vault, session_id=session_id)
         res = kernel.run_turn(text, surface="telegram")
         kb = None
         if res.proposed_ids:
@@ -405,7 +563,22 @@ def cmd_telegram() -> int:
             out = vault.resolve_proposal(pid, decision)
             if out:
                 return f"Evolution {out['proposal']['status']}."
+        elif data == "daemon:pulse":
+            logs = run_pulse_sweep(cfg, vault, force=True, notify_telegram=False)
+            disp = sum(1 for item in logs if item.get("dispatched"))
+            return f"Pulse checked {len(logs)} watcher(s), dispatched {disp}."
+        elif data == "daemon:ack":
+            return "Alert acknowledged."
         return "Acknowledged."
+
+    return handle_msg, handle_cb
+
+
+def cmd_telegram() -> int:
+    cfg = load_config()
+    vault = NinaVault()
+    bridge = TelegramBotBridge()
+    handle_msg, handle_cb = build_telegram_handlers(cfg, vault)
 
     try:
         bridge.poll_forever(handle_msg, handle_cb)
@@ -588,6 +761,9 @@ def main(argv: list[str] | None = None) -> int:
     daemon_p = sub.add_parser("daemon", help="Run continuous proactive EVI watcher daemon")
     daemon_p.add_argument("--interval", type=int, default=300, help="Sweep interval in seconds (default 300)")
     sub.add_parser("telegram", help="Run standalone Telegram Bot API long-poller")
+    merge_p = sub.add_parser("approve-merge", help="Review checks and merge a verified self-dev branch into main")
+    merge_p.add_argument("branch", help="Feature branch name to merge (e.g. feature/nina-fix)")
+    merge_p.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt")
     sub.add_parser("update", help="Sync Nina core via git or configured archive")
     sub.add_parser("chat", help="Launch interactive Nina CLI")
 
@@ -610,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_daemon(interval=int(args.interval))
         if args.command == "telegram":
             return cmd_telegram()
+        if args.command == "approve-merge":
+            return cmd_approve_merge(args.branch, yes=bool(args.yes))
         if args.command == "update":
             return cmd_update()
 

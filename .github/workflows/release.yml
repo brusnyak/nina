@@ -1,0 +1,70 @@
+name: Nina Release (CD)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional tag label for manual verification build"
+        required: false
+        default: "dry-run"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  verify:
+    name: Pre-Release Verification Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install and run full test + eval gate
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./nina_pkg[all]"
+          python -m compileall -q nina_pkg
+          python -m pytest -v nina_pkg/tests nina_pkg/nina/evals
+
+  build-and-publish:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    needs: [verify]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine
+          python -m build
+          twine check dist/*
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nina-agent-dist
+          path: dist/*
+      - name: Create GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+      - name: Publish to PyPI (when PYPI_API_TOKEN secret is set)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "$TWINE_PASSWORD" ]; then
+            twine upload dist/*
+          else
+            echo "PYPI_API_TOKEN not configured; skipping PyPI upload."
+          fi

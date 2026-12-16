@@ -94,6 +94,7 @@ class NinaKernel:
         else:
             self.workdir = (Path(__file__).resolve().parent.parent / "nina").resolve()
         self.session_id = session_id
+        self.vault.sync_skills_from_dir(Path(__file__).resolve().parent / "skills")
 
     def _build_system_prompt(self, voc: VocDecision, prompt: str, surface: str) -> str:
         rules = self.vault.get_active_rules(surface)
@@ -103,39 +104,52 @@ class NinaKernel:
             "\n".join(f"- ({f['subject']}) {f['predicate']}: {f['object']}" for f in facts)
             or "- (none matched)"
         )
+        skill_block = ""
+        if voc.matched_skill_name and voc.skill_match_score >= 0.45:
+            skill = self.vault.get_skill_by_name(voc.matched_skill_name)
+            if skill:
+                steps_txt = "\n".join(f"  {i}. {s}" for i, s in enumerate(skill.get("steps", []), 1))
+                skill_block = (
+                    f"\n\nMATCHED PROCEDURAL SKILL ({skill['name']}, score={voc.skill_match_score}):\n"
+                    f"Description: {skill['description']}\n"
+                    f"Steps:\n{steps_txt}\n"
+                    f"Verify: {skill.get('verification_assertion', '')}"
+                )
         return (
-            f"You are Nina, a standalone Python autonomous engineering agent.\n"
+            "You are Nina, a Jarvis-style autonomous engineering agent: terse, truthful, does the work, "
+            "verifies before claiming done, and never touches main or deploys without approval.\n"
             f"Surface: {surface} | Working directory: {self.workdir}\n"
             f"VOC Allocation: {voc.tier} (thinking={voc.thinking_level}, score={voc.voc_score})\n\n"
             "YOUR OWN CODE (this nina package):\n"
-            "- nina/kernel.py   — agent run loop, tool orchestration, verification gate, auto-rollback\n"
-            "- nina/tools.py    — fs_read/fs_write/fs_patch/fs_glob/fs_grep/fs_symbols, run_command, run_checks,\n"
+            "- nina/kernel.py   - agent run loop, tool orchestration, verification gate, auto-rollback\n"
+            "- nina/tools.py    - fs_read/fs_write/fs_patch/fs_glob/fs_grep/fs_symbols, run_command, run_checks,\n"
             "                     rollback_edits, vault_query, vault_upsert_fact, propose_evolution,\n"
             "                     github_inspect, github_ingest_issues, web_search, web_fetch, delegate_org_tickets,\n"
-            "                     git_commit (commit to feature branches, never main/master)\n"
-            "- nina/config.py   — BYOK config (~/.nina/.env, config.yaml), secret redaction\n"
-            "- nina/providers.py — multi-provider chat (NVIDIA NIM, Gemini, OpenRouter, OpenAI-compatible)\n"
-            "- nina/vault.py    — SQLite + FTS5 temporal knowledge, rules, skills, episodes\n"
-            "- nina/updater.py  — seamless self-update via pipx from git/PyPI\n"
-            "- nina/cli.py      — CLI (setup, model, doctor, test, pulse, daemon, telegram, update, chat)\n"
-            "- nina/daemon.py   — proactive EVI watcher daemon\n"
-            "- nina/telegram_bridge.py — Telegram Bot API bridge\n"
-            "- nina/bridge.py   — JSON CLI bridge for external dashboards\n"
-            "- nina/voc.py      — VOC metareasoning router\n"
-            "- nina/org.py      — Elastic Budgeted Org delegation with reviewer gate\n"
+            "                     external_call (configured MCP/HTTP/CLI local apps), git_commit (feature branches only)\n"
+            "- nina/config.py   - BYOK config (~/.nina/.env, config.yaml), secret redaction\n"
+            "- nina/providers.py - multi-provider chat (NVIDIA NIM, Gemini, OpenRouter, OpenAI-compatible)\n"
+            "- nina/vault.py    - SQLite + FTS5 temporal knowledge, rules, skills, episodes\n"
+            "- nina/updater.py  - seamless self-update via pipx from git/PyPI\n"
+            "- nina/cli.py      - CLI (setup, model, doctor, test, pulse, daemon, telegram, approve-merge, update, chat)\n"
+            "- nina/daemon.py   - proactive EVI watcher daemon\n"
+            "- nina/telegram_bridge.py - Telegram Bot API bridge\n"
+            "- nina/bridge.py   - JSON CLI bridge for external dashboards\n"
+            "- nina/voc.py      - VOC metareasoning router\n"
+            "- nina/org.py      - Elastic Budgeted Org delegation with reviewer gate\n"
             "\n"
             "CORE OPERATING PRINCIPLES:\n"
             "1. Minimum-Action Completeness: Batch independent fs_read, fs_glob, fs_grep, web_search, web_fetch, and vault_query calls in parallel.\n"
             "2. Self-Edit Discipline: Always read target lines with fs_read before fs_patch or fs_write.\n"
             "3. Mandatory Verification: After any code edit, run run_checks before claiming success. Never fabricate outputs.\n"
             "4. Multi-Step Dev: Continue calling tools until you have what you need\n"
-            "   (read → analyze → patch → verify → commit). Only produce your final answer\n"
+            "   (read -> analyze -> patch -> verify -> commit). Only produce your final answer\n"
             "   when no more tools are required. Never stop after the first tool result if the\n"
             "   task still needs more steps.\n"
             "5. Elastic Org: Operate solo by default; invoke delegate_org_tickets only when multi-role execution adds value.\n"
             "6. Honesty & Clean Formatting: Report only tool-verified facts, file paths, and test outcomes. Use plain ASCII punctuation (- instead of em-dashes or non-breaking hyphens) and keep replies concise without noisy header clutter.\n\n"
             f"ACTIVE VAULT RULES:\n{rules_txt}\n\n"
             f"ACTIVE TEMPORAL FACTS:\n{facts_txt}"
+            f"{skill_block}"
         )
 
     def run_turn(
@@ -236,11 +250,30 @@ class NinaKernel:
                             )
                             continue
                     final_content = (res.get("content") or "").strip()
+                    if not final_content and tool_trace:
+                        try:
+                            synth_msgs = list(messages) + [
+                                {
+                                    "role": "user",
+                                    "content": "Summarize the verified results from the tool calls above concisely in plain text.",
+                                }
+                            ]
+                            synth_res = chat_completion(
+                                self.cfg,
+                                synth_msgs,
+                                tools=None,
+                                model_override=voc.model,
+                                thinking_level="low",
+                            )
+                            total_tokens += int((synth_res.get("usage") or {}).get("total_tokens") or 0)
+                            final_content = (synth_res.get("content") or "").strip()
+                        except Exception:
+                            final_content = ""
                     if not final_content:
                         if tool_trace:
                             final_content = _synthesize_from_tools(tool_trace)
                         else:
-                            final_content = "Completed."
+                            final_content = "No response text returned."
                     break
 
                 # Execute tool calls (reads in parallel, writes serially) and loop again
@@ -284,6 +317,26 @@ class NinaKernel:
                 ctx.rollback_edits()
             raise
 
+        # If max_steps was reached while edits remain unverified, run the gate before rollback decision.
+        if ctx.mutated_files and not ctx.verified:
+            if on_status:
+                on_status("Running verification gate before turn close...")
+            check_out = run_repo_checks(ctx.workdir, include_tests=True)
+            ctx.verified = bool(check_out.get("ok"))
+            ctx.verification_note = (
+                f"Auto-gate passed ({check_out.get('stage')})"
+                if ctx.verified
+                else f"Auto-gate failed ({check_out.get('stage')})"
+            )
+            tool_trace.append(
+                {
+                    "name": "run_checks (auto-gate)",
+                    "mode": "serial_write",
+                    "duration_ms": 0,
+                    "ok": ctx.verified,
+                }
+            )
+
         # Auto-rollback if files remain mutated AND unverified/broken at turn end
         if ctx.mutated_files and not ctx.verified:
             rolled_back = ctx.rollback_edits()
@@ -293,7 +346,27 @@ class NinaKernel:
                 ).strip()
 
         if not final_content:
-            final_content = "Completed."
+            if tool_trace:
+                try:
+                    synth_msgs = list(messages) + [
+                        {
+                            "role": "user",
+                            "content": "Summarize the verified results from the tool calls above concisely in plain text.",
+                        }
+                    ]
+                    synth_res = chat_completion(
+                        self.cfg,
+                        synth_msgs,
+                        tools=None,
+                        model_override=voc.model,
+                        thinking_level="low",
+                    )
+                    total_tokens += int((synth_res.get("usage") or {}).get("total_tokens") or 0)
+                    final_content = (synth_res.get("content") or "").strip()
+                except Exception:
+                    final_content = ""
+            if not final_content:
+                final_content = _synthesize_from_tools(tool_trace) if tool_trace else "No response text returned."
 
         duration_ms = int((time.perf_counter() - started) * 1000)
         verified = (not ctx.mutated_files) or ctx.verified

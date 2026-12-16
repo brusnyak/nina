@@ -139,18 +139,29 @@ def save_env_key(key: str, value: str, path: Path | None = None) -> None:
 
 
 def _coerce_scalar(val: str) -> Any:
-    if val == "":
+    raw = val.strip()
+    if raw == "":
         return ""
-    if val.lower() in {"true", "yes"}:
+    if (raw.startswith("[") and raw.endswith("]")) or (raw.startswith("{") and raw.endswith("}")):
+        import json
+
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
+    unquoted = raw.strip('"').strip("'")
+    if unquoted == "":
+        return ""
+    if unquoted.lower() in {"true", "yes"}:
         return True
-    if val.lower() in {"false", "no"}:
+    if unquoted.lower() in {"false", "no"}:
         return False
     try:
-        if "." in val:
-            return float(val)
-        return int(val)
+        if "." in unquoted:
+            return float(unquoted)
+        return int(unquoted)
     except ValueError:
-        return val
+        return unquoted
 
 
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
@@ -163,26 +174,26 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
         pass
 
     result: dict[str, Any] = {}
-    section: str | None = None
+    stack: list[tuple[int, dict[str, Any]]] = [(-1, result)]
     for raw in text.splitlines():
-        if not raw.strip() or raw.strip().startswith("#"):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        if ":" not in raw:
+        if ":" not in stripped:
             continue
         indent = len(raw) - len(raw.lstrip(" "))
-        key, val = raw.strip().split(":", 1)
+        while len(stack) > 1 and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        key, val = stripped.split(":", 1)
         key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if indent == 0 and val == "" and not raw.rstrip().endswith('""') and not raw.rstrip().endswith("''"):
-            # Empty unquoted value at top level = section header (key:)
-            section = key
-            result.setdefault(section, {})
-            continue
-        if indent > 0 and section and isinstance(result.get(section), dict):
-            result[section][key] = _coerce_scalar(val)
+        val_raw = val.strip()
+        if val_raw == "":
+            child: dict[str, Any] = {}
+            parent[key] = child
+            stack.append((indent, child))
         else:
-            section = None
-            result[key] = _coerce_scalar(val)
+            parent[key] = _coerce_scalar(val_raw)
     return result
 
 
@@ -212,7 +223,9 @@ def load_config(path: Path | None = None) -> NinaConfig:
     sync_block = data.get("sync", {}) if isinstance(data.get("sync"), dict) else {}
 
     def _str(val: Any, default: str = "") -> str:
-        return default if val is None else str(val)
+        if val is None or isinstance(val, (dict, list)):
+            return default
+        return str(val)
 
     return NinaConfig(
         provider=_str(model_block.get("provider", data.get("provider")), _detect_default_provider()),
@@ -230,25 +243,49 @@ def load_config(path: Path | None = None) -> NinaConfig:
     )
 
 
+def _dump_yaml_block(key: str, val: Any, indent: int = 0) -> list[str]:
+    import json
+
+    pad = " " * indent
+    if isinstance(val, dict):
+        lines = [f"{pad}{key}:"]
+        for k, v in val.items():
+            lines.extend(_dump_yaml_block(str(k), v, indent + 2))
+        return lines
+    if isinstance(val, list):
+        return [f"{pad}{key}: {json.dumps(val)}"]
+    if isinstance(val, bool):
+        return [f"{pad}{key}: {'true' if val else 'false'}"]
+    if isinstance(val, (int, float)):
+        return [f"{pad}{key}: {val}"]
+    escaped = str(val).replace('"', '\\"')
+    return [f'{pad}{key}: "{escaped}"']
+
+
 def save_config(cfg: NinaConfig, path: Path | None = None) -> None:
     ensure_nina_home()
     cfg_path = path or get_config_path()
-    yaml_text = (
-        "# Nina configuration (secrets belong in ~/.nina/.env)\n"
-        "model:\n"
-        f'  provider: "{cfg.provider}"\n'
-        f'  default: "{cfg.model}"\n'
-        f'  base_url: "{cfg.base_url}"\n'
-        "org:\n"
-        f"  default_budget: {cfg.org_default_budget}\n"
-        "sync:\n"
-        f'  server_url: "{cfg.server_url}"\n'
-        f'  update_source: "{cfg.update_source}"\n'
-        f'workdir: "{cfg.workdir}"\n'
-        f"evi_threshold: {cfg.evi_threshold}\n"
-        f"max_steps: {cfg.max_steps}\n"
-    )
-    cfg_path.write_text(yaml_text, encoding="utf-8")
+    lines = [
+        "# Nina configuration (secrets belong in ~/.nina/.env)",
+        "model:",
+        f'  provider: "{cfg.provider}"',
+        f'  default: "{cfg.model}"',
+        f'  base_url: "{cfg.base_url}"',
+        "org:",
+        f"  default_budget: {cfg.org_default_budget}",
+        "sync:",
+        f'  server_url: "{cfg.server_url}"',
+        f'  update_source: "{cfg.update_source}"',
+        f'workdir: "{cfg.workdir}"',
+        f"evi_threshold: {cfg.evi_threshold}",
+        f"max_steps: {cfg.max_steps}",
+    ]
+    extra = cfg.extra if isinstance(cfg.extra, dict) else {}
+    for section in ("mcp_servers", "external_apps", "local_apps"):
+        block = extra.get(section)
+        if isinstance(block, dict) and block:
+            lines.extend(_dump_yaml_block(section, block, 0))
+    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _valid_secret(val: str | None) -> str | None:

@@ -178,12 +178,15 @@ def run_pulse_sweep(
             except ValueError:
                 pass
 
-        snap = _fetch_watcher_snapshot(watcher, workdir)
-        if snap is None:
+        try:
+            snap = _fetch_watcher_snapshot(watcher, workdir)
+            if snap is None:
+                continue
+            digest, url, is_urgent_failure = snap
+            is_unchanged = bool(watcher.get("last_digest") and watcher["last_digest"] == digest)
+            scored = _score_evi(cfg, vault, watcher, digest, is_unchanged, is_urgent_failure)
+        except Exception:
             continue
-        digest, url, is_urgent_failure = snap
-        is_unchanged = bool(watcher.get("last_digest") and watcher["last_digest"] == digest)
-        scored = _score_evi(cfg, vault, watcher, digest, is_unchanged, is_urgent_failure)
 
         evi_score = round(
             scored["novelty"] * scored["actionability"] * scored["urgency"] - scored["interruption_cost"],
@@ -218,11 +221,18 @@ def run_pulse_sweep(
                 surface="daemon",
                 content=alert_text,
             )
-            tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+            tg_chat_id = (
+                os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+                or (vault.get_setting("telegram_owner_chat_id") or "").strip()
+            )
             tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
             if notify_telegram and tg_chat_id and tg_token:
+                alert_kb = [[
+                    {"text": "Run Pulse", "callback_data": "daemon:pulse"},
+                    {"text": "Acknowledge", "callback_data": "daemon:ack"},
+                ]]
                 try:
-                    TelegramBotBridge(tg_token).send_reply(tg_chat_id, alert_text)
+                    TelegramBotBridge(tg_token).send_reply(tg_chat_id, alert_text, inline_keyboard=alert_kb)
                 except Exception:
                     pass
 

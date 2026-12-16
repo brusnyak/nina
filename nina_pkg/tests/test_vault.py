@@ -58,6 +58,35 @@ class TestVault(unittest.TestCase):
             vault.clear_session("s1")
             self.assertEqual(vault.get_recent_messages("s1"), [])
 
+    def test_skill_sync_settings_and_jarvis_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = NinaVault(Path(tmp) / "vault.db")
+            rules = vault.get_active_rules("cli")
+            rule_ids = {r["id"] for r in rules}
+            for expected in {
+                "rule_jarvis_tone",
+                "rule_do_the_work",
+                "rule_verify_before_done",
+                "rule_admit_uncertainty",
+                "rule_no_main_push",
+                "rule_no_escape",
+                "rule_mentor_stance",
+                "rule_self_edit_safety",
+            }:
+                self.assertIn(expected, rule_ids)
+
+            skills_dir = Path(__file__).resolve().parents[1] / "nina" / "skills"
+            added_first = vault.sync_skills_from_dir(skills_dir)
+            self.assertGreaterEqual(added_first, 2)
+            added_second = vault.sync_skills_from_dir(skills_dir)
+            self.assertEqual(added_second, 0)
+            sec = vault.get_skill_by_name("security_audit")
+            self.assertIsNotNone(sec)
+
+            self.assertIsNone(vault.get_setting("telegram_owner_chat_id"))
+            vault.set_setting("telegram_owner_chat_id", "123456789")
+            self.assertEqual(vault.get_setting("telegram_owner_chat_id"), "123456789")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,18 @@
+[Unit]
+Description=Nina Workspace Web UI & API Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/nina
+Environment=NODE_ENV=production
+Environment=NINA_HOME=/home/ubuntu/.nina
+Environment=NINA_WORKDIR=/home/ubuntu/nina
+ExecStart=/usr/bin/env npm start
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

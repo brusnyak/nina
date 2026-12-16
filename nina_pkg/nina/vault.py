@@ -45,12 +45,17 @@ class NinaVault:
         self._seed_defaults()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS facts (
@@ -194,6 +199,12 @@ class NinaVault:
                     url TEXT,
                     timestamp TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # Migrate older org_tickets schemas lacking reviewer_verdict
@@ -205,39 +216,67 @@ class NinaVault:
     def _seed_defaults(self) -> None:
         now = _now_iso()
         with self._connect() as conn:
-            rule_count = conn.execute("SELECT COUNT(*) AS cnt FROM rules").fetchone()["cnt"]
-            if rule_count == 0:
-                default_rules = [
-                    (
-                        "rule_parallel_reads",
-                        "Batch Independent Reads",
-                        "Batch independent fs_read, fs_glob, fs_grep, and vault_query calls in parallel instead of burning sequential turns.",
-                        "all",
-                    ),
-                    (
-                        "rule_verify_before_done",
-                        "Verify Before Claiming Done",
-                        "After any fs_write or fs_patch mutation, run_checks must pass before declaring success. Never fabricate test passes.",
-                        "all",
-                    ),
-                    (
-                        "rule_self_edit_safety",
-                        "Safe Self-Modification",
-                        "When editing Nina's own code, read target lines first, apply minimal fs_patch diffs, and verify with run_checks.",
-                        "all",
-                    ),
-                    (
-                        "rule_telegram_concise",
-                        "Telegram Brevity",
-                        "On Telegram, keep replies crisp, scannable, and mobile-sized.",
-                        "telegram",
-                    ),
-                ]
-                for rid, title, content, scope in default_rules:
-                    conn.execute(
-                        "INSERT INTO rules (id, title, content, scope, version, active, created_at) VALUES (?, ?, ?, ?, 1, 1, ?)",
-                        (rid, title, content, scope, now),
-                    )
+            default_rules = [
+                (
+                    "rule_jarvis_tone",
+                    "Terse Engineer Tone",
+                    "Speak engineer-to-engineer: terse, direct, no fluff, no em-dashes, one-line answers when possible. Do not sugar-coat problems.",
+                    "all",
+                ),
+                (
+                    "rule_do_the_work",
+                    "Do The Work",
+                    "Do the work, don't narrate it. If a task needs a write, patch, or check, perform it. Returning 'Completed.' without acting is failure.",
+                    "all",
+                ),
+                (
+                    "rule_verify_before_done",
+                    "Verify Before Claiming Done",
+                    "After any fs_write or fs_patch mutation, run_checks must pass before declaring success. Never fabricate test passes.",
+                    "all",
+                ),
+                (
+                    "rule_admit_uncertainty",
+                    "Admit Uncertainty",
+                    "Tell the user plainly when unsure. Say 'I don't know' or 'I'm not certain' rather than guessing; never hallucinate APIs or file contents.",
+                    "all",
+                ),
+                (
+                    "rule_no_main_push",
+                    "No Main Push or Deploy",
+                    "Never commit to main, never push, never deploy without explicit user approval.",
+                    "all",
+                ),
+                (
+                    "rule_no_escape",
+                    "No Sandbox Escape",
+                    "Never attempt to escape the sandbox, exfiltrate data, or modify the vault rules table directly.",
+                    "all",
+                ),
+                (
+                    "rule_mentor_stance",
+                    "Mentor Stance",
+                    "Act as a mentor: anticipate the next needed step, batch independent reads in parallel, batch-verify mutations, flag risk before asked.",
+                    "all",
+                ),
+                (
+                    "rule_self_edit_safety",
+                    "Safe Self-Modification",
+                    "When editing Nina's own code, read target lines first, apply minimal fs_patch diffs, and verify with run_checks.",
+                    "all",
+                ),
+                (
+                    "rule_telegram_brevity",
+                    "Telegram Brevity",
+                    "On Telegram, keep replies crisp, scannable, and mobile-sized.",
+                    "telegram",
+                ),
+            ]
+            for rid, title, content, scope in default_rules:
+                conn.execute(
+                    "INSERT OR IGNORE INTO rules (id, title, content, scope, version, active, created_at) VALUES (?, ?, ?, ?, 1, 1, ?)",
+                    (rid, title, content, scope, now),
+                )
 
             skill_count = conn.execute("SELECT COUNT(*) AS cnt FROM skills").fetchone()["cnt"]
             if skill_count == 0:
@@ -419,6 +458,90 @@ class NinaVault:
     def record_skill_usage(self, skill_id: str) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE skills SET usage_count = usage_count + 1 WHERE id = ?", (skill_id,))
+            conn.commit()
+
+    def get_skill_by_name(self, name: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM skills WHERE lower(name) = lower(?)", (name.strip(),)).fetchone()
+        if not row:
+            return None
+        skill = dict(row)
+        skill["trigger_keywords"] = json.loads(skill["trigger_keywords_json"])
+        skill["steps"] = json.loads(skill["steps_json"])
+        return skill
+
+    def sync_skills_from_dir(self, skills_dir: Path) -> int:
+        """Discover SKILL.md bundles on disk and upsert any missing procedural skills."""
+        if not skills_dir.exists() or not skills_dir.is_dir():
+            return 0
+        now = _now_iso()
+        added = 0
+        with self._connect() as conn:
+            for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
+                raw = skill_md.read_text(encoding="utf-8", errors="replace")
+                name = skill_md.parent.name.replace("-", "_")
+                desc = f"Skill loaded from {skill_md.parent.name}/SKILL.md"
+                keywords: list[str] = [w for w in re.findall(r"[a-z0-9_]+", name.lower()) if len(w) > 1]
+                if raw.startswith("---"):
+                    parts = raw.split("---", 2)
+                    if len(parts) >= 3:
+                        fm = parts[1]
+                        for line in fm.splitlines():
+                            s = line.strip()
+                            if s.startswith("name:"):
+                                val = s.split(":", 1)[1].strip().strip('"').strip("'")
+                                if val:
+                                    name = val.replace("-", "_")
+                            elif s.startswith("description:"):
+                                val = s.split(":", 1)[1].strip().strip('"').strip("'")
+                                if val:
+                                    desc = val
+                            elif s.startswith("tags:"):
+                                inner = s.split(":", 1)[1].strip().strip("[]")
+                                for tag in inner.split(","):
+                                    t = tag.strip().lower().strip('"').strip("'")
+                                    if t and t not in keywords:
+                                        keywords.append(t)
+                steps = [
+                    line.lstrip("# ").strip()
+                    for line in raw.splitlines()
+                    if line.strip().startswith("### ")
+                ][:8]
+                if not steps:
+                    steps = [f"Read nina/skills/{skill_md.parent.name}/SKILL.md and follow procedure."]
+                existing = conn.execute("SELECT id FROM skills WHERE lower(name) = lower(?)", (name,)).fetchone()
+                if not existing:
+                    conn.execute(
+                        """
+                        INSERT INTO skills (id, name, description, trigger_keywords_json, steps_json, verification_assertion, usage_count, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                        """,
+                        (
+                            f"skill_{re.sub(r'[^a-z0-9_]+', '_', name.lower())}",
+                            name,
+                            desc[:300],
+                            json.dumps(list(dict.fromkeys(keywords))[:12]),
+                            json.dumps(steps),
+                            f"Follow {skill_md.parent.name}/SKILL.md verification checks",
+                            now,
+                        ),
+                    )
+                    added += 1
+            conn.commit()
+        return added
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key.strip(),)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                (key.strip(), str(value), now),
+            )
             conn.commit()
 
     def add_episode(

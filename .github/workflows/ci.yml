@@ -2,24 +2,91 @@ name: Nina CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feature/**", "fix/**"]
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  verify:
+  python-core:
+    name: Python (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install Nina package with dev/TUI extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./nina_pkg[all]"
+      - name: Compile check
+        run: python -m compileall -q nina_pkg
+      - name: Run unit tests and deterministic evals
+        run: python -m pytest -v nina_pkg/tests nina_pkg/nina/evals
+      - name: Smoke check CLI and JSON bridge
+        env:
+          NINA_HOME: ${{ runner.temp }}/nina_home
+          NINA_WORKDIR: ${{ github.workspace }}
+        run: |
+          nina --help
+          PYTHONPATH=nina_pkg python -m nina.bridge state
+          PYTHONPATH=nina_pkg python -m nina.bridge test
+
+  launcher-and-hygiene:
+    name: Launcher, Web & Secret Hygiene
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
-      - name: Compile and test Python core
+          node-version: "20"
+      - name: Verify no secret env files are tracked
         run: |
-          PYTHONPATH=nina_pkg python3 -m compileall -q nina_pkg
-          PYTHONPATH=nina_pkg python3 -m unittest discover -s nina_pkg/tests -v
-      - name: Test npm CLI launcher
-        run: npm --prefix npm test
+          tracked_env=$(git ls-files | grep -E '(^|/)\.env(\.|$)' | grep -v '\.env\.example$' || true)
+          if [ -n "$tracked_env" ]; then
+            echo "Secret env file tracked in git: $tracked_env"
+            exit 1
+          fi
+      - name: Test Node CLI launcher
+        run: node --test npm/test/nina.test.mjs
+      - name: Verify web workspace if present
+        run: |
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+            npm run lint
+            npm run build
+          fi
+
+  package-build:
+    name: Wheel & Sdist Verification
+    runs-on: ubuntu-latest
+    needs: [python-core]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build and check distributions
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine
+          python -m build
+          twine check dist/*
+      - name: Verify isolated wheel install
+        run: |
+          python -m venv "${{ runner.temp }}/wheel_venv"
+          "${{ runner.temp }}/wheel_venv/bin/pip" install --quiet dist/*.whl
+          "${{ runner.temp }}/wheel_venv/bin/nina" --help

@@ -172,6 +172,70 @@ class TestDaemonAndBridge(unittest.TestCase):
 
             self.assertEqual(target.read_text(encoding="utf-8"), "x = 1\n")
 
+    def test_telegram_allowlist_chunking_commands_and_daemon_owner_fallback(self) -> None:
+        from nina.cli import build_telegram_handlers
+        from nina.telegram_bridge import TelegramBotBridge, _chunk_text
+
+        chunks = _chunk_text("line\n" * 1200, limit=4000)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(c) <= 4000 for c in chunks))
+
+        tg = TelegramBotBridge("fake-token", allowed_chat_ids="1001, 2002")
+        self.assertTrue(tg.is_chat_allowed(1001))
+        self.assertTrue(tg.is_chat_allowed("2002"))
+        self.assertFalse(tg.is_chat_allowed(9999))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = NinaVault(Path(tmp) / "vault.db")
+            for w in vault.list_watchers():
+                if w["kind"] != "local_checks":
+                    vault.toggle_watcher(w["id"])
+            cfg = NinaConfig(workdir=tmp, evi_threshold=0.45)
+            handle_msg, handle_cb = build_telegram_handlers(cfg, vault)
+
+            help_txt, emoji, _ = handle_msg(555111, 1, "/help")
+            self.assertIn("/pulse", help_txt)
+            self.assertEqual(emoji, "👍")
+            self.assertEqual(vault.get_setting("telegram_owner_chat_id"), "555111")
+
+            status_txt, _, _ = handle_msg(555111, 2, "/status")
+            self.assertIn("Provider:", status_txt)
+
+            self.assertEqual(handle_cb("daemon:ack"), "Alert acknowledged.")
+
+            sent_calls: list[tuple[str, dict]] = []
+
+            def fake_tg_call(self_tg, method: str, payload=None, timeout: float = 35.0):
+                sent_calls.append((method, payload or {}))
+                return {"message_id": 1}
+
+            with (
+                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "fake-tg", "TELEGRAM_CHAT_ID": ""}, clear=False),
+                patch("nina.daemon.run_repo_checks", return_value={"ok": False, "stage": "unittest", "stderr": "fail"}),
+                patch("nina.telegram_bridge.TelegramBotBridge._call", fake_tg_call),
+            ):
+                run_pulse_sweep(cfg, vault, force=True, notify_telegram=True)
+
+            self.assertTrue(any(m == "sendMessage" and str(p.get("chat_id")) == "555111" for m, p in sent_calls))
+            msg_payload = next(p for m, p in sent_calls if m == "sendMessage")
+            self.assertIn("reply_markup", msg_payload)
+
+    def test_pulse_sweep_isolates_failing_watcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = NinaVault(Path(tmp) / "vault.db")
+            cfg = NinaConfig(workdir=tmp, evi_threshold=0.45)
+
+            def flaky_snap(watcher, _workdir):
+                if watcher["kind"] != "local_checks":
+                    raise RuntimeError("Watcher network error")
+                return ("LOCAL_FAIL:unittest:broken", None, True)
+
+            with patch("nina.daemon._fetch_watcher_snapshot", side_effect=flaky_snap):
+                logs = run_pulse_sweep(cfg, vault, force=True, notify_telegram=False)
+
+            self.assertEqual(len(logs), 1)
+            self.assertTrue(bool(logs[0]["dispatched"]))
+
 
 if __name__ == "__main__":
     unittest.main()
