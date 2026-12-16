@@ -35,7 +35,7 @@ model add nim/nvidia/nemotron-3.5-lightning-30b-a3b \
   --default-max-tokens 2048 \
   --thinking never
 
-model small nim/nvidia/nemotron-3.5-lightning-30b-a3b --think never --max-tokens 2048
+model small nim/nvidia/nemotron-3.5-lightning-30b-a3b --max-tokens 2048
 
 # --- MCP ---------------------------------------------------------------------
 # GitHub MCP: repo access, issues, PRs, releases (needs GITHUB_TOKEN).
