@@ -10,7 +10,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nina.config import NinaConfig
 from nina.kernel import NinaKernel
-from nina.tools import ToolContext, execute_tool, resolve_safe_path, tool_run_command
+from nina.tools import (
+    ToolContext,
+    execute_tool,
+    resolve_safe_path,
+    tool_fs_symbols,
+    tool_run_command,
+)
 from nina.vault import NinaVault
 
 
@@ -111,6 +117,37 @@ class TestToolsAndKernel(unittest.TestCase):
 
             self.assertTrue(len(res.rolled_back) >= 1)
             self.assertEqual(target.read_text(encoding="utf-8"), "def greet():\n    return 'ok'\n")
+
+    def test_fs_symbols_lists_real_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "sample.py"
+            target.write_text(
+                "def greet():\n    return 'ok'\n\n"
+                "class Greeter:\n    def say(self):\n        return 'hi'\n",
+                encoding="utf-8",
+            )
+            ctx = ToolContext(workdir=root, cfg=NinaConfig(), vault=NinaVault(root / "v.db"))
+            res = tool_fs_symbols(ctx, "sample.py")
+            self.assertNotIn("error", res)
+            self.assertEqual(res["path"], "sample.py")
+            names = {s["name"] for s in res["symbols"]}
+            self.assertIn("greet", names)
+            self.assertIn("Greeter", names)
+            greet = next(s for s in res["symbols"] if s["name"] == "greet")
+            self.assertEqual(greet["kind"], "function")
+            self.assertEqual(greet["parent"], "(module)")
+            greeter = next(s for s in res["symbols"] if s["name"] == "Greeter")
+            self.assertEqual(greeter["kind"], "class")
+            self.assertIn("say", greeter["methods"])
+
+    def test_fs_symbols_error_on_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = ToolContext(workdir=root, cfg=NinaConfig(), vault=NinaVault(root / "v.db"))
+            res = tool_fs_symbols(ctx, "does_not_exist.py")
+            self.assertIn("error", res)
+            self.assertIn("File not found", res["error"])
 
 
 if __name__ == "__main__":

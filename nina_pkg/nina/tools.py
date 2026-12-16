@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import ast
 import json
 import os
 import re
@@ -39,8 +40,10 @@ PARALLEL_READ_TOOLS = {
     "fs_glob",
     "fs_read",
     "fs_grep",
+    "fs_symbols",
     "vault_query",
     "github_inspect",
+    "github_ingest_issues",
     "web_search",
     "web_fetch",
 }
@@ -174,6 +177,20 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "fs_symbols",
+            "description": "List Python symbols (functions, classes, methods) with line numbers in a file via AST. Use for code navigation instead of grep when you need exact definitions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative Python file path, e.g. 'nina_pkg/nina/kernel.py'."}
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "fs_write",
             "description": "Create or overwrite a file (automatically snapshots prior content for rollback).",
             "parameters": {
@@ -226,6 +243,21 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                     "command": {"type": "string", "description": "Command string, e.g. 'git status --short' or 'pytest -q'."}
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_commit",
+            "description": "Commit working-tree changes to a non-protected feature branch (never main/master). Creates the branch if needed, stages all changes, and commits with a message. Never pushes. Refuses protected branches and never commits directly to main/master.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "branch_name": {"type": "string", "description": "Feature branch to commit to, e.g. 'feature/nina-self-edit' or 'fix/kernel-synthesis'. Must not be 'main' or 'master'."},
+                    "message": {"type": "string", "description": "Commit message describing what changed and why."}
+                },
+                "required": ["branch_name", "message"],
             },
         },
     },
@@ -299,6 +331,21 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                     "repo": {"type": "string", "description": "owner/repo"},
                     "mode": {"type": "string", "description": "summary | releases | issues | contents"},
                     "path": {"type": "string", "description": "Path inside repo for contents mode"},
+                },
+                "required": ["repo"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_ingest_issues",
+            "description": "Fetch open GitHub issues from a repo and shape them into Elastic Budgeted Org ticket specs for delegate_org_tickets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "owner/repo to ingest open issues from."},
+                    "limit": {"type": "integer", "description": "Max open issues to fetch (1-10, default 5)."},
                 },
                 "required": ["repo"],
             },
@@ -431,6 +478,52 @@ def tool_fs_grep(ctx: ToolContext, query: str, path_prefix: str | None = None) -
                 if len(matches) >= 50:
                     return {"matches": matches, "truncated": True}
     return {"matches": matches, "truncated": False}
+
+
+def tool_fs_symbols(ctx: ToolContext, path: str) -> dict[str, Any]:
+    """List Python symbols (functions, classes, methods) with line numbers via AST."""
+    full = resolve_safe_path(ctx.workdir, path)
+    if not full.exists() or not full.is_file():
+        return {"error": f"File not found: {path}"}
+    if full.suffix != ".py":
+        return {"error": f"fs_symbols only supports .py files: {path}"}
+    try:
+        tree = ast.parse(full.read_text(encoding="utf-8", errors="replace"), filename=str(full))
+    except SyntaxError as err:
+        return {"error": f"Syntax error in {path}: {err}"}
+
+    symbols: list[dict[str, Any]] = []
+
+    def visit(node: ast.AST, parent: str | None, depth: int = 0) -> None:
+        for item in ast.iter_child_nodes(node):
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                symbols.append(
+                    {
+                        "kind": "async function" if isinstance(item, ast.AsyncFunctionDef) else "function",
+                        "name": item.name,
+                        "line": item.lineno,
+                        "parent": parent or "(module)",
+                        "depth": depth,
+                        "args": [a.arg for a in item.args.args],
+                    }
+                )
+                visit(item, item.name, depth + 1)
+            elif isinstance(item, ast.ClassDef):
+                methods = [n.name for n in item.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                symbols.append(
+                    {
+                        "kind": "class",
+                        "name": item.name,
+                        "line": item.lineno,
+                        "parent": parent or "(module)",
+                        "depth": depth,
+                        "methods": methods,
+                    }
+                )
+                visit(item, item.name, depth + 1)
+
+    visit(tree, None)
+    return {"path": str(full.relative_to(ctx.workdir.resolve())), "symbols": symbols}
 
 
 def tool_fs_write(ctx: ToolContext, path: str, content: str) -> dict[str, Any]:
@@ -587,6 +680,128 @@ def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
     }
 
 
+PROTECTED_BRANCHES = {"main", "master", "head"}
+
+
+def _git_repo_root(workdir: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(workdir.resolve()),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _git_current_branch(workdir: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "symbolic-ref", "--short", "HEAD"],
+        cwd=str(workdir.resolve()),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def tool_git_commit(ctx: ToolContext, branch_name: str, message: str) -> dict[str, Any]:
+    """Commit working-tree changes to a non-protected branch (never main/master).
+
+    Creates the branch if it does not exist, stages all tracked changes
+    (git add -A), and commits. Refuses protected branches and never pushes.
+    """
+    base = ctx.workdir.resolve()
+    if _git_repo_root(base) is None:
+        return {"error": "Working directory is not a git repository."}
+
+    branch = (branch_name or "").strip()
+    if not branch:
+        return {"error": "branch_name is required."}
+    if branch.lower() in PROTECTED_BRANCHES:
+        return {
+            "error": f"Refusing to commit to protected branch '{branch}'. "
+            f"Use a feature branch (e.g. 'feature/...' or 'fix/...').",
+        }
+
+    # Create or switch to the target branch (allowed even when starting on main).
+    checkout = subprocess.run(
+        ["git", "checkout", "-b", branch],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if checkout.returncode != 0:
+        # Branch likely already exists; plain checkout it.
+        co = subprocess.run(
+            ["git", "checkout", branch],
+            cwd=str(base),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if co.returncode != 0:
+            return {"error": f"Failed to create/checkout branch '{branch}': {(co.stderr or co.stdout).strip()}"}
+
+    # Stage all changes (tracked modifications only; new files too via -A).
+    add = subprocess.run(
+        ["git", "add", "-A"],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if add.returncode != 0:
+        return {"error": f"git add failed: {(add.stderr or add.stdout).strip()}"}
+
+    changed = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    changed_files = [line.strip() for line in (changed.stdout or "").splitlines() if line.strip()]
+
+    commit = subprocess.run(
+        ["git", "commit", "-m", message],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    if commit.returncode != 0:
+        combined = (commit.stdout or "") + (commit.stderr or "")
+        if "nothing to commit" in combined.lower() or "nothing added" in combined.lower():
+            return {
+                "branch": branch,
+                "committed": False,
+                "reason": "nothing to commit (working tree clean after stage)",
+                "changed_files": changed_files,
+            }
+        return {"error": f"git commit failed: {(commit.stderr or commit.stdout).strip()}"}
+
+    # Record mutation only if something actually committed.
+    committed = "nothing to commit" not in ((commit.stdout or "") + (commit.stderr or "")).lower()
+    if committed:
+        for rel in changed_files:
+            if rel not in ctx.mutated_files:
+                ctx.mutated_files.append(rel)
+        ctx.verified = False
+
+    return {
+        "branch": branch,
+        "committed": committed,
+        "stdout": (commit.stdout or "").strip()[-1500:],
+        "changed_files": changed_files,
+    }
+
+
 def tool_github_inspect(repo: str, mode: str = "summary", path: str = "") -> dict[str, Any]:
     if "/" not in repo:
         return {"error": 'repo must be in "owner/name" format.'}
@@ -617,6 +832,47 @@ def tool_github_inspect(repo: str, mode: str = "summary", path: str = "") -> dic
             "html_url": data.get("html_url"),
         }
     return {"data": data[:10] if isinstance(data, list) else data}
+
+
+def tool_github_ingest_issues(repo: str, limit: int = 5) -> dict[str, Any]:
+    """Fetch open GitHub issues from a repo and shape them into org ticket specs
+    for delegate_org_tickets (Planner/Engineer/Researcher/Reviewer)."""
+    if "/" not in repo:
+        return {"error": 'repo must be in "owner/name" format.'}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "nina-agent/0.3"}
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+
+    url = f"https://api.github.com/repos/{repo}/issues?per_page={max(1, min(10, int(limit)))}&state=open"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as err:
+        return {"error": f"Failed to fetch issues for {repo}: {err}"}
+
+    tickets = []
+    for item in data:
+        if "pull_request" in item:
+            continue  # skip PRs
+        title = str(item.get("title") or "Untitled")
+        body = str(item.get("body") or "")[:400]
+        number = item.get("number")
+        tickets.append(
+            {
+                "role_name": "Engineer",
+                "title": f"GH #{number}: {title}"[:80],
+                "brief": (
+                    f"Repository: {repo}\n"
+                    f"Issue #{number}: {title}\n"
+                    f"{body}\n"
+                    f"URL: {item.get('html_url')}"
+                ),
+                "token_budget": 4000,
+            }
+        )
+    return {"repo": repo, "tickets": tickets, "count": len(tickets)}
 
 
 def validate_public_url(url: str) -> str:
@@ -815,6 +1071,8 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
             out = tool_fs_read(ctx, str(args.get("path", "")), args.get("start_line"), args.get("end_line"))
         elif name == "fs_grep":
             out = tool_fs_grep(ctx, str(args.get("query", "")), args.get("path_prefix"))
+        elif name == "fs_symbols":
+            out = tool_fs_symbols(ctx, str(args.get("path", "")))
         elif name == "fs_write":
             out = tool_fs_write(ctx, str(args.get("path", "")), str(args.get("content", "")))
         elif name == "fs_patch":
@@ -828,6 +1086,12 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
             )
         elif name == "run_command":
             out = tool_run_command(ctx, str(args.get("command", "")))
+        elif name == "git_commit":
+            out = tool_git_commit(
+                ctx,
+                branch_name=str(args.get("branch_name", "")),
+                message=str(args.get("message", "")),
+            )
         elif name == "rollback_edits":
             out = {"reverted": ctx.rollback_edits()}
         elif name == "vault_query":
@@ -888,6 +1152,11 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
                 str(args.get("repo", "")),
                 str(args.get("mode", "summary")),
                 str(args.get("path", "")),
+            )
+        elif name == "github_ingest_issues":
+            out = tool_github_ingest_issues(
+                str(args.get("repo", "")),
+                int(args.get("limit", 5) or 5),
             )
         elif name == "web_search":
             out = tool_web_search(
