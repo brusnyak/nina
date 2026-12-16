@@ -167,16 +167,18 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
     for raw in text.splitlines():
         if not raw.strip() or raw.strip().startswith("#"):
             continue
-        indent = len(raw) - len(raw.lstrip(" "))
         if ":" not in raw:
             continue
+        indent = len(raw) - len(raw.lstrip(" "))
         key, val = raw.strip().split(":", 1)
         key = key.strip()
         val = val.strip().strip('"').strip("'")
-        if indent == 0 and val == "":
+        if indent == 0 and val == "" and not raw.rstrip().endswith('""') and not raw.rstrip().endswith("''"):
+            # Empty unquoted value at top level = section header (key:)
             section = key
             result.setdefault(section, {})
-        elif indent > 0 and section and isinstance(result.get(section), dict):
+            continue
+        if indent > 0 and section and isinstance(result.get(section), dict):
             result[section][key] = _coerce_scalar(val)
         else:
             section = None
@@ -217,7 +219,9 @@ def load_config(path: Path | None = None) -> NinaConfig:
         model=_str(model_block.get("default", data.get("model")), ""),
         base_url=_str(model_block.get("base_url", data.get("base_url")), ""),
         server_url=_str(sync_block.get("server_url", os.environ.get("NINA_SERVER_URL", "http://localhost:3000"))),
-        update_source=_str(sync_block.get("update_source", os.environ.get("NINA_UPDATE_SOURCE", ""))),
+        update_source=_str(
+            sync_block.get("update_source", data.get("update_source", os.environ.get("NINA_UPDATE_SOURCE", "")))
+        ),
         workdir=_str(data.get("workdir", os.environ.get("NINA_WORKDIR", ""))),
         org_default_budget=int(org_block.get("default_budget", 12000)),
         evi_threshold=float(data.get("evi_threshold", 0.45)),

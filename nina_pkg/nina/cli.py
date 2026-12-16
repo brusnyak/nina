@@ -19,6 +19,7 @@ from .config import (
     get_config_path,
     get_env_path,
     load_config,
+    mask_secrets,
     save_config,
     save_env_key,
 )
@@ -69,7 +70,9 @@ def _print_banner(mode_label: str, cfg: NinaConfig, vault: NinaVault) -> None:
     print(f"{SLATE}{'─' * 68}{RESET}")
 
 
-def _render_turn(res: AgentTurnResult) -> None:
+def _render_turn(res: AgentTurnResult, is_first: bool = True) -> None:
+    sep = f"\n{SLATE}{'─' * 60}{RESET}" if not is_first else ""
+    print(sep)
     parts = [
         res.voc.tier,
         f"VOC {res.voc.voc_score}",
@@ -79,14 +82,17 @@ def _render_turn(res: AgentTurnResult) -> None:
         "Verified" if res.verified else "Unverified",
         f"{res.duration_ms}ms",
     ]
-    print(f"{SLATE}  {' · '.join(parts)}{RESET}")
+    print(f"{SLATE}nina  {' · '.join(parts)}{RESET}")
 
     if res.org_run and res.org_run.get("tickets"):
         for t in res.org_run["tickets"]:
             print(
-                f"{SLATE}    ├─ [{t.get('role_name')}] {t.get('title')} "
+                f"{SLATE}  ├─ [{t.get('role_name')}] {t.get('title')} "
                 f"({t.get('status')}, {t.get('tokens_used', 0)}/{t.get('token_budget', 0)} tok){RESET}"
             )
+
+    if res.rolled_back:
+        print(f"{RED}  [rolled back] {', '.join(res.rolled_back)}{RESET}")
 
     try:
         from rich.console import Console
@@ -310,25 +316,40 @@ def cmd_update() -> int:
     """Seamless self-update: re-install nina-agent into its own venv from the
     configured source (PyPI stable or git main), then verify the CLI still runs.
     No manual pull/reinstall required."""
+    import shutil
+
     cfg = load_config()
-    venv_bin = Path(sys.executable).parent
-    nina_exe = venv_bin / "nina"
+    nina_exe = Path(sys.executable).parent / "nina"
 
     source = cfg.update_source.strip()
     if not source:
-        # Default to the published package (stable) or the origin remote (main).
         spec = "nina-agent[tui]"
         source_label = "PyPI stable (nina-agent[tui])"
     else:
-        spec = source
+        # pipx needs a git+ spec for git URLs.
+        spec = source if source.startswith("git+") else "git+" + source
         source_label = source
 
     print(f"Updating Nina from {source_label} ...")
+
+    pipx_bin = shutil.which("pipx")
+    if not pipx_bin:
+        print(f"{RED}Update failed:{RESET} pipx not found on PATH.")
+        return 1
+
+    # When update_source is configured, reinstall directly from it (git/zipball).
+    # Otherwise upgrade the pinned package from PyPI.
     try:
-        proc = subprocess.run(
-            [str(venv_bin / "python"), "-m", "pip", "install", "--upgrade", "--quiet", spec],
-            capture_output=True, text=True, timeout=120,
-        )
+        if source:
+            proc = subprocess.run(
+                [pipx_bin, "install", "--force", spec],
+                capture_output=True, text=True, timeout=120,
+            )
+        else:
+            proc = subprocess.run(
+                [pipx_bin, "upgrade", "nina-agent"],
+                capture_output=True, text=True, timeout=120,
+            )
         if proc.returncode != 0:
             print(f"{RED}Update failed:{RESET}")
             print(mask_secrets(proc.stderr[-2000:] or proc.stdout[-2000:]))
@@ -532,12 +553,13 @@ def run_repl(session_id: str = "cli_main") -> int:
             continue
 
         try:
+            print(f"{AMBER}you  {RESET}{line}\n")
             res = kernel.run_turn(
                 line,
                 surface="cli",
                 on_status=lambda msg: print(f"{SLATE}  [{msg}]{RESET}"),
             )
-            _render_turn(res)
+            _render_turn(res, is_first=False)
             if res.proposed_ids:
                 _prompt_pending_proposals(vault)
         except KeyboardInterrupt:
