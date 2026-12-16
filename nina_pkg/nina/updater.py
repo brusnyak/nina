@@ -4,6 +4,7 @@ from __future__ import annotations
 import compileall
 import io
 import json
+import posixpath
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,25 @@ import zipfile
 from pathlib import Path
 
 from .config import NinaConfig
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, dest: Path) -> None:
+    """Extract zip members only if every resolved path stays inside dest (zip-slip guard)."""
+    dest_resolved = dest.resolve()
+    for member in zf.infolist():
+        target = Path(posixpath.normpath(member.filename))
+        # Reject absolute paths, drive-letter paths (Windows "C:/..."), and any member
+        # whose normalized path resolves outside the destination directory (zip-slip).
+        if target.is_absolute():
+            raise RuntimeError(f"Unsafe zip member path (zip-slip): {member.filename!r}")
+        if target.parts and (":" in target.parts[0] or target.parts[0] == ".."):
+            raise RuntimeError(f"Unsafe zip member path (zip-slip): {member.filename!r}")
+        candidate = (dest_resolved / target).resolve()
+        try:
+            candidate.relative_to(dest_resolved)
+        except ValueError:
+            raise RuntimeError(f"Unsafe zip member path (zip-slip): {member.filename!r}")
+        zf.extract(member, dest)
 
 
 def sync_from_source(cfg: NinaConfig, target_dir: Path) -> dict[str, object]:
@@ -47,7 +67,7 @@ def sync_from_source(cfg: NinaConfig, target_dir: Path) -> dict[str, object]:
 
         if source.endswith(".zip") or "zipball" in source:
             with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                zf.extractall(staging)
+                _safe_extract_zip(zf, staging)
             candidates = list(staging.rglob("nina/__init__.py"))
             if not candidates:
                 raise RuntimeError("Archive does not contain a valid `nina/` package.")

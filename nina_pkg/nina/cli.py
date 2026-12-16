@@ -5,6 +5,7 @@ import argparse
 import getpass
 import json
 import os
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -26,7 +27,6 @@ from .kernel import AgentTurnResult, NinaKernel
 from .providers import chat_completion, discover_models, resolve_model
 from .telegram_bridge import TelegramBotBridge
 from .tools import run_repo_checks
-from .updater import sync_from_source
 from .vault import NinaVault
 
 try:
@@ -201,10 +201,14 @@ def cmd_doctor(ping_chat: bool = True) -> int:
     cfg = load_config()
     vault = NinaVault()
     workdir = cfg.resolved_workdir()
+    # Nina's own package dir (where the installed/live source lives) — scoping
+    # compileall + pytest here avoids scanning the operator's entire home tree.
+    pkg_dir = Path(__file__).resolve().parent.parent / "nina"
     print(f"\n{BOLD}Nina Diagnostics{RESET}\n")
     print(f"  Config file : {get_config_path()} ({'exists' if get_config_path().exists() else 'defaults'})")
     print(f"  Env secrets : {get_env_path()} ({'exists' if get_env_path().exists() else 'fallback to .env / env'})")
     print(f"  Workdir     : {workdir}")
+    print(f"  Nina package: {pkg_dir}")
     print(f"  Provider    : {cfg.provider} (configured={cfg.model or 'auto'})")
     print(f"  Vault DB    : {vault.db_path} ({vault.stats()})")
 
@@ -225,16 +229,16 @@ def cmd_doctor(ping_chat: bool = True) -> int:
                 sample = (ping.get("content") or ping.get("reasoning_content") or "").strip()[:40]
                 print(f"  BYOK /chat  : {GREEN}ok{RESET} ({ping.get('model')} -> {sample or 'responded'})")
         except Exception as err:
-            print(f"  BYOK check  : {RED}error{RESET} ({err})")
+            print(f"  BYOK check  : {RED}error{RESET} ({mask_secrets(str(err))})")
     else:
         env_name = PROVIDER_DEFAULTS.get(cfg.provider, {}).get("env_key", "API_KEY")
         print(f"  BYOK key    : {AMBER}missing {env_name}{RESET}")
 
-    checks = run_repo_checks(workdir, include_tests=True)
+    checks = run_repo_checks(pkg_dir, include_tests=True)
     if checks.get("ok"):
         print(f"  Self-checks : {GREEN}ok{RESET} ({checks.get('stage')})")
     else:
-        print(f"  Self-checks : {RED}failed{RESET} ({checks.get('stderr') or checks.get('stdout')})")
+        print(f"  Self-checks : {RED}failed{RESET} ({mask_secrets(checks.get('stderr') or checks.get('stdout') or '')})")
 
     try:
         req = urllib.request.Request("https://api.github.com/rate_limit", headers={"User-Agent": "nina-doctor"})
@@ -303,16 +307,52 @@ def cmd_daemon(interval: int = 300) -> int:
 
 
 def cmd_update() -> int:
+    """Seamless self-update: re-install nina-agent into its own venv from the
+    configured source (PyPI stable or git main), then verify the CLI still runs.
+    No manual pull/reinstall required."""
     cfg = load_config()
-    pkg_parent = Path(__file__).resolve().parent.parent
-    print(f"Updating Nina package in {pkg_parent}...")
+    venv_bin = Path(sys.executable).parent
+    nina_exe = venv_bin / "nina"
+
+    source = cfg.update_source.strip()
+    if not source:
+        # Default to the published package (stable) or the origin remote (main).
+        spec = "nina-agent[tui]"
+        source_label = "PyPI stable (nina-agent[tui])"
+    else:
+        spec = source
+        source_label = source
+
+    print(f"Updating Nina from {source_label} ...")
     try:
-        res = sync_from_source(cfg, pkg_parent)
-        print(f"{GREEN}Updated ({res['source']}): {res['updated_count']} item(s).{RESET}")
-        return 0
+        proc = subprocess.run(
+            [str(venv_bin / "python"), "-m", "pip", "install", "--upgrade", "--quiet", spec],
+            capture_output=True, text=True, timeout=120,
+        )
+        if proc.returncode != 0:
+            print(f"{RED}Update failed:{RESET}")
+            print(mask_secrets(proc.stderr[-2000:] or proc.stdout[-2000:]))
+            return 1
     except Exception as err:
-        print(f"{RED}Update failed: {err}{RESET}")
+        print(f"{RED}Update failed:{RESET} {mask_secrets(str(err))}")
         return 1
+
+    # Verify the CLI still runs after the self-update.
+    try:
+        probe = subprocess.run(
+            [str(nina_exe), "--help"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if probe.returncode != 0:
+            print(f"{RED}Update installed but `nina --help` failed.{RESET}")
+            return 1
+    except Exception as err:
+        print(f"{RED}Update installed but CLI check failed:{RESET} {mask_secrets(str(err))}")
+        return 1
+
+    print(f"{GREEN}Nina updated successfully from {source_label}.{RESET}")
+    print(f"  Run {BOLD}nina doctor{RESET} to verify provider and self-checks.")
+    return 0
 
 
 def cmd_telegram() -> int:

@@ -42,9 +42,14 @@ class TestToolsAndKernel(unittest.TestCase):
             self.assertIn("error", blocked_git)
             blocked_env = tool_run_command(ctx, "python3 -c 'print(1)' .env")
             self.assertIn("error", blocked_env)
-            ok = tool_run_command(ctx, "python3 -c 'print(42)'")
+            ok = tool_run_command(ctx, "python3 --version")
             self.assertEqual(ok["returncode"], 0)
-            self.assertEqual(ok["stdout"].strip(), "42")
+            blocked_py_c = tool_run_command(ctx, "python3 -c 'print(42)'")
+            self.assertIn("error", blocked_py_c)
+            blocked_pip_install = tool_run_command(ctx, "pip install requests")
+            self.assertIn("error", blocked_pip_install)
+            ok_pip_list = tool_run_command(ctx, "pip list")
+            self.assertEqual(ok_pip_list["returncode"], 0)
 
     def test_kernel_auto_rollback_on_broken_python_edit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

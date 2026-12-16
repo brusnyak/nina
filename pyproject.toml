@@ -21,7 +21,7 @@ nina = "nina.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["nina_pkg"]
-include = ["nina*"]
+include = ["nina", "nina.tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["nina_pkg/tests"]

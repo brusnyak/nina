@@ -254,6 +254,42 @@ def _valid_secret(val: str | None) -> str | None:
     return None
 
 
+# Provider environment keys whose values should never be printed verbatim.
+SECRET_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "NVIDIA_API_KEY",
+        "NIM_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_API_KEY_2",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "GITHUB_TOKEN",
+    }
+)
+
+
+def redact_secret(value: str | None, *, show: int = 4) -> str:
+    """Return a masked representation of a secret for safe display/logging."""
+    if not value:
+        return "<unset>"
+    if len(value) <= show:
+        return "*" * len(value)
+    return f"{value[:show]}{'*' * (len(value) - show)}"
+
+
+def mask_secrets(text: str) -> str:
+    """Redact any known secret value found inside text (best-effort)."""
+    import re
+
+    for env_name in SECRET_ENV_KEYS:
+        val = os.environ.get(env_name)
+        if val and val in text:
+            text = text.replace(val, redact_secret(val))
+    return text
+
+
 def get_api_key_for_provider(provider: str) -> str | None:
     load_env_layers()
     meta = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai_compatible"])

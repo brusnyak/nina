@@ -70,9 +70,13 @@ def _is_secret_path(rel_or_name: Path) -> bool:
 
 def resolve_safe_path(workdir: Path, rel_path: str) -> Path:
     base = workdir.resolve()
-    cleaned = rel_path.strip().lstrip("/")
+    cleaned = rel_path.strip()
     if not cleaned:
         raise ValueError("Path cannot be empty.")
+    # Reject absolute paths before they get lstripped into relative workdir paths.
+    if os.path.isabs(cleaned):
+        raise ValueError(f"Access denied: absolute path not allowed ({rel_path})")
+    cleaned = cleaned.lstrip("/")
     candidate = (base / cleaned).resolve()
     if candidate != base and not candidate.is_relative_to(base):
         raise ValueError(f"Access denied: path escapes workspace ({rel_path})")
@@ -509,6 +513,43 @@ def run_repo_checks(workdir: Path, include_tests: bool = True) -> dict[str, Any]
     return {"ok": True, "stage": "compileall", "stdout": "Syntax check passed.", "stderr": ""}
 
 
+# Tokens that are never allowed as command arguments — arbitrary code
+# execution or exfiltration vectors.
+FORBIDDEN_ARG_TOKENS = {"-c"}
+
+# pip subcommands that are read-only and safe to run. Anything else
+# (install, download, wheel, etc.) can execute arbitrary code from PyPI.
+PIP_READ_ONLY_SUBCOMMANDS = {"list", "show", "check"}
+
+
+def _command_argv_is_safe(argv: list[str]) -> str | None:
+    """Return an error message if the argv is unsafe, else None."""
+    exe = Path(argv[0]).name
+
+    # No shell metacharacters anywhere — prevents injection via &&, |, ;, $(), etc.
+    for tok in argv:
+        if any(ch in tok for ch in "|&;<>$()`\\"):
+            return f"Unsafe character in argument {tok!r}."
+
+    # python -c <code> is arbitrary code execution; block it entirely.
+    if exe in {"python", "python3"} and "-c" in argv:
+        return "Command `python -c` (arbitrary code) is not allowed. Use `python -m <module>` instead."
+
+    # python -m only allows read-only modules.
+    if exe in {"python", "python3"} and "-m" in argv:
+        idx = argv.index("-m")
+        if idx + 1 < len(argv):
+            mod = argv[idx + 1]
+            if mod not in {"compileall", "pytest", "unittest", "pip"}:
+                return f"Module `{mod}` is not allowed via `python -m`."
+
+    # pip: only read-only subcommands. `pip install` runs arbitrary code from PyPI.
+    if exe == "pip" and len(argv) > 1 and argv[1] not in PIP_READ_ONLY_SUBCOMMANDS:
+        return f"pip subcommand `{argv[1]}` is not allowed. Use one of {sorted(PIP_READ_ONLY_SUBCOMMANDS)}."
+
+    return None
+
+
 def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
     try:
         argv = shlex.split(command)
@@ -524,6 +565,10 @@ def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
         return {"error": f"Git subcommand `{argv[1]}` is blocked for workspace safety."}
     if any(".env" in tok and ".env.example" not in tok for tok in argv):
         return {"error": "Reading or passing .env secret files to commands is blocked."}
+
+    unsafe = _command_argv_is_safe(argv)
+    if unsafe:
+        return {"error": unsafe}
 
     if exe in {"python", "python3"}:
         argv[0] = sys.executable

@@ -1,74 +1,65 @@
-# Nina
+# Nina ☤
 
-Standalone Python autonomous engineering agent with:
+**Nina** is a standalone Python autonomous engineering agent. Single-tenant, BYOK, no lock-in.
 
-- **BYOK Multi-Provider Config** (`~/.nina/.env` + `~/.nina/config.yaml`): NVIDIA NIM (auto-discovered chat-filtered Nemotron models), Gemini, OpenRouter, or any OpenAI-compatible endpoint.
-- **VOC Metareasoning Router**: Routes between `skill_direct`, `bounded_tactical`, and `deep_escalation` based on complexity, mutation risk, skill match, and historical failure rate.
-- **Elastic Budgeted Org**: Decomposes multi-domain goals into scoped role tickets (`Planner`, `Engineer`, `Researcher`, `Reviewer`) with hard token budgets and a reviewer gate.
-- **Temporal SQLite + FTS5 Vault** (`~/.nina/vault.db`): Stores superseding temporal facts, active rules, procedural skills, episodes, evolution proposals, watchers, and EVI logs.
-- **Verified Self-Development Tools**: Path-confined file reads/patches/writes, allowlisted commands, mandatory `compileall` + unit test verification, and automatic snapshot rollback on failure.
-- **Proactive EVI Daemon**: Computes Expected Value of Information (`(Novelty * Actionability * Urgency) - Interruption_Cost`) across local repo checks and GitHub releases/commits, optionally dispatching alerts to Telegram.
+Run it on your hardware, point it at your project, and it plans, reads, patches, verifies, and rolls back its own edits — with a reviewer gate on every mutation and a temporal vault that remembers what worked.
 
----
-
-## 1. Push to a New GitHub Repo
-
-React/UI files and `.env` are already excluded in `.gitignore`. Verify before your first commit:
-
-```bash
-git init
-git status        # Confirm only nina_pkg/, pyproject.toml, install.sh, npm/, README.md, .env.example appear
-git add .
-git commit -m "Initial standalone Python Nina core"
-git branch -M main
-git remote add origin https://github.com/<your-user>/nina.git
-git push -u origin main
+```
+Nina · dev
+provider=nim · model=auto (chat-filtered) · facts=1 · rules=4 · /help
+──────────────────────────────────────────────────────────────────────
 ```
 
----
+## What it is
 
-## 2. One-Command Install
+| Capability | What it does |
+|---|---|
+| **BYOK multi-provider** | NVIDIA NIM (auto-discovered Nemotron chat models), Gemini, OpenRouter, or any OpenAI-compatible endpoint. Secrets live in `~/.nina/.env` (chmod 600), never in `config.yaml`. |
+| **VOC metareasoning router** | Routes each turn between `skill_direct`, `bounded_tactical`, and `deep_escalation` based on complexity, mutation risk, skill match, and historical failure rate. |
+| **Elastic Budgeted Org** | Decomposes multi-domain goals into scoped `Planner`/`Engineer`/`Researcher`/`Reviewer` tickets with hard token budgets and a reviewer gate before mutation. |
+| **Temporal SQLite + FTS5 vault** | `~/.nina/vault.db` stores superseding facts, active rules, procedural skills, episodes, evolution proposals, watchers, and EVI logs. |
+| **Verified self-development** | Path-confined reads/patches/writes, allowlisted commands (`python3`, `pytest`, `git`, `pip`), mandatory `compileall` + unit-test verification, snapshot + automatic rollback on failure. |
+| **Proactive EVI daemon** | Computes Expected Value of Information across local repo checks and GitHub releases/commits; optionally dispatches alerts to Telegram. |
+| **Self-update** | `nina update` pulls via `git pull --ff-only` or a signed zipball, syntax-verifies (`compileall`) before overwriting, and never touches your secrets. |
 
-Choose whichever workflow you prefer:
+## Personality
 
-### Option A — `npx` / `npm` Launcher (zero JS dependencies)
+Nina speaks like an engineer to an engineer: terse, direct, no filler. A one-line question gets a one-line answer. Finished work gets a short report of what changed, what's verified, and what's left — never a replay of the process. No "Great question," no restating the request, no narrating tool calls you can see. Plain claims over adjectives; when unsure, she says so plainly.
+
+## Install
+
+### Recommended — pipx (isolated, one command)
 
 ```bash
-# Run directly from a cloned checkout
-npx ./npm setup
-npx ./npm doctor
-
-# Or install globally as the `nina` command
-npm install -g ./npm
-nina setup
+pipx install "git+https://github.com/brusnyak/nina.git"
+nina setup          # pick provider, paste API key -> ~/.nina/.env
+nina doctor         # verify provider, key, self-checks
+nina                # start interactive CLI
 ```
 
-*(Once published to npm as `nina-agent`, anyone can run `npx nina-agent setup` directly.)*
-
-### Option B — `pipx` or `uv` (recommended for GitHub)
+### Alternative — uv
 
 ```bash
-pipx install "git+https://github.com/<your-user>/nina.git"
-# or
-uv tool install "git+https://github.com/<your-user>/nina.git"
+uv tool install "git+https://github.com/brusnyak/nina.git"
+nina setup && nina doctor && nina
 ```
 
-### Option C — `install.sh` (creates isolated `~/.nina/venv` + `~/.local/bin/nina`)
+### Alternative — install.sh (from a local clone)
 
 ```bash
-# From local clone:
+git clone https://github.com/brusnyak/nina.git
+cd nina
 bash install.sh
-
-# Or remotely from GitHub:
-NINA_REPO_SPEC="git+https://github.com/<your-user>/nina.git" bash -c "$(curl -fsSL https://raw.githubusercontent.com/<your-user>/nina/main/install.sh)"
 ```
 
----
+**What `install.sh` does:** validates Python 3.11+, creates an isolated venv at `~/.nina/venv`, installs `nina-agent[tui]`, and symlinks `~/.local/bin/nina`. No `curl | bash` of remote code by default.
 
-## 3. Setup & Verify
+> ⚠️ The README's older `npx`/`npm` launcher and remote `curl -fsSL ... \| bash install.sh` options reference a `npm/` layout that does not ship in the published `nina-agent` package. Use pipx or `uv tool install` instead.
+
+## First run
 
 ```bash
-# 1. Configure provider & API key (NVIDIA NIM, Gemini, OpenRouter, or custom)
+# 1. Configure provider + API key (key stored in ~/.nina/.env, chmod 600)
 nina setup
 
 # 2. Verify provider discovery, live chat ping, and Python self-checks
@@ -77,42 +68,52 @@ nina doctor
 # 3. Run unit tests + live tool-calling smoke test
 nina test --live
 
-# 4. Run proactive EVI watcher sweep (or continuous background daemon)
+# 4. Run a proactive EVI watcher sweep, or the continuous daemon
 nina pulse
 nina daemon --interval 300
 
-# 5. Launch interactive Nina REPL
+# 5. Start the interactive REPL
 nina
 ```
 
-### Environment Variables
+## Working against a project (not your home dir)
 
-See `.env.example`. Keys resolve in precedence order:
-1. Explicit shell export (`export NVIDIA_API_KEY=...`)
-2. `~/.nina/.env` (created by `nina setup`)
-3. Current workspace `.env`
-
----
-
-## Package Layout
-
-```text
-nina_pkg/
-  nina/
-    cli.py              # CLI commands (setup, doctor, test, pulse, daemon, chat, telegram, update)
-    kernel.py           # Agentic tool loop with parallel reads, verification gate, auto-rollback
-    providers.py        # NVIDIA NIM / OpenRouter / Gemini / OpenAI-compatible client & chat filter
-    voc.py              # Rational Value-of-Computation router
-    org.py              # Elastic Budgeted Org delegation & Reviewer Gate
-    vault.py            # SQLite + FTS5 temporal knowledge, rules, skills, watchers, EVI logs
-    tools.py            # Path-confined self-dev tools & allowlisted command runner
-    daemon.py           # Proactive EVI watcher daemon (local checks, GitHub, Telegram)
-    telegram_bridge.py  # Telegram Bot API bridge
-    bridge.py           # JSON CLI bridge for external dashboards
-    config.py           # Layered .env + YAML/JSON config loader
-    updater.py          # Git/archive sync updater with compileall validation
-  tests/                # Standalone unittest suite
-npm/                    # Zero-dependency Node CLI launcher
-pyproject.toml          # Root Python package definition
-install.sh              # Isolated venv installer
+```bash
+export NINA_WORKDIR=/path/to/your/project
+nina --workdir /path/to/your/project
 ```
+
+`nina doctor` scopes `compileall` + `pytest` to the Nina package directory — it never scans your whole home tree.
+
+## Security
+
+**Threat model:** Nina is a single-tenant personal agent. The only real security boundary is the OS (user account / container / sandbox). In-process heuristics (allowlists, approval gate, secret redaction) prevent accidents, not determined attackers. If you feed Nina untrusted web content or inbound messages, run her under whole-process isolation (Docker / OpenShell / container), not the default local backend.
+
+**Before you paste an API key:**
+
+1. Use a key you can rotate/revoke — don't use a primary account key if avoidable.
+2. `nina setup` writes it to `~/.nina/.env` with mode `0o600`. Verify after setup: `ls -la ~/.nina/.env`.
+3. `doctor` masks all known secret env keys (`NVIDIA_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `TELEGRAM_BOT_TOKEN`, `GITHUB_TOKEN`, …) in error output.
+4. `run_command` allowlists only `python3`, `pytest`, `git`, `pip`; blocks `-c`, shell metacharacters, destructive git subcommands, and `pip install`. `pip` is read-only (`list`/`show`/`check`).
+5. `web_fetch` blocks localhost/private IP resolution, including on HTTP redirects (SSRF guard).
+6. `update` rejects zipball members that escape the staging directory (zip-slip guard) and syntax-verifies before overwriting.
+
+**Secrets resolution precedence:** shell env `>` `~/.nina/.env` `>` workspace `.env`. `.env` and `.env.*` are never readable through Nina's file tools and are excluded from git (`.gitignore`).
+
+```
+# ~/.nina/.env (chmod 600, never committed)
+NVIDIA_API_KEY=...
+GEMINI_API_KEY=...
+OPENROUTER_API_KEY=...
+TELEGRAM_BOT_TOKEN=...
+```
+
+## Contributing
+
+- Security reports: please open privately via GitHub Security Advisories, not public issues.
+- All dependencies in `pyproject.toml` are exact-pinned (no ranges) to avoid supply-chain surprises.
+- Run `pytest nina_pkg/tests/` before submitting changes.
+
+## License
+
+MIT — see `LICENSE`.
