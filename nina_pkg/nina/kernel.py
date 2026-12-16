@@ -73,9 +73,10 @@ class NinaKernel:
             f"VOC Allocation: {voc.tier} (thinking={voc.thinking_level}, score={voc.voc_score})\n\n"
             "YOUR OWN CODE (this nina package):\n"
             "- nina/kernel.py   — agent run loop, tool orchestration, verification gate, auto-rollback\n"
-            "- nina/tools.py    — fs_read/fs_write/fs_patch/fs_glob/fs_grep, run_command, run_checks,\n"
+            "- nina/tools.py    — fs_read/fs_write/fs_patch/fs_glob/fs_grep/fs_symbols, run_command, run_checks,\n"
             "                     rollback_edits, vault_query, vault_upsert_fact, propose_evolution,\n"
-            "                     github_inspect, web_search, web_fetch, delegate_org_tickets\n"
+            "                     github_inspect, github_ingest_issues, web_search, web_fetch, delegate_org_tickets,\n"
+            "                     git_commit (commit to feature branches, never main/master)\n"
             "- nina/config.py   — BYOK config (~/.nina/.env, config.yaml), secret redaction\n"
             "- nina/providers.py — multi-provider chat (NVIDIA NIM, Gemini, OpenRouter, OpenAI-compatible)\n"
             "- nina/vault.py    — SQLite + FTS5 temporal knowledge, rules, skills, episodes\n"
@@ -91,7 +92,10 @@ class NinaKernel:
             "1. Minimum-Action Completeness: Batch independent fs_read, fs_glob, fs_grep, web_search, web_fetch, and vault_query calls in parallel.\n"
             "2. Self-Edit Discipline: Always read target lines with fs_read before fs_patch or fs_write.\n"
             "3. Mandatory Verification: After any code edit, run run_checks before claiming success. Never fabricate outputs.\n"
-            "4. Answer After Tools: Once tool results return, synthesize your final answer. Do not keep calling tools when you already have the information needed.\n"
+            "4. Multi-Step Dev: Continue calling tools until you have what you need\n"
+            "   (read → analyze → patch → verify → commit). Only produce your final answer\n"
+            "   when no more tools are required. Never stop after the first tool result if the\n"
+            "   task still needs more steps.\n"
             "5. Elastic Org: Operate solo by default; invoke delegate_org_tickets only when multi-role execution adds value.\n"
             "6. Honesty & Clean Formatting: Report only tool-verified facts, file paths, and test outcomes. Use plain ASCII punctuation (- instead of em-dashes or non-breaking hyphens) and keep replies concise without noisy header clutter.\n\n"
             f"ACTIVE VAULT RULES:\n{rules_txt}\n\n"
@@ -159,8 +163,11 @@ class NinaKernel:
                     final_reasoning = str(res["reasoning_content"])
 
                 calls = res.get("tool_calls") or []
+                messages.append(res["raw_message"])
+
                 if not calls:
-                    # Mandatory verification gate if files were mutated and not yet verified
+                    # No more tool calls: run the mandatory verification gate if files
+                    # were mutated and not yet verified, then produce the final answer.
                     if ctx.mutated_files and not ctx.verified:
                         if on_status:
                             on_status("Running mandatory verification gate...")
@@ -181,7 +188,6 @@ class NinaKernel:
                         )
                         if not ctx.verified and repair_attempts < 2:
                             repair_attempts += 1
-                            messages.append(res["raw_message"])
                             messages.append(
                                 {
                                     "role": "user",
@@ -194,9 +200,12 @@ class NinaKernel:
                             )
                             continue
                     final_content = (res.get("content") or "").strip()
+                    if not final_content:
+                        final_content = "Completed."
                     break
 
-                messages.append(res["raw_message"])
+                # Execute tool calls (reads in parallel, writes serially) and loop again
+                # so the model can act on results (read -> analyze -> patch -> verify -> commit).
                 read_calls = [c for c in calls if c["name"] in PARALLEL_READ_TOOLS]
                 write_calls = [c for c in calls if c["name"] not in PARALLEL_READ_TOOLS]
 
@@ -231,55 +240,6 @@ class NinaKernel:
                             "content": json.dumps(exec_res["output"])[:6000],
                         }
                     )
-
-                # Synthesize a final answer from tool results without more tool calls.
-                synth = chat_completion(
-                    self.cfg,
-                    messages,
-                    tools=None,
-                    model_override=used_model,
-                    thinking_level=voc.thinking_level,
-                )
-                total_tokens += int((synth.get("usage") or {}).get("total_tokens") or 0)
-                final_content = (synth.get("content") or "").strip()
-                if synth.get("reasoning_content"):
-                    final_reasoning = str(synth["reasoning_content"])
-
-                # If the model returned empty content after tool results, construct
-                # an answer from the tool results so we never fall back to "Completed."
-                if not final_content:
-                    parts: list[str] = []
-                    for ev in messages:
-                        if ev.get("role") != "tool":
-                            continue
-                        try:
-                            data = json.loads(ev.get("content", "{}") or "{}")
-                        except json.JSONDecodeError:
-                            continue
-                        tool_name = ev.get("tool_call_id", "tool")[:8]
-                        if isinstance(data, dict) and "files" in data:
-                            files = data.get("files") or []
-                            parts.append(
-                                f"Found {data.get('total', len(files))} file(s): "
-                                + ", ".join(f"`{f}`" for f in files[:10])
-                                + (f" (+{len(files) - 10} more)" if len(files) > 10 else "")
-                            )
-                        elif isinstance(data, dict) and data.get("returncode") is not None:
-                            parts.append(
-                                f"Command exit code {data['returncode']}: "
-                                f"{(data.get('stdout') or '')[:200].strip()} "
-                                f"{(data.get('stderr') or '')[:200].strip()}"
-                            )
-                        else:
-                            parts.append(str(data)[:200])
-                    if parts:
-                        final_content = "Tool results:\n- " + "\n- ".join(parts)
-                    else:
-                        final_content = (
-                            "I ran the tools but got no usable results back. "
-                            "Try rephrasing your request or check the working directory."
-                        )
-                break
         except KeyboardInterrupt:
             if ctx.mutated_files and not ctx.verified:
                 ctx.rollback_edits()

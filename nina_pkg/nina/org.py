@@ -12,7 +12,7 @@ from .tools import TOOL_DECLARATIONS, ToolContext, execute_tool
 
 ROLE_ALLOWED_TOOLS: dict[str, set[str]] = {
     "Planner": {"fs_glob", "fs_read", "vault_query"},
-    "Engineer": {"fs_glob", "fs_read", "fs_grep", "fs_write", "fs_patch", "run_checks", "github_inspect", "web_fetch"},
+    "Engineer": {"fs_glob", "fs_read", "fs_grep", "fs_write", "fs_patch", "run_checks", "github_inspect", "web_fetch", "git_commit"},
     "Researcher": {"github_inspect", "web_search", "web_fetch", "vault_query", "fs_read"},
     "Reviewer": {"fs_read", "fs_grep", "run_checks", "vault_query"},
 }
