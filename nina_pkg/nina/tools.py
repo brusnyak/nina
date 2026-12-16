@@ -1,0 +1,879 @@
+"""Scoped self-development toolset with path confinement, pre-edit snapshots, verification, and rollback."""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import NinaConfig
+from .vault import NinaVault
+
+IGNORED_DIRS = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "coverage",
+    ".vite",
+}
+
+PARALLEL_READ_TOOLS = {
+    "fs_glob",
+    "fs_read",
+    "fs_grep",
+    "vault_query",
+    "github_inspect",
+    "web_search",
+    "web_fetch",
+}
+
+ALLOWED_COMMANDS = {
+    "python",
+    "python3",
+    "pytest",
+    "git",
+    "pip",
+}
+
+BLOCKED_GIT_SUBCOMMANDS = {"push", "reset", "clean", "checkout", "rebase", "filter-branch"}
+
+
+def _is_secret_path(rel_or_name: Path) -> bool:
+    name = rel_or_name.name.lower()
+    if name == ".env.example":
+        return False
+    if name == ".env" or name.startswith(".env."):
+        return True
+    parts_lower = {p.lower() for p in rel_or_name.parts}
+    if ".git" in parts_lower:
+        return True
+    return False
+
+
+def resolve_safe_path(workdir: Path, rel_path: str) -> Path:
+    base = workdir.resolve()
+    cleaned = rel_path.strip().lstrip("/")
+    if not cleaned:
+        raise ValueError("Path cannot be empty.")
+    candidate = (base / cleaned).resolve()
+    if candidate != base and not candidate.is_relative_to(base):
+        raise ValueError(f"Access denied: path escapes workspace ({rel_path})")
+    rel = candidate.relative_to(base)
+    if _is_secret_path(rel):
+        raise ValueError(f"Access denied: protected secret or git metadata path ({rel_path})")
+    return candidate
+
+
+@dataclass
+class ToolContext:
+    workdir: Path
+    cfg: NinaConfig
+    vault: NinaVault
+    surface: str = "cli"
+    snapshots: dict[Path, str | None] = field(default_factory=dict)
+    mutated_files: list[str] = field(default_factory=list)
+    verified: bool = False
+    verification_note: str = "Read-only turn"
+    proposed_ids: list[str] = field(default_factory=list)
+    org_run: dict[str, Any] | None = None
+    org_runner: Callable[[str, list[dict[str, Any]], "ToolContext"], dict[str, Any]] | None = None
+
+    def snapshot_before_write(self, full_path: Path) -> None:
+        if full_path not in self.snapshots:
+            if full_path.exists() and full_path.is_file():
+                self.snapshots[full_path] = full_path.read_text(encoding="utf-8", errors="replace")
+            else:
+                self.snapshots[full_path] = None
+
+    def rollback_edits(self) -> list[str]:
+        restored: list[str] = []
+        for path, prior in self.snapshots.items():
+            rel = str(path.relative_to(self.workdir.resolve()))
+            if prior is None:
+                if path.exists():
+                    path.unlink()
+                    restored.append(f"removed:{rel}")
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(prior, encoding="utf-8")
+                restored.append(f"restored:{rel}")
+        self.snapshots.clear()
+        self.mutated_files.clear()
+        self.verified = True
+        self.verification_note = "Rolled back broken edits"
+        return restored
+
+
+TOOL_DECLARATIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "fs_glob",
+            "description": "List files inside Nina's working repository, optionally filtered by substring.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Optional substring/extension filter, e.g. '.py' or 'nina_pkg'."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fs_read",
+            "description": "Read a file inside the repository with line numbers.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path, e.g. 'nina_pkg/nina/cli.py'."},
+                    "start_line": {"type": "integer", "description": "Optional 1-indexed start line."},
+                    "end_line": {"type": "integer", "description": "Optional 1-indexed end line."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fs_grep",
+            "description": "Search for a regex or keyword across repository files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Regex or keyword pattern."},
+                    "path_prefix": {"type": "string", "description": "Optional directory prefix filter, e.g. 'nina_pkg'."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fs_write",
+            "description": "Create or overwrite a file (automatically snapshots prior content for rollback).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path."},
+                    "content": {"type": "string", "description": "Complete file content."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fs_patch",
+            "description": "Surgically replace an exact unique snippet in an existing file (snapshots prior content).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path."},
+                    "old_text": {"type": "string", "description": "Exact existing snippet to replace (must match uniquely)."},
+                    "new_text": {"type": "string", "description": "Replacement snippet."},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_checks",
+            "description": "Run Python syntax compilation (compileall) and automated tests (pytest/unittest) in the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "include_tests": {"type": "boolean", "description": "Run test suite after compile check (default true)."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a safe read/test dev command (python3, pytest, git status/diff/log) inside the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Command string, e.g. 'git status --short' or 'pytest -q'."}
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rollback_edits",
+            "description": "Revert all file edits made during the current turn back to their pre-edit snapshots.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vault_query",
+            "description": "Query Nina's SQLite FTS5 Temporal Knowledge Vault for active facts, rules, and skills.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keyword or natural-language query."},
+                    "include_history": {"type": "boolean", "description": "Include superseded historical facts."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vault_upsert_fact",
+            "description": "Store or supersede a temporal fact in Nina's Vault.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string"},
+                    "predicate": {"type": "string"},
+                    "object": {"type": "string"},
+                },
+                "required": ["subject", "predicate", "object"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_evolution",
+            "description": "Propose a new or updated behavioral rule or procedural skill for explicit user approval.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_type": {"type": "string", "description": "'rule' or 'skill'"},
+                    "title": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "expected_delta": {"type": "string"},
+                    "proposed_value": {"type": "string"},
+                    "trigger_keywords": {"type": "array", "items": {"type": "string"}},
+                    "steps": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["target_type", "title", "rationale", "expected_delta", "proposed_value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_inspect",
+            "description": "Inspect a public GitHub repository (summary, releases, issues, contents).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "owner/repo"},
+                    "mode": {"type": "string", "description": "summary | releases | issues | contents"},
+                    "path": {"type": "string", "description": "Path inside repo for contents mode"},
+                },
+                "required": ["repo"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the public web for live documentation, news, packages, or facts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query string."},
+                    "max_results": {"type": "integer", "description": "Max results to return (1-8, default 5)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "Fetch and extract readable text from a public http(s) webpage.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Public http:// or https:// URL."},
+                    "max_chars": {"type": "integer", "description": "Max characters to return (default 6000)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_org_tickets",
+            "description": "Delegate a multi-domain goal into scoped Elastic Budgeted Org tickets (Planner, Engineer, Researcher, Reviewer) with hard-stop token budgets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string"},
+                    "tickets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "role_name": {"type": "string", "description": "Engineer | Researcher | Planner | Reviewer"},
+                                "title": {"type": "string"},
+                                "brief": {"type": "string"},
+                                "token_budget": {"type": "integer"},
+                            },
+                            "required": ["role_name", "title", "brief"],
+                        },
+                    },
+                },
+                "required": ["goal", "tickets"],
+            },
+        },
+    },
+]
+
+
+def _iter_repo_files(workdir: Path) -> list[str]:
+    base = workdir.resolve()
+    files: list[str] = []
+    for root, dirs, filenames in os.walk(base):
+        dirs[:] = [
+            d
+            for d in dirs
+            if d not in IGNORED_DIRS and not d.endswith(".egg-info")
+        ]
+        for fname in filenames:
+            full = Path(root) / fname
+            rel = full.relative_to(base)
+            if _is_secret_path(rel):
+                continue
+            files.append(rel.as_posix())
+    files.sort()
+    return files
+
+
+def tool_fs_glob(ctx: ToolContext, pattern: str | None = None) -> dict[str, Any]:
+    files = _iter_repo_files(ctx.workdir)
+    if pattern:
+        pat = pattern.strip().lower().replace("*", "")
+        files = [f for f in files if pat in f.lower()]
+    return {"files": files[:200], "total": len(files)}
+
+
+def tool_fs_read(ctx: ToolContext, path: str, start_line: int | None = None, end_line: int | None = None) -> dict[str, Any]:
+    full = resolve_safe_path(ctx.workdir, path)
+    if not full.exists() or not full.is_file():
+        return {"error": f"File not found: {path}"}
+    lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
+    s = max(1, int(start_line or 1))
+    e = min(len(lines), int(end_line or min(len(lines), s + 249)))
+    numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
+    return {
+        "path": str(full.relative_to(ctx.workdir.resolve())),
+        "total_lines": len(lines),
+        "start_line": s,
+        "end_line": e,
+        "content": "\n".join(numbered),
+    }
+
+
+def tool_fs_grep(ctx: ToolContext, query: str, path_prefix: str | None = None) -> dict[str, Any]:
+    if not query.strip():
+        return {"error": "Query cannot be empty."}
+    try:
+        regex = re.compile(query, re.IGNORECASE)
+    except re.error:
+        regex = re.compile(re.escape(query), re.IGNORECASE)
+
+    matches: list[dict[str, Any]] = []
+    for rel in _iter_repo_files(ctx.workdir):
+        if path_prefix and not rel.startswith(path_prefix.strip().lstrip("/")):
+            continue
+        full = ctx.workdir.resolve() / rel
+        try:
+            text = full.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for idx, line in enumerate(text.splitlines(), 1):
+            if regex.search(line):
+                matches.append({"file": rel, "line": idx, "text": line.strip()[:180]})
+                if len(matches) >= 50:
+                    return {"matches": matches, "truncated": True}
+    return {"matches": matches, "truncated": False}
+
+
+def tool_fs_write(ctx: ToolContext, path: str, content: str) -> dict[str, Any]:
+    full = resolve_safe_path(ctx.workdir, path)
+    ctx.snapshot_before_write(full)
+    full.parent.mkdir(parents=True, exist_ok=True)
+    full.write_text(content, encoding="utf-8")
+    rel = full.relative_to(ctx.workdir.resolve()).as_posix()
+    if rel not in ctx.mutated_files:
+        ctx.mutated_files.append(rel)
+    ctx.verified = False
+    return {"path": rel, "bytes": len(content.encode("utf-8")), "snapshotted": True}
+
+
+def tool_fs_patch(ctx: ToolContext, path: str, old_text: str, new_text: str) -> dict[str, Any]:
+    full = resolve_safe_path(ctx.workdir, path)
+    if not full.exists() or not full.is_file():
+        return {"error": f"File not found: {path}"}
+    current = full.read_text(encoding="utf-8")
+    count = current.count(old_text)
+    if count == 0:
+        return {"error": f"Target snippet not found in {path}. Read the exact lines first."}
+    if count > 1:
+        return {"error": f"Target snippet matched {count} locations in {path}; include more surrounding context so it is unique."}
+    ctx.snapshot_before_write(full)
+    updated = current.replace(old_text, new_text, 1)
+    full.write_text(updated, encoding="utf-8")
+    rel = full.relative_to(ctx.workdir.resolve()).as_posix()
+    if rel not in ctx.mutated_files:
+        ctx.mutated_files.append(rel)
+    ctx.verified = False
+    return {"path": rel, "replaced": True, "snapshotted": True}
+
+
+def run_repo_checks(workdir: Path, include_tests: bool = True) -> dict[str, Any]:
+    base = workdir.resolve()
+    pkg_dir = base / "nina_pkg" if (base / "nina_pkg").is_dir() else base
+
+    compile_proc = subprocess.run(
+        [sys.executable, "-m", "compileall", "-q", str(pkg_dir)],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if compile_proc.returncode != 0:
+        return {
+            "ok": False,
+            "stage": "compileall",
+            "stdout": compile_proc.stdout[-1500:],
+            "stderr": compile_proc.stderr[-1500:],
+        }
+
+    tests_dir = pkg_dir / "tests"
+    if include_tests and tests_dir.is_dir():
+        test_proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", str(tests_dir)],
+            cwd=str(pkg_dir),
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        # Fallback to unittest if pytest is not installed in this Python environment
+        if test_proc.returncode != 0 and "No module named pytest" in (test_proc.stderr or ""):
+            test_proc = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-s", str(tests_dir)],
+                cwd=str(pkg_dir),
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        return {
+            "ok": test_proc.returncode == 0,
+            "stage": "tests",
+            "returncode": test_proc.returncode,
+            "stdout": test_proc.stdout[-2000:],
+            "stderr": test_proc.stderr[-2000:],
+        }
+
+    return {"ok": True, "stage": "compileall", "stdout": "Syntax check passed.", "stderr": ""}
+
+
+def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
+    try:
+        argv = shlex.split(command)
+    except ValueError as err:
+        return {"error": f"Invalid command syntax: {err}"}
+    if not argv:
+        return {"error": "Empty command."}
+
+    exe = Path(argv[0]).name
+    if exe not in ALLOWED_COMMANDS:
+        return {"error": f"Command `{exe}` is not in allowlist ({sorted(ALLOWED_COMMANDS)})."}
+    if exe == "git" and len(argv) > 1 and argv[1] in BLOCKED_GIT_SUBCOMMANDS:
+        return {"error": f"Git subcommand `{argv[1]}` is blocked for workspace safety."}
+    if any(".env" in tok and ".env.example" not in tok for tok in argv):
+        return {"error": "Reading or passing .env secret files to commands is blocked."}
+
+    if exe in {"python", "python3"}:
+        argv[0] = sys.executable
+
+    proc = subprocess.run(
+        argv,
+        cwd=str(ctx.workdir.resolve()),
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    return {
+        "returncode": proc.returncode,
+        "stdout": proc.stdout[-2500:],
+        "stderr": proc.stderr[-2000:],
+    }
+
+
+def tool_github_inspect(repo: str, mode: str = "summary", path: str = "") -> dict[str, Any]:
+    if "/" not in repo:
+        return {"error": 'repo must be in "owner/name" format.'}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "nina-agent/0.3"}
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+
+    if mode == "releases":
+        url = f"https://api.github.com/repos/{repo}/releases?per_page=3"
+    elif mode == "issues":
+        url = f"https://api.github.com/repos/{repo}/issues?per_page=5&state=open"
+    elif mode == "contents":
+        url = f"https://api.github.com/repos/{repo}/contents/{path.lstrip('/')}"
+    else:
+        url = f"https://api.github.com/repos/{repo}"
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, dict) and mode == "summary":
+        return {
+            "full_name": data.get("full_name"),
+            "description": data.get("description"),
+            "stars": data.get("stargazers_count"),
+            "open_issues": data.get("open_issues_count"),
+            "language": data.get("language"),
+            "html_url": data.get("html_url"),
+        }
+    return {"data": data[:10] if isinstance(data, list) else data}
+
+
+def validate_public_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("URL must use http:// or https:// with a valid hostname.")
+    host = parsed.hostname.lower().strip(".")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local") or host.endswith(".internal"):
+        raise ValueError(f"Access denied: local/internal host ({host})")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as err:
+        raise ValueError(f"Could not resolve host {host}: {err}") from err
+
+    for info in infos:
+        ip_raw = info[4][0].split("%")[0]
+        ip_obj = ipaddress.ip_address(ip_raw)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Access denied: non-public IP address ({ip_raw})")
+    return parsed.geturl()
+
+
+class _HtmlTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._in_title = False
+        self.title = ""
+        self.chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "svg"}:
+            self._skip_depth += 1
+        elif t == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "svg"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif t == "title":
+            self._in_title = False
+        elif t in {"p", "div", "li", "h1", "h2", "h3", "h4", "br", "tr"}:
+            self.chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        text = re.sub(r"\s+", " ", data).strip()
+        if not text:
+            return
+        if self._in_title and not self.title:
+            self.title = text[:160]
+        else:
+            self.chunks.append(text)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str):
+        validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def tool_web_fetch(url: str, max_chars: int = 6000) -> dict[str, Any]:
+    safe_url = validate_public_url(url)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    req = urllib.request.Request(
+        safe_url,
+        headers={
+            "User-Agent": "nina-agent/0.3 (+https://github.com/nina-agent)",
+            "Accept": "text/html,application/json,text/plain;q=0.9,*/*;q=0.5",
+        },
+    )
+    with opener.open(req, timeout=10.0) as resp:
+        final_url = validate_public_url(resp.geturl())
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        raw = resp.read(256_000).decode("utf-8", errors="replace")
+
+    limit = max(500, min(12000, int(max_chars)))
+    if "html" in ctype or "<html" in raw[:400].lower():
+        parser = _HtmlTextParser()
+        parser.feed(raw)
+        clean = re.sub(r"\n{3,}", "\n\n", " ".join(parser.chunks).replace(" \n ", "\n")).strip()
+        return {"url": final_url, "title": parser.title, "content": clean[:limit]}
+    return {"url": final_url, "title": "", "content": raw.strip()[:limit]}
+
+
+class _DdgResultParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: list[dict[str, str]] = []
+        self._in_title_link = False
+        self._in_snippet = False
+        self._cur_title: list[str] = []
+        self._cur_snippet: list[str] = []
+        self._cur_url = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        cls = attr_map.get("class") or ""
+        if tag == "a" and ("result-link" in cls or "result__a" in cls):
+            self._in_title_link = True
+            self._cur_title = []
+            href = attr_map.get("href") or ""
+            if "uddg=" in href:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                self._cur_url = (qs.get("uddg") or [href])[0]
+            else:
+                self._cur_url = href
+        elif tag in {"a", "div", "span", "td"} and ("result-snippet" in cls or "result__snippet" in cls):
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_title_link:
+            self._in_title_link = False
+            title = re.sub(r"\s+", " ", "".join(self._cur_title)).strip()
+            if title and self._cur_url:
+                self.results.append({"title": title, "url": self._cur_url, "snippet": ""})
+        elif self._in_snippet and tag in {"a", "div", "span", "td"}:
+            self._in_snippet = False
+            snippet = re.sub(r"\s+", " ", "".join(self._cur_snippet)).strip()
+            if self.results and snippet and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snippet
+            self._cur_title = []
+            self._cur_snippet = []
+            self._cur_url = ""
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title_link:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+
+def tool_web_search(query: str, max_results: int = 5) -> dict[str, Any]:
+    clean_q = query.strip()
+    if not clean_q:
+        return {"error": "Search query cannot be empty."}
+    limit = max(1, min(8, int(max_results)))
+    results: list[dict[str, str]] = []
+
+    try:
+        encoded = urllib.parse.urlencode({"q": clean_q})
+        req = urllib.request.Request(
+            f"https://lite.duckduckgo.com/lite/?{encoded}",
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) NinaAgent/0.3"},
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            html_body = resp.read(300_000).decode("utf-8", errors="replace")
+        parser = _DdgResultParser()
+        parser.feed(html_body)
+        results = parser.results[:limit]
+    except Exception:
+        results = []
+
+    if not results:
+        try:
+            wiki_qs = urllib.parse.urlencode(
+                {"action": "query", "list": "search", "srsearch": clean_q, "srlimit": str(limit), "format": "json"}
+            )
+            req = urllib.request.Request(
+                f"https://en.wikipedia.org/w/api.php?{wiki_qs}",
+                headers={"User-Agent": "nina-agent/0.3"},
+            )
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for item in data.get("query", {}).get("search", []):
+                title = str(item.get("title") or "")
+                snippet = re.sub(r"<[^>]+>", "", str(item.get("snippet") or "")).strip()
+                slug = urllib.parse.quote(title.replace(" ", "_"))
+                if title:
+                    results.append(
+                        {"title": title, "url": f"https://en.wikipedia.org/wiki/{slug}", "snippet": snippet}
+                    )
+        except Exception:
+            pass
+
+    return {"query": clean_q, "results": results[:limit]}
+
+
+def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    started = time.perf_counter()
+    try:
+        if name == "fs_glob":
+            out = tool_fs_glob(ctx, args.get("pattern"))
+        elif name == "fs_read":
+            out = tool_fs_read(ctx, str(args.get("path", "")), args.get("start_line"), args.get("end_line"))
+        elif name == "fs_grep":
+            out = tool_fs_grep(ctx, str(args.get("query", "")), args.get("path_prefix"))
+        elif name == "fs_write":
+            out = tool_fs_write(ctx, str(args.get("path", "")), str(args.get("content", "")))
+        elif name == "fs_patch":
+            out = tool_fs_patch(ctx, str(args.get("path", "")), str(args.get("old_text", "")), str(args.get("new_text", "")))
+        elif name == "run_checks":
+            include_tests = bool(args.get("include_tests", True))
+            out = run_repo_checks(ctx.workdir, include_tests=include_tests)
+            ctx.verified = bool(out.get("ok"))
+            ctx.verification_note = (
+                f"Checks passed ({out.get('stage')})" if ctx.verified else f"Checks failed ({out.get('stage')})"
+            )
+        elif name == "run_command":
+            out = tool_run_command(ctx, str(args.get("command", "")))
+        elif name == "rollback_edits":
+            out = {"reverted": ctx.rollback_edits()}
+        elif name == "vault_query":
+            facts = ctx.vault.query_active(
+                str(args.get("query", "")),
+                limit=6,
+                include_history=bool(args.get("include_history", False)),
+            )
+            rules = ctx.vault.get_active_rules(ctx.surface)
+            out = {
+                "active_rules": [{"title": r["title"], "content": r["content"]} for r in rules],
+                "facts": [
+                    {
+                        "subject": f["subject"],
+                        "predicate": f["predicate"],
+                        "object": f["object"],
+                        "score": f.get("score"),
+                        "valid_until": f.get("valid_until"),
+                    }
+                    for f in facts
+                ],
+            }
+        elif name == "vault_upsert_fact":
+            out = ctx.vault.upsert_fact(
+                subject=str(args.get("subject", "user")),
+                predicate=str(args.get("predicate", "note")),
+                obj=str(args.get("object", "")),
+                source_surface=ctx.surface,
+            )
+        elif name == "propose_evolution":
+            raw_type = str(args.get("target_type", "rule"))
+            target_type = "skill" if raw_type == "skill" else "rule"
+            skill_meta = (
+                {
+                    "name": str(args.get("title", "custom_skill")).lower().replace(" ", "_"),
+                    "trigger_keywords": [str(k) for k in (args.get("trigger_keywords") or [])],
+                    "steps": [str(s) for s in (args.get("steps") or [])],
+                    "verification_assertion": "run_checks returns ok=true",
+                }
+                if target_type == "skill"
+                else None
+            )
+            prop = ctx.vault.add_proposal(
+                target_type=target_type,
+                title=str(args.get("title", "Proposed Rule")),
+                rationale=str(args.get("rationale", "")),
+                expected_delta=str(args.get("expected_delta", "-1 turn")),
+                proposed_value=str(args.get("proposed_value", "")),
+                skill_meta=skill_meta,
+            )
+            if prop:
+                ctx.proposed_ids.append(prop["id"])
+                out = {"proposal_id": prop["id"], "status": "pending_confirmation"}
+            else:
+                out = {"status": "skipped_duplicate"}
+        elif name == "github_inspect":
+            out = tool_github_inspect(
+                str(args.get("repo", "")),
+                str(args.get("mode", "summary")),
+                str(args.get("path", "")),
+            )
+        elif name == "web_search":
+            out = tool_web_search(
+                str(args.get("query", "")),
+                int(args.get("max_results", 5) or 5),
+            )
+        elif name == "web_fetch":
+            out = tool_web_fetch(
+                str(args.get("url", "")),
+                int(args.get("max_chars", 6000) or 6000),
+            )
+        elif name == "delegate_org_tickets":
+            if ctx.org_runner is None:
+                out = {"error": "Elastic Org runner is not configured in this context."}
+            else:
+                specs = args.get("tickets") if isinstance(args.get("tickets"), list) else []
+                run = ctx.org_runner(str(args.get("goal", "")), specs, ctx)
+                ctx.org_run = run
+                out = run
+        else:
+            out = {"error": f"Unknown tool: {name}"}
+    except Exception as err:
+        out = {"error": str(err)}
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    return {
+        "output": out,
+        "trace": {
+            "name": name,
+            "mode": "parallel_read" if name in PARALLEL_READ_TOOLS else "serial_write",
+            "duration_ms": duration_ms,
+            "ok": not (isinstance(out, dict) and "error" in out),
+        },
+    }

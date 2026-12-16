@@ -1,0 +1,25 @@
+name: Nina CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Compile and test Python core
+        run: |
+          PYTHONPATH=nina_pkg python3 -m compileall -q nina_pkg
+          PYTHONPATH=nina_pkg python3 -m unittest discover -s nina_pkg/tests -v
+      - name: Test npm CLI launcher
+        run: npm --prefix npm test

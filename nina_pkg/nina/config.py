@@ -1,0 +1,285 @@
+"""Hermes-style BYOK configuration: separates secrets (~/.nina/.env) from routing (~/.nina/config.yaml)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def get_nina_home() -> Path:
+    return Path(os.environ.get("NINA_HOME", str(Path.home() / ".nina"))).expanduser()
+
+
+def get_env_path() -> Path:
+    return get_nina_home() / ".env"
+
+
+def get_config_path() -> Path:
+    return get_nina_home() / "config.yaml"
+
+
+NINA_HOME = get_nina_home()
+ENV_PATH = get_env_path()
+CONFIG_PATH = get_config_path()
+
+PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
+    "nim": {
+        "env_key": "NVIDIA_API_KEY",
+        "alt_env_keys": ("NIM_API_KEY",),
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "models_url": "https://integrate.api.nvidia.com/v1/models",
+        "tier_models": {
+            "low": "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "high": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "xhigh": "nvidia/nemotron-3-ultra-550b-a55b",
+        },
+    },
+    "gemini": {
+        "env_key": "GEMINI_API_KEY",
+        "alt_env_keys": ("GOOGLE_API_KEY",),
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "models_url": "https://generativelanguage.googleapis.com/v1beta/models",
+        "tier_models": {
+            "low": "gemini-2.5-flash",
+            "high": "gemini-2.5-pro",
+            "xhigh": "gemini-2.5-pro",
+        },
+    },
+    "openrouter": {
+        "env_key": "OPENROUTER_API_KEY",
+        "alt_env_keys": (),
+        "base_url": "https://openrouter.ai/api/v1",
+        "models_url": "https://openrouter.ai/api/v1/models",
+        "tier_models": {},
+    },
+    "openai_compatible": {
+        "env_key": "OPENAI_API_KEY",
+        "alt_env_keys": (),
+        "base_url": "http://localhost:11434/v1",
+        "models_url": "http://localhost:11434/v1/models",
+        "tier_models": {},
+    },
+}
+
+
+@dataclass
+class NinaConfig:
+    provider: str = "nim"
+    model: str = ""
+    base_url: str = ""
+    server_url: str = "http://localhost:3000"
+    update_source: str = ""
+    workdir: str = ""
+    org_default_budget: int = 12000
+    evi_threshold: float = 0.45
+    max_steps: int = 10
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def resolved_workdir(self) -> Path:
+        raw = self.workdir.strip() or os.environ.get("NINA_WORKDIR", "").strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+        return Path.cwd().resolve()
+
+
+def ensure_nina_home() -> Path:
+    home = get_nina_home()
+    home.mkdir(parents=True, exist_ok=True)
+    return home
+
+
+_FILE_POPULATED: dict[str, str] = {}
+
+
+def load_env_file(path: Path | None = None, *, populate_os: bool = True) -> dict[str, str]:
+    target = path or get_env_path()
+    values: dict[str, str] = {}
+    if not target.exists() or not target.is_file():
+        return values
+    for raw in target.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k:
+            values[k] = v
+            if populate_os and v and k not in os.environ:
+                os.environ[k] = v
+                _FILE_POPULATED[k] = v
+    return values
+
+
+def load_env_layers() -> None:
+    """Load secrets with precedence: shell env > ~/.nina/.env > workspace .env."""
+    load_env_file(get_env_path(), populate_os=True)
+    cwd = Path.cwd().resolve()
+    for candidate in (cwd / ".env", cwd.parent / ".env"):
+        if candidate.exists() and candidate.is_file():
+            load_env_file(candidate, populate_os=True)
+
+
+def save_env_key(key: str, value: str, path: Path | None = None) -> None:
+    ensure_nina_home()
+    target = path or get_env_path()
+    existing = load_env_file(target, populate_os=False)
+    clean_key = key.strip()
+    clean_val = value.strip()
+    existing[clean_key] = clean_val
+    lines = [f'{k}="{v}"' for k, v in sorted(existing.items())]
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    os.environ[clean_key] = clean_val
+    _FILE_POPULATED.pop(clean_key, None)
+
+
+def _coerce_scalar(val: str) -> Any:
+    if val == "":
+        return ""
+    if val.lower() in {"true", "yes"}:
+        return True
+    if val.lower() in {"false", "no"}:
+        return False
+    try:
+        if "." in val:
+            return float(val)
+        return int(val)
+    except ValueError:
+        return val
+
+
+def _parse_simple_yaml(text: str) -> dict[str, Any]:
+    try:
+        import yaml  # type: ignore
+
+        loaded = yaml.safe_load(text)
+        return loaded if isinstance(loaded, dict) else {}
+    except ImportError:
+        pass
+
+    result: dict[str, Any] = {}
+    section: str | None = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.strip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if ":" not in raw:
+            continue
+        key, val = raw.strip().split(":", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if indent == 0 and val == "":
+            section = key
+            result.setdefault(section, {})
+        elif indent > 0 and section and isinstance(result.get(section), dict):
+            result[section][key] = _coerce_scalar(val)
+        else:
+            section = None
+            result[key] = _coerce_scalar(val)
+    return result
+
+
+def _detect_default_provider() -> str:
+    if get_api_key_for_provider("nim"):
+        return "nim"
+    if get_api_key_for_provider("gemini"):
+        return "gemini"
+    if get_api_key_for_provider("openrouter"):
+        return "openrouter"
+    return "nim"
+
+
+def load_config(path: Path | None = None) -> NinaConfig:
+    load_env_layers()
+    cfg_path = path or get_config_path()
+    if not cfg_path.exists():
+        return NinaConfig(
+            provider=_detect_default_provider(),
+            server_url=os.environ.get("NINA_SERVER_URL", "http://localhost:3000"),
+            update_source=os.environ.get("NINA_UPDATE_SOURCE", ""),
+            workdir=os.environ.get("NINA_WORKDIR", ""),
+        )
+    data = _parse_simple_yaml(cfg_path.read_text(encoding="utf-8"))
+    model_block = data.get("model", {}) if isinstance(data.get("model"), dict) else {}
+    org_block = data.get("org", {}) if isinstance(data.get("org"), dict) else {}
+    sync_block = data.get("sync", {}) if isinstance(data.get("sync"), dict) else {}
+
+    def _str(val: Any, default: str = "") -> str:
+        return default if val is None else str(val)
+
+    return NinaConfig(
+        provider=_str(model_block.get("provider", data.get("provider")), _detect_default_provider()),
+        model=_str(model_block.get("default", data.get("model")), ""),
+        base_url=_str(model_block.get("base_url", data.get("base_url")), ""),
+        server_url=_str(sync_block.get("server_url", os.environ.get("NINA_SERVER_URL", "http://localhost:3000"))),
+        update_source=_str(sync_block.get("update_source", os.environ.get("NINA_UPDATE_SOURCE", ""))),
+        workdir=_str(data.get("workdir", os.environ.get("NINA_WORKDIR", ""))),
+        org_default_budget=int(org_block.get("default_budget", 12000)),
+        evi_threshold=float(data.get("evi_threshold", 0.45)),
+        max_steps=int(data.get("max_steps", 10)),
+        extra=data,
+    )
+
+
+def save_config(cfg: NinaConfig, path: Path | None = None) -> None:
+    ensure_nina_home()
+    cfg_path = path or get_config_path()
+    yaml_text = (
+        "# Nina configuration (secrets belong in ~/.nina/.env)\n"
+        "model:\n"
+        f'  provider: "{cfg.provider}"\n'
+        f'  default: "{cfg.model}"\n'
+        f'  base_url: "{cfg.base_url}"\n'
+        "org:\n"
+        f"  default_budget: {cfg.org_default_budget}\n"
+        "sync:\n"
+        f'  server_url: "{cfg.server_url}"\n'
+        f'  update_source: "{cfg.update_source}"\n'
+        f'workdir: "{cfg.workdir}"\n'
+        f"evi_threshold: {cfg.evi_threshold}\n"
+        f"max_steps: {cfg.max_steps}\n"
+    )
+    cfg_path.write_text(yaml_text, encoding="utf-8")
+
+
+def _valid_secret(val: str | None) -> str | None:
+    cleaned = (val or "").strip()
+    if cleaned and not cleaned.startswith("MY_"):
+        return cleaned
+    return None
+
+
+def get_api_key_for_provider(provider: str) -> str | None:
+    load_env_layers()
+    meta = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai_compatible"])
+    candidates = [str(meta["env_key"]), *(str(k) for k in meta.get("alt_env_keys", ()))]
+
+    # 1. Explicit process environment variables (not populated from .env files)
+    for env_name in candidates:
+        raw = os.environ.get(env_name)
+        if raw and _FILE_POPULATED.get(env_name) != raw:
+            valid = _valid_secret(raw)
+            if valid:
+                return valid
+
+    # 2. ~/.nina/.env
+    home_env = load_env_file(get_env_path(), populate_os=False)
+    for env_name in candidates:
+        valid = _valid_secret(home_env.get(env_name))
+        if valid:
+            return valid
+
+    # 3. Workspace .env fallback
+    cwd = Path.cwd().resolve()
+    for p in (cwd / ".env", cwd.parent / ".env"):
+        local_env = load_env_file(p, populate_os=False)
+        for env_name in candidates:
+            valid = _valid_secret(local_env.get(env_name))
+            if valid:
+                return valid
+    return None
