@@ -26,7 +26,7 @@ model add nim/nvidia/nemotron-3.5-super-vl-120b-a12b \
   --thinking toggleable \
   --reasoning-effort high
 
-model large nim/nvidia/nemotron-3.5-super-vl-120b-a12b --thinking --reasoning-effort high
+model large nim/nvidia/nemotron-3.5-super-vl-120b-a12b --think --reasoning-effort high
 
 # Small: fast tier for summarization / routing (Nemotron Lightning 30B).
 model add nim/nvidia/nemotron-3.5-lightning-30b-a3b \
@@ -35,7 +35,7 @@ model add nim/nvidia/nemotron-3.5-lightning-30b-a3b \
   --default-max-tokens 2048 \
   --thinking never
 
-model small nim/nvidia/nemotron-3.5-lightning-30b-a3b --thinking never --max-tokens 2048
+model small nim/nvidia/nemotron-3.5-lightning-30b-a3b --think never --max-tokens 2048
 
 # --- MCP ---------------------------------------------------------------------
 # GitHub MCP: repo access, issues, PRs, releases (needs GITHUB_TOKEN).
@@ -56,9 +56,10 @@ option skill-path ./skills
 option global-skill-path /Users/yegor/.config/crush/skills
 
 # --- Permissions -------------------------------------------------------------
-# Allow dev tooling; mutations still prompt unless sysadmin/yolo.
+# Allow dev tooling unattended; sysadmin = approve without prompting but still logged.
 permissions allow view ls grep glob edit bash
 permissions deny rm
+option default-mode sysadmin
 
 # --- Options -----------------------------------------------------------------
 option default-providers false
