@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Nina project-local Crush config (crushrc)
+# Merges with ~/.config/crush/crushrc; project values win on conflicts.
+# Sets up providers, models, MCP (GitHub + filesystem), skills, hooks,
+# permissions, and UI for autonomous nina development.
+# =============================================================================
+
+# --- Providers ---------------------------------------------------------------
+# NIM (from global). Add Gemini + OpenRouter as BYOK fallbacks.
+provider add nim --type completions --base-url "https://integrate.api.nvidia.com/v1" --api-key "$NIM_6"
+
+provider add gemini --type completions --base-url "https://generativelanguage.googleapis.com/v1beta/openai" --api-key "$GEMINI_API_KEY"
+
+provider add openrouter --type completions --base-url "https://openrouter.ai/api/v1" --api-key "$OPENROUTER_API_KEY"
+
+provider add openai_compatible --type completions --base-url "http://localhost:11434/v1" --api-key "$OPENAI_API_KEY"
+
+# --- Models ------------------------------------------------------------------
+# Large: primary coding model (Nemotron Super VL 120B via NIM).
+model add nim/nvidia/nemotron-3.5-super-vl-120b-a12b \
+  --name "Nemotron Super VL 120B (NIM)" \
+  --context-window 1048576 \
+  --supports-images true \
+  --default-max-tokens 4096 \
+  --thinking toggleable \
+  --reasoning-effort high
+
+model large nim/nvidia/nemotron-3.5-super-vl-120b-a12b --thinking --reasoning-effort high
+
+# Small: fast tier for summarization / routing (Nemotron Lightning 30B).
+model add nim/nvidia/nemotron-3.5-lightning-30b-a3b \
+  --name "Nemotron Lightning 30B (NIM)" \
+  --context-window 1048576 \
+  --default-max-tokens 2048 \
+  --thinking never
+
+model small nim/nvidia/nemotron-3.5-lightning-30b-a3b --thinking never --max-tokens 2048
+
+# --- MCP ---------------------------------------------------------------------
+# GitHub MCP: repo access, issues, PRs, releases (needs GITHUB_TOKEN).
+mcp add github --type http \
+  --url "https://api.githubcopilot.com/mcp/" \
+  --header Authorization "Bearer $GITHUB_TOKEN" \
+  --enabled-tools repos,issues,pull_requests,releases,commits
+
+# Filesystem MCP: read/write project files from Crush side.
+mcp add nina-fs --type stdio \
+  --command npx \
+  --args -y @modelcontextprotocol/server-filesystem \
+  --args /Users/yegor/Developer/nina
+
+# --- Skills ------------------------------------------------------------------
+# Project skills first, then global.
+option skill-path ./skills
+option global-skill-path /Users/yegor/.config/crush/skills
+
+# --- Permissions -------------------------------------------------------------
+# Allow dev tooling; mutations still prompt unless sysadmin/yolo.
+permissions allow view ls grep glob edit bash
+permissions deny rm
+
+# --- Options -----------------------------------------------------------------
+option default-providers false
+option auto-summarize true
+option ui compact true
+option ui diff unified
+option ui exit-banner compact
+option ui timestamps 12h
+option attribution-trailer-style assisted-by
+option attribution-generated-with true
+
+# --- Hooks -------------------------------------------------------------------
+# TurnStart: remind about nina dev principles (verified self-development).
+hook add TurnStart --command '
+echo "{\"context\": \"NINA DEV: read before writing (fs_read first), run compileall + pytest after every edit, snapshot+rollback on failure, allowlisted commands only (python3, pytest, git, pip), no em-dashes, one-line answers when possible. Verify in the real path before reporting.\"}"
+' --name nina-dev-turn-start
+
+# PreToolUse for bash: guard against destructive commands.
+hook add PreToolUse --matcher "^bash$" --command '
+if echo "$CRUSH_TOOL_INPUT_COMMAND" | grep -qE "(rm -rf|sudo|chmod 777|> /dev/|mkfs|dd if=)"; then
+  echo "{\"decision\": \"deny\", \"reason\": \"destructive command blocked by nina dev crushrc\"}"
+else
+  echo "{}"
+fi
+' --name nina-dev-bash-guard

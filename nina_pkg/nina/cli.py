@@ -206,9 +206,13 @@ def cmd_model() -> int:
 def cmd_doctor(ping_chat: bool = True) -> int:
     cfg = load_config()
     vault = NinaVault()
-    workdir = cfg.resolved_workdir()
-    # Nina's own package dir (where the installed/live source lives) — scoping
-    # compileall + pytest here avoids scanning the operator's entire home tree.
+    # Default workdir: config/NINA_WORKDIR if set and not home; otherwise Nina's
+    # own package dir (avoids scanning the operator's entire home tree).
+    raw_wd = cfg.resolved_workdir()
+    if raw_wd == Path.home().resolve():
+        workdir = Path(__file__).resolve().parent.parent / "nina"
+    else:
+        workdir = raw_wd
     pkg_dir = Path(__file__).resolve().parent.parent / "nina"
     print(f"\n{BOLD}Nina Diagnostics{RESET}\n")
     print(f"  Config file : {get_config_path()} ({'exists' if get_config_path().exists() else 'defaults'})")

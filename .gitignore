@@ -46,4 +46,5 @@ nina_pkg/dist/
 *.log
 .env
 .env.*
-!.env.examplenina_pkg/vault.db
+!.env.example
+nina_pkg/vault.db
