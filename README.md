@@ -18,7 +18,9 @@ provider=nim · model=auto (chat-filtered) · facts=1 · rules=4 · /help
 | **VOC metareasoning router** | Routes each turn between `skill_direct`, `bounded_tactical`, and `deep_escalation` based on complexity, mutation risk, skill match, and historical failure rate. |
 | **Elastic Budgeted Org** | Decomposes multi-domain goals into scoped `Planner`/`Engineer`/`Researcher`/`Reviewer` tickets with hard token budgets and a reviewer gate before mutation. |
 | **Temporal SQLite + FTS5 vault** | `~/.nina/vault.db` stores superseding facts, active rules, procedural skills, episodes, evolution proposals, watchers, and EVI logs. |
-| **Verified self-development** | Path-confined reads/patches/writes, allowlisted commands (`python3`, `pytest`, `git`, `pip`), mandatory `compileall` + unit-test verification, snapshot + automatic rollback on failure. |
+| **Verified self-development** | Path-confined reads/patches/writes, allowlisted commands (`python3`, `pytest`, `git`, `pip`), mandatory `compileall` + unit-test verification, snapshot + automatic rollback on failure. **Git commit-to-feature-branch** (`git_commit` tool, never `main`/`master`, never pushes). |
+| **Code intelligence** | `fs_symbols` AST-based symbol index (functions, classes, methods with line numbers) for precise code navigation instead of grep-only edits. |
+| **Issue → task pipeline** | `github_ingest_issues` fetches open GitHub issues and shapes them into Elastic Budgeted Org ticket specs for `delegate_org_tickets`, so nina can pick up real issues and self-dev them. |
 | **Proactive EVI daemon** | Computes Expected Value of Information across local repo checks and GitHub releases/commits; optionally dispatches alerts to Telegram. |
 | **Self-update** | `nina update` pulls via `git pull --ff-only` or a signed zipball, syntax-verifies (`compileall`) before overwriting, and never touches your secrets. |
 
@@ -107,6 +109,33 @@ GEMINI_API_KEY=...
 OPENROUTER_API_KEY=...
 TELEGRAM_BOT_TOKEN=...
 ```
+
+## Documentation
+
+- `CRUSH.md` — dev rules, self-dev safety, personality (Jarvis), command allowlist
+- `docs/architecture/system.md` — system architecture, tool categories, security boundaries, data flow
+- `docs/personality/jarvis.md` — Jarvis vs Ultron vs Friday, vault rules, system prompt persona
+- `docs/self-dev/safety.md` — self-development safety constraints, breakout hardening, evals
+- `docs/shipable/checklist.md` — shipable-without-babysitting checklist, reliability definition, observability
+- `nina_CLI_SCOPE.md` — CLI fix scope & plan (historical)
+
+## Working with nina
+
+```bash
+export NINA_WORKDIR=/path/to/your/project
+nina --workdir /path/to/your/project
+```
+
+Give nina tasks via `nina chat` (interactive) or `nina -p "<prompt>"` (non-interactive). She will read, patch, run `compileall`+`pytest`, roll back on red, and commit to a feature branch (never `main`, never push). You review via `git diff`/`git log` and merge when ready.
+
+### Self-development (nina developing nina)
+
+Set `NINA_WORKDIR` to nina's own repo and give her tasks like:
+
+- "Add unit tests for `fs_symbols` in `nina_pkg/tests/test_tools_and_kernel.py`, run checks, commit to `feature/nina-tests`."
+- "Fix the post-tool synthesis in `kernel.py` so it never returns 'Completed.', verify, commit to `feature/kernel-fix`."
+
+Constraints: read-first, exact-match patch, compileall+pytest gate, auto-rollback on red, single feature branch, never `main`, never push. Human approval required to merge to `main`.
 
 ## Contributing
 

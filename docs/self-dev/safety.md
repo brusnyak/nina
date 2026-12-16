@@ -1,0 +1,45 @@
+# Nina Self-Development Safety
+
+## Status: DO NOT BUILD autonomous self-dev merge to main yet
+
+Autonomous self-modification that merges to `main` without a human approval gate and an OS-level sandbox is **disabled by default**. nina may edit her own code on a feature branch, but promotion to `main` requires explicit human approval.
+
+## Constraints
+
+### Single-branch constraint
+nina commits to **one active self-dev feature branch at a time** (never `main`/`master`/`head`, never pushes). Parallel `feature/*` branches for self-dev are not allowed — require merge/cleanup before starting a new one.
+
+### Read-first enforcement
+Every `fs_write`/`fs_patch` must be preceded by `fs_read` of the exact target lines. `fs_patch` requires `old_text` to occur exactly once (0 matches → error, >1 matches → error). No fuzzy/regex patching.
+
+### Per-patch verification gate
+Run `run_checks` (compileall + pytest) after each mutation, not just at turn end. On red, auto-rollback immediately via `rollback_edits`. Do not attempt repair more than once — roll back and halt self-dev.
+
+### Human merge approval
+Feature-branch commit is allowed, but promotion to `main` requires explicit human approval (e.g., CLI `nina approve-merge <branch>` or PR review). `git_commit` must never target main; `git push` remains blocked entirely (no push tool exists; `push` is in `BLOCKED_GIT_SUBCOMMANDS`).
+
+### Breakout hardening (gap — not yet implemented)
+- Confinement is process-level, not OS-level (no container/seccomp)
+- No outbound network allowlist or egress blocking
+- Secret env vars not scrubbed from subprocess environment
+- **Recommended:** run self-dev turns in a container or unshare mount namespace; add `NINA_NO_NET=1` to strip `web_*`/`github_*` tools during self-dev; scrub secret env vars from `run_command` and `run_repo_checks`
+
+## Tool boundaries
+
+| Tool | Allowed | Blocked |
+|---|---|---|
+| `fs_read`/`fs_patch`/`fs_write` | Paths inside repo root | Absolute paths, `..` escapes, escaping symlinks, `.env`/`.git/*` |
+| `run_command` | `python3`, `pytest`, `git` (read-only), `pip list/show/check` | `python -c`, `pip install`, shell metacharacters, `git push/reset/clean/checkout/rebase/filter-branch`, `.env` args |
+| `web_search`/`web_fetch`/`github_*` | Outbound-only to public endpoints | No localhost/private IP (SSRF guard) |
+| `git_commit` | Feature branches only | `main`/`master`/`head`; no push |
+
+## Existing self-dev evals
+
+`nina_pkg/nina/evals/test_self_dev.py` — 4 deterministic tests (no live model, no network):
+- Edit → `run_checks` passes → `git_commit` to `feature/nina-*` succeeds
+- Refuses `main` branch
+- Broken patch → `run_checks` red → `rollback_edits` restores
+- Path escape (`../outside.txt`) blocked
+- `python3 -c` arbitrary code blocked
+
+**Recommended additions:** single-branch-only enforcement, per-patch verify, human-approval-gated merge simulation, network-egress blocking.
