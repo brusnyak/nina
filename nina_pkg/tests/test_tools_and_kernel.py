@@ -632,6 +632,56 @@ class TestToolsAndKernel(unittest.TestCase):
             line = format_tool_line(read_exec["trace"])
             self.assertIn("✓ fs_read foo.py:1-3", line)
 
+    def test_kernel_compacts_on_context_limit_and_breaks_repeated_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            target.write_text("alpha = 1\n", encoding="utf-8")
+            vault = NinaVault(root / "vault.db")
+            cfg = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b", max_steps=6)
+            kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_loop_compact")
+
+            calls_seen: list[int] = []
+            tool_contents: list[str] = []
+
+            def fake_chat(_cfg, msgs, **_kwargs):
+                calls_seen.append(len(msgs))
+                tool_contents[:] = [m["content"] for m in msgs if m.get("role") == "tool"]
+                idx = len(calls_seen)
+                if idx in {1, 2}:
+                    return {
+                        "model": cfg.model,
+                        "content": "",
+                        "reasoning_content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"p_{idx}",
+                                "type": "function",
+                                "name": "fs_patch",
+                                "arguments": {"path": "app.py", "old_text": "missing_snippet", "new_text": "beta"},
+                            }
+                        ],
+                        "usage": {"total_tokens": 10},
+                        "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
+                    }
+                if idx == 3:
+                    raise RuntimeError("HTTP 400: maximum context length exceeded")
+                return {
+                    "model": cfg.model,
+                    "content": "Recovered cleanly after compaction and loop hint.",
+                    "reasoning_content": "",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 10},
+                    "raw_message": {"role": "assistant", "content": "Recovered cleanly after compaction and loop hint."},
+                }
+
+            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+                res = kernel.run_turn("Update app.py")
+
+            self.assertEqual(len(calls_seen), 4)
+            self.assertTrue(any("loop_breaker" in tc for tc in tool_contents))
+            self.assertEqual(res.content, "Recovered cleanly after compaction and loop hint.")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,10 +6,12 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    APPROVAL_MODES,
     PROVIDER_DEFAULTS,
     NinaConfig,
     get_api_key_for_provider,
     load_config,
+    normalize_approval_mode,
     save_config,
 )
 from .daemon import run_pulse_sweep
@@ -25,7 +27,9 @@ from .vault import NinaVault
 
 SLASH_SPECS: list[dict[str, str]] = [
     {"cmd": "/help", "usage": "/help", "description": "List universal commands"},
-    {"cmd": "/status", "usage": "/status", "description": "Show provider, model, failover chain, cooldowns, and vault"},
+    {"cmd": "/status", "usage": "/status", "description": "Show provider, model, approval mode, cooldowns, and vault"},
+    {"cmd": "/approve", "usage": "/approve [auto|prompt|plan]", "description": "Set tool approval mode (auto, prompt, or read-only plan)"},
+    {"cmd": "/eval", "usage": "/eval [limit]", "description": "Inspect turn self-eval scores, flags, and syntax health"},
     {"cmd": "/doctor", "usage": "/doctor", "description": "Run provider key, model, and repo verification checks"},
     {"cmd": "/checks", "usage": "/checks", "description": "Run compileall + pytest/unittest verification suite"},
     {"cmd": "/pulse", "usage": "/pulse", "description": "Run proactive EVI watcher sweep"},
@@ -172,6 +176,7 @@ def dispatch_slash_command(
 
     if cmd == "/status":
         st = active_vault.stats()
+        ev = active_vault.eval_summary(limit=20)
         chain = configured_fallback_chain(active_cfg)
         cooldowns = get_provider_cooldowns()
         cd_text = (
@@ -179,14 +184,19 @@ def dispatch_slash_command(
             if cooldowns
             else "none"
         )
+        mode_str = normalize_approval_mode(getattr(active_cfg, "approval_mode", "auto"))
         lines = [
-            f"Provider: {active_cfg.provider} (model={active_cfg.model or 'auto'})",
+            f"Provider: {active_cfg.provider} (model={active_cfg.model or 'auto'}) | Approval mode: {mode_str}",
             f"Failover: {' -> '.join(chain) if chain else active_cfg.provider} | cooldowns: {cd_text}",
             f"Session: {session_id} | surface: {surface}",
             f"Workdir: {active_cfg.resolved_workdir()}",
             (
                 f"Vault: {st['active_facts']} facts · {st['rules']} rules · {st['skills']} skills · "
                 f"{st['watchers']} watchers · {st['pending_proposals']} pending proposals"
+            ),
+            (
+                f"Self-eval (last {ev['total']}): avg_score={ev['avg_eval_score']:.2f} · "
+                f"pass_rate={round(ev['pass_rate'] * 100)}% · consecutive_failures={ev['consecutive_failures']}"
             ),
         ]
         return SlashResult(
@@ -195,7 +205,93 @@ def dispatch_slash_command(
             title="status",
             text="\n".join(lines),
             session_id=session_id,
-            data={"stats": st, "fallback_chain": chain, "cooldowns": cooldowns},
+            data={
+                "stats": st,
+                "approval_mode": mode_str,
+                "eval_summary": ev,
+                "fallback_chain": chain,
+                "cooldowns": cooldowns,
+            },
+        )
+
+    if cmd == "/approve":
+        current_mode = normalize_approval_mode(getattr(active_cfg, "approval_mode", "auto"))
+        if not arg:
+            return SlashResult(
+                handled=True,
+                ok=True,
+                title="approve",
+                text=(
+                    f"Approval mode: {current_mode}\n"
+                    "Options: auto (unattended safe edits), prompt (ask before mutating tools), plan (read-only)\n"
+                    "Usage: /approve <auto|prompt|plan>"
+                ),
+                session_id=session_id,
+                data={"approval_mode": current_mode, "available_modes": list(APPROVAL_MODES)},
+            )
+        cand = arg.strip().lower()
+        if cand not in APPROVAL_MODES:
+            return SlashResult(
+                handled=True,
+                ok=False,
+                title="approve",
+                text=f"Invalid approval mode '{cand}'. Choose one of: {', '.join(APPROVAL_MODES)}",
+                emoji="❌",
+                session_id=session_id,
+            )
+        active_cfg.approval_mode = cand
+        save_config(active_cfg)
+        return SlashResult(
+            handled=True,
+            ok=True,
+            title="approve",
+            text=f"Approval mode set to {cand}.",
+            session_id=session_id,
+            data={"approval_mode": cand},
+        )
+
+    if cmd == "/eval":
+        try:
+            limit = max(1, min(100, int(arg))) if arg else 20
+        except ValueError:
+            limit = 20
+        ev = active_vault.eval_summary(limit=limit)
+        episodes = active_vault.list_episodes(limit=min(8, limit))
+        pkg_root = Path(__file__).resolve().parent.parent
+        workdir = active_cfg.resolved_workdir()
+        check_root = pkg_root if workdir == Path.home().resolve() else workdir
+        syntax_chk = run_repo_checks(check_root, include_tests=False)
+        flags_hist = ev.get("recent_flags") or {}
+        flags_text = (
+            ", ".join(f"{k}={v}" for k, v in sorted(flags_hist.items()))
+            if flags_hist
+            else "none"
+        )
+        lines = [
+            f"Nina Self-Eval (window={ev['total']} episodes):",
+            f"  Pass rate: {round(ev['pass_rate'] * 100)}% ({ev.get('verified_count', 0)}/{ev['total']} verified)",
+            f"  Avg score: {ev['avg_eval_score']:.2f} | Consecutive failures: {ev['consecutive_failures']}",
+            f"  Flags: {flags_text}",
+            f"  Repo syntax ({syntax_chk.get('stage')}): {'PASS' if syntax_chk.get('ok') else 'FAIL'}",
+        ]
+        flagged_eps = [ep for ep in episodes if ep.get("eval_flags") or not ep.get("verified")]
+        if flagged_eps:
+            lines.append("")
+            lines.append("Recent flagged or unverified episodes:")
+            for ep in flagged_eps[:5]:
+                fl = ",".join(ep.get("eval_flags") or []) or "UNVERIFIED"
+                lines.append(
+                    f"  - [{ep.get('eval_score', 0.0):.2f} · {fl}] {str(ep.get('goal') or '')[:80]}"
+                )
+        eval_ok = bool(syntax_chk.get("ok")) and int(ev.get("consecutive_failures") or 0) < 2
+        return SlashResult(
+            handled=True,
+            ok=eval_ok,
+            title="eval",
+            text="\n".join(lines),
+            emoji="👍" if eval_ok else "⚠️",
+            session_id=session_id,
+            data={"eval_summary": ev, "episodes": episodes, "syntax_check": syntax_chk},
         )
 
     if cmd in {"/doctor", "/checks", "/test"}:

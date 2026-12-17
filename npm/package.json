@@ -1,26 +1,38 @@
 {
   "name": "nina-agent",
-  "version": "0.4.0",
-  "description": "Zero-bloat CLI bootstrapper for Nina (standalone Python autonomous agent with NVIDIA NIM / BYOK, VOC routing, Elastic Org, and EVI daemon)",
+  "version": "0.4.1",
+  "description": "Standalone autonomous engineering agent CLI & TUI with multi-provider BYOK, VOC routing, Elastic Budgeted Org, and verification gates",
   "type": "module",
   "bin": {
     "nina": "./bin/nina.mjs",
     "nina-agent": "./bin/nina.mjs"
   },
   "scripts": {
+    "prepack": "node scripts/stage-pkg.mjs",
     "test": "node --test test/nina.test.mjs"
   },
   "files": [
-    "bin/nina.mjs"
+    "bin/nina.mjs",
+    "nina_pkg/**"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brusnyak/nina.git"
+  },
+  "homepage": "https://github.com/brusnyak/nina#readme",
+  "bugs": {
+    "url": "https://github.com/brusnyak/nina/issues"
+  },
   "engines": {
     "node": ">=18.0.0"
   },
   "keywords": [
     "ai-agent",
     "autonomous-agent",
+    "coding-agent",
     "nvidia-nim",
     "cli",
+    "tui",
     "nina"
   ],
   "license": "MIT"

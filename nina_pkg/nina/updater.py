@@ -1,4 +1,4 @@
-"""Self-contained `nina update` — pulls git remote or update_source, compiles, and syncs active venv."""
+"""Self-contained `nina update` — supports npm, pipx, uv, local git checkouts, and zipballs."""
 from __future__ import annotations
 
 import compileall
@@ -12,11 +12,38 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import __version__, get_repo_root, get_version_info
 from .config import NinaConfig, get_nina_home
+
+_META_FILE = "install_meta.json"
+
+
+def _meta_path() -> Path:
+    return get_nina_home() / _META_FILE
+
+
+def _load_install_meta() -> dict[str, Any]:
+    p = _meta_path()
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_install_meta(meta: dict[str, Any]) -> None:
+    p = _meta_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    merged = _load_install_meta()
+    merged.update(meta)
+    merged["updated_at"] = datetime.now(timezone.utc).isoformat()
+    p.write_text(json.dumps(merged, indent=2), encoding="utf-8")
 
 
 def _safe_extract_zip(zf: zipfile.ZipFile, dest: Path) -> None:
@@ -105,6 +132,121 @@ def _read_installed_version(python_exe: str | None = None) -> str:
     return get_version_info()["display"]
 
 
+def _remote_git_head(repo_url: str, branch: str = "HEAD") -> str:
+    clean = repo_url.strip()
+    if clean.startswith("git+"):
+        clean = clean[4:]
+    clean = clean.split("#", 1)[0]
+    if "@" in clean.split("://", 1)[-1] and not clean.startswith("git@"):
+        base, _, ref = clean.rpartition("@")
+        if "/" not in ref:
+            clean = base
+            branch = ref
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", clean, branch],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().split()[0][:12]
+    except Exception:
+        pass
+    return ""
+
+
+def _npm_global_pkg_dir(npm_bin: str) -> Path | None:
+    try:
+        proc = subprocess.run(
+            [npm_bin, "root", "-g"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            cand = Path(proc.stdout.strip()) / "nina-agent"
+            if (cand / "package.json").is_file():
+                return cand
+    except Exception:
+        pass
+    return None
+
+
+def _npm_latest_version(npm_bin: str, pkg_name: str = "nina-agent") -> str:
+    try:
+        proc = subprocess.run(
+            [npm_bin, "view", pkg_name, "version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().splitlines()[-1].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _update_via_npm(before: str) -> dict[str, Any]:
+    npm_bin = shutil.which("npm")
+    if not npm_bin:
+        raise RuntimeError("`npm` executable not found on PATH.")
+    latest = _npm_latest_version(npm_bin)
+    current_clean = __version__
+    if latest and latest == current_clean:
+        _save_install_meta({"method": "npm", "version": current_clean})
+        return {
+            "ok": True,
+            "mode": "npm",
+            "source": "npm:nina-agent",
+            "before_version": before,
+            "after_version": before,
+            "already_up_to_date": True,
+            "output": f"Already up to date ({before}).",
+        }
+
+    proc = subprocess.run(
+        [npm_bin, "install", "-g", "nina-agent@latest"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "npm install -g nina-agent@latest failed").strip()
+        raise RuntimeError(detail[-1200:])
+
+    # Sync active Python venv from newly installed npm nina_pkg when bundled
+    pkg_dir = _npm_global_pkg_dir(npm_bin)
+    if pkg_dir and (pkg_dir / "nina_pkg" / "nina").is_dir():
+        bundled = pkg_dir / "nina_pkg"
+        sync_proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", f"{bundled}[tui]"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if sync_proc.returncode != 0:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", str(bundled)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+    after = latest or _read_installed_version()
+    _save_install_meta({"method": "npm", "version": after})
+    return {
+        "ok": True,
+        "mode": "npm",
+        "source": "npm:nina-agent@latest",
+        "before_version": before,
+        "after_version": after,
+        "already_up_to_date": False,
+        "output": "Upgrade complete.",
+    }
+
+
 def sync_from_source(cfg: NinaConfig, target_dir: Path) -> dict[str, Any]:
     """Update Nina package from local git remote or configured update_source zipball."""
     source = cfg.update_source.strip()
@@ -174,10 +316,20 @@ def sync_from_source(cfg: NinaConfig, target_dir: Path) -> dict[str, Any]:
     return {"source": source, "updated_count": len(updated_files), "files": updated_files}
 
 
-def perform_self_update(cfg: NinaConfig, *, source_override: str = "") -> dict[str, Any]:
-    """Unified self-update supporting local git clones, editable venvs, git URLs, zipballs, pipx, and pip."""
+def perform_self_update(
+    cfg: NinaConfig,
+    *,
+    source_override: str = "",
+    method_override: str = "",
+) -> dict[str, Any]:
+    """Unified self-update supporting npm, local git clones, editable venvs, git URLs, zipballs, pipx, and pip."""
     before = get_version_info()["display"]
     explicit = (source_override or cfg.update_source or "").strip()
+    method = (method_override or "").strip().lower()
+
+    # 0. Explicit npm method
+    if method == "npm":
+        return _update_via_npm(before)
 
     # 1. Explicit local directory override
     if explicit and Path(explicit).expanduser().exists():
@@ -198,12 +350,14 @@ def perform_self_update(cfg: NinaConfig, *, source_override: str = "") -> dict[s
             raise RuntimeError("Post-update Python syntax verification failed.")
         _install_local_editable(repo if (repo / "nina_pkg").is_dir() else pkg_dir.parent)
         after = _read_installed_version()
+        _save_install_meta({"method": "local_editable", "version": after})
         return {
             "ok": True,
             "mode": "local_editable",
             "source": str(repo),
             "before_version": before,
             "after_version": after,
+            "already_up_to_date": False,
             "output": "Synced editable install from local repository.",
         }
 
@@ -215,20 +369,23 @@ def perform_self_update(cfg: NinaConfig, *, source_override: str = "") -> dict[s
             pkg_root,
         )
         after = _read_installed_version()
+        _save_install_meta({"method": "archive", "version": after})
         return {
             "ok": True,
             "mode": "archive",
             "source": explicit,
             "before_version": before,
             "after_version": after,
+            "already_up_to_date": False,
             "output": f"Synced {res.get('updated_count', 0)} file(s) from {explicit}.",
         }
 
     # 3. Auto-detected local git checkout (most common developer / push-then-update path)
-    if not explicit:
+    if not explicit and method in {"", "auto", "git"}:
         repo = _discover_local_repo(cfg)
         if repo is not None:
             git_out = "Already up to date."
+            changed = False
             has_remote = subprocess.run(
                 ["git", "remote"],
                 cwd=str(repo),
@@ -245,7 +402,7 @@ def perform_self_update(cfg: NinaConfig, *, source_override: str = "") -> dict[s
                     timeout=5,
                 )
                 if dirty.returncode == 0 and dirty.stdout.strip():
-                    git_out = "Local git tree has uncommitted changes; skipped git pull and refreshed editable package."
+                    git_out = "Local working tree has uncommitted changes; refreshed editable link."
                 else:
                     pull = subprocess.run(
                         ["git", "pull", "--ff-only"],
@@ -257,6 +414,7 @@ def perform_self_update(cfg: NinaConfig, *, source_override: str = "") -> dict[s
                     if pull.returncode != 0:
                         raise RuntimeError(f"git pull failed in {repo}: {(pull.stderr or pull.stdout).strip()}")
                     git_out = pull.stdout.strip() or "Already up to date."
+                    changed = "Already up to date" not in git_out
 
             if not compileall.compile_dir(str(repo / "nina_pkg" / "nina"), quiet=1):
                 raise RuntimeError("Post-pull Python syntax verification failed.")
@@ -267,6 +425,7 @@ def perform_self_update(cfg: NinaConfig, *, source_override: str = "") -> dict[s
                 relinked = True
 
             after = _read_installed_version()
+            _save_install_meta({"method": "git_checkout", "version": after})
             note = f"{git_out} (relinked active venv to {repo / 'nina_pkg'})" if relinked else git_out
             return {
                 "ok": True,
@@ -274,16 +433,39 @@ def perform_self_update(cfg: NinaConfig, *, source_override: str = "") -> dict[s
                 "source": str(repo),
                 "before_version": before,
                 "after_version": after,
+                "already_up_to_date": (not changed and not relinked and before == after),
                 "output": note,
             }
 
-    # 4. Git URL (explicit update_source) or PyPI/pipx/pip fallback
+    # 4. npm launcher / global npm fallback when not inside a git checkout or pipx venv
     in_pipx = "pipx" in Path(sys.executable).parts
+    if not explicit and method in {"", "auto"}:
+        if os.environ.get("NINA_INSTALL_METHOD") == "npm":
+            return _update_via_npm(before)
+        npm_bin = shutil.which("npm")
+        if not in_pipx and npm_bin and _npm_global_pkg_dir(npm_bin) is not None:
+            return _update_via_npm(before)
+
+    # 5. Git URL (explicit update_source) or PyPI/pipx/pip fallback
     pipx_bin = shutil.which("pipx")
+    meta = _load_install_meta()
+    remote_sha = ""
     if explicit:
         spec = explicit if explicit.startswith("git+") or "://" not in explicit else f"git+{explicit}"
         if "subdirectory=" not in spec and spec.startswith("git+"):
             spec = f"{spec}#egg=nina-agent[tui]&subdirectory=nina_pkg"
+        remote_sha = _remote_git_head(explicit)
+        if remote_sha and meta.get("commit") == remote_sha and meta.get("source") == spec:
+            ver_label = f"{__version__} ({remote_sha[:7]})"
+            return {
+                "ok": True,
+                "mode": "pipx" if (in_pipx and pipx_bin) else "pip",
+                "source": spec,
+                "before_version": ver_label,
+                "after_version": ver_label,
+                "already_up_to_date": True,
+                "output": f"Already up to date at {ver_label}.",
+            }
     else:
         default_repo = os.environ.get("NINA_REPO_URL", "https://github.com/brusnyak/nina.git").strip()
         spec = (
@@ -304,12 +486,21 @@ def perform_self_update(cfg: NinaConfig, *, source_override: str = "") -> dict[s
         detail = (proc.stderr or proc.stdout or "Update command failed").strip()
         raise RuntimeError(detail[-1200:])
 
-    after = _read_installed_version()
+    after_base = _read_installed_version()
+    prev_sha = str(meta.get("commit") or "")[:7]
+    before_disp = f"{before} ({prev_sha})" if (prev_sha and "(" not in before) else before
+    after_disp = (
+        f"{after_base} ({remote_sha[:7]})"
+        if (remote_sha and "(" not in after_base)
+        else after_base
+    )
+    _save_install_meta({"method": mode, "source": spec, "version": after_base, "commit": remote_sha})
     return {
         "ok": True,
         "mode": mode,
         "source": spec,
-        "before_version": before,
-        "after_version": after,
-        "output": (proc.stdout or "").strip() or f"Updated via {mode} ({spec}).",
+        "before_version": before_disp,
+        "after_version": after_disp,
+        "already_up_to_date": False,
+        "output": f"Synced from {spec}.",
     }

@@ -141,10 +141,20 @@ export interface SlashCommandMeta {
   description: string;
 }
 
+export interface EvalSummary {
+  total: number;
+  verified_count: number;
+  pass_rate: number;
+  avg_eval_score: number;
+  recent_flags: Record<string, number>;
+  consecutive_failures: number;
+}
+
 export interface NinaStateResponse {
   version?: string;
   provider: string;
   model: string;
+  approval_mode?: string;
   theme?: string;
   available_themes?: string[];
   workdir: string;
@@ -175,6 +185,7 @@ export interface NinaStateResponse {
   };
   slash_commands?: SlashCommandMeta[];
   stats: VaultStats;
+  eval_summary?: EvalSummary;
   watchers: WatcherItem[];
   evi_logs: EviLogItem[];
   proposals: ProposalItem[];
@@ -246,6 +257,9 @@ export interface TurnResponse {
   reasoning_excerpt?: string;
   tool_lines?: string[];
   tools: ToolTraceItem[];
+  eval_score?: number;
+  eval_flags?: string[];
+  approval_mode?: string;
   voc: {
     tier: string;
     thinking_level: string;

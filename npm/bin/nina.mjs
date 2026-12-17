@@ -6,14 +6,26 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const LOCAL_PKG_DIR = path.join(REPO_ROOT, 'nina_pkg');
+const NPM_PKG_ROOT = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(NPM_PKG_ROOT, '..');
+const BUNDLED_PKG_DIR = path.join(NPM_PKG_ROOT, 'nina_pkg');
+const REPO_PKG_DIR = path.join(REPO_ROOT, 'nina_pkg');
 const NINA_HOME = process.env.NINA_HOME || path.join(os.homedir(), '.nina');
 const VENV_DIR = path.join(NINA_HOME, 'venv');
 const IS_WIN = process.platform === 'win32';
 const VENV_PY = IS_WIN
   ? path.join(VENV_DIR, 'Scripts', 'python.exe')
   : path.join(VENV_DIR, 'bin', 'python3');
+
+function resolvePackageSource() {
+  if (fs.existsSync(path.join(BUNDLED_PKG_DIR, 'nina', '__init__.py'))) {
+    return { pkgDir: BUNDLED_PKG_DIR, isEditableRepo: false };
+  }
+  if (fs.existsSync(path.join(REPO_PKG_DIR, 'nina', '__init__.py'))) {
+    return { pkgDir: REPO_PKG_DIR, isEditableRepo: true };
+  }
+  return { pkgDir: null, isEditableRepo: false };
+}
 
 function findSystemPython() {
   const candidates = IS_WIN ? ['python', 'python3'] : ['python3', 'python'];
@@ -26,6 +38,14 @@ function findSystemPython() {
     if (res.status === 0) return cmd;
   }
   return null;
+}
+
+function hasInstalledDeps(pyBin) {
+  const res = spawnSync(pyBin, ['-c', 'import nina, prompt_toolkit, rich'], {
+    stdio: 'ignore',
+    shell: false,
+  });
+  return res.status === 0;
 }
 
 function hasInstalledNina(pyBin) {
@@ -43,7 +63,7 @@ function installedVersion(pyBin) {
 
 function localPackageVersion() {
   try {
-    const pkgJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'npm', 'package.json'), 'utf8'));
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(NPM_PKG_ROOT, 'package.json'), 'utf8'));
     return String(pkgJson.version || '').trim();
   } catch {
     return '';
@@ -52,15 +72,16 @@ function localPackageVersion() {
 
 function ensureBootstrap(sysPy) {
   fs.mkdirSync(NINA_HOME, { recursive: true });
-  const hasLocal = fs.existsSync(LOCAL_PKG_DIR);
+  const { pkgDir, isEditableRepo } = resolvePackageSource();
   const expectedVer = localPackageVersion();
   const currentVer = fs.existsSync(VENV_PY) ? installedVersion(VENV_PY) : '';
-  const needsSync = hasLocal && expectedVer && currentVer && currentVer !== expectedVer;
+  const needsSync = Boolean(pkgDir && expectedVer && currentVer && currentVer !== expectedVer);
+  const needsTuiDeps = fs.existsSync(VENV_PY) && !hasInstalledDeps(VENV_PY);
 
-  if (!fs.existsSync(VENV_PY) || !hasInstalledNina(VENV_PY) || needsSync) {
+  if (!fs.existsSync(VENV_PY) || !hasInstalledNina(VENV_PY) || needsSync || needsTuiDeps) {
     if (!fs.existsSync(VENV_PY)) {
       const mk = spawnSync(sysPy, ['-m', 'venv', VENV_DIR], {
-        stdio: hasLocal ? 'pipe' : 'inherit',
+        stdio: pkgDir ? 'pipe' : 'inherit',
         shell: false,
       });
       if (mk.status !== 0) {
@@ -69,32 +90,42 @@ function ensureBootstrap(sysPy) {
         } catch {
           // Ignore cleanup failure
         }
-        if (hasLocal) {
-          return { python: sysPy, useLocalPythonPath: true };
+        if (pkgDir) {
+          return { python: sysPy, fallbackPath: pkgDir, isEditableRepo };
         }
-        process.stderr.write('Failed to create Python virtual environment (~/.nina/venv). Ensure python3-venv or uv is installed.\n');
+        process.stderr.write('Failed to create Python virtual environment (~/.nina/venv). Ensure python3-venv is installed.\n');
         process.exit(1);
       }
     }
 
-    const pipArgs = hasLocal
-      ? ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '-e', LOCAL_PKG_DIR]
-      : ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', process.env.NINA_INSTALL_SPEC || 'nina-agent'];
+    const spec = pkgDir
+      ? `${pkgDir}[tui]`
+      : process.env.NINA_INSTALL_SPEC || 'nina-agent[tui]';
+    const pipArgs = isEditableRepo
+      ? ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '-e', spec]
+      : ['-m', 'pip', 'install', '--upgrade', '--quiet', '--disable-pip-version-check', spec];
 
-    const pipInstall = spawnSync(VENV_PY, pipArgs, {
-      stdio: hasLocal ? 'pipe' : 'inherit',
+    let pipInstall = spawnSync(VENV_PY, pipArgs, {
+      stdio: pkgDir ? 'pipe' : 'inherit',
       shell: false,
     });
+    if (pipInstall.status !== 0 && pkgDir) {
+      // Offline fallback: install core package without extra wheels if TUI wheels cannot be fetched
+      const plainArgs = isEditableRepo
+        ? ['-m', 'pip', 'install', '--quiet', '--no-deps', '--disable-pip-version-check', '-e', pkgDir]
+        : ['-m', 'pip', 'install', '--upgrade', '--quiet', '--no-deps', '--disable-pip-version-check', pkgDir];
+      pipInstall = spawnSync(VENV_PY, plainArgs, { stdio: 'pipe', shell: false });
+    }
     if (pipInstall.status !== 0) {
-      if (hasLocal) {
-        return { python: sysPy, useLocalPythonPath: true };
+      if (pkgDir) {
+        return { python: sysPy, fallbackPath: pkgDir, isEditableRepo };
       }
       process.stderr.write('Failed to install Nina into ~/.nina/venv.\n');
       process.exit(1);
     }
   }
 
-  return { python: VENV_PY, useLocalPythonPath: false };
+  return { python: VENV_PY, fallbackPath: null, isEditableRepo };
 }
 
 function main() {
@@ -105,12 +136,18 @@ function main() {
     process.exit(1);
   }
 
-  const { python, useLocalPythonPath } = ensureBootstrap(sysPy);
-  const env = { ...process.env };
-  if (useLocalPythonPath) {
+  const { python, fallbackPath, isEditableRepo } = ensureBootstrap(sysPy);
+  const env = {
+    ...process.env,
+    NINA_NPM_PACKAGE_VERSION: localPackageVersion(),
+  };
+  if (!isEditableRepo && !env.NINA_INSTALL_METHOD) {
+    env.NINA_INSTALL_METHOD = 'npm';
+  }
+  if (fallbackPath) {
     env.PYTHONPATH = env.PYTHONPATH
-      ? `${LOCAL_PKG_DIR}${path.delimiter}${env.PYTHONPATH}`
-      : LOCAL_PKG_DIR;
+      ? `${fallbackPath}${path.delimiter}${env.PYTHONPATH}`
+      : fallbackPath;
   }
 
   const run = spawnSync(python, ['-m', 'nina.cli', ...args], {

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional tag label for manual verification build"
+        description: "Optional semver label for dry-run / manual verification (e.g. v0.4.1)"
         required: false
-        default: "dry-run"
+        default: ""
 
 permissions:
   contents: write
@@ -23,40 +23,111 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Install and run full test + eval gate
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install and run full Python test + eval gate
+        env:
+          NINA_HOME: ${{ runner.temp }}/nina_home_verify
         run: |
           python -m pip install --upgrade pip
           pip install -e "./nina_pkg[all]"
           python -m compileall -q nina_pkg
           python -m pytest -v nina_pkg/tests nina_pkg/nina/evals
+      - name: Run Node launcher tests
+        run: node --test npm/test/nina.test.mjs
 
   build-and-publish:
-    name: Build & Publish Release
+    name: Build & Publish (npm + PyPI + GitHub Release)
     runs-on: ubuntu-latest
     needs: [verify]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Build wheel and sdist
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Resolve release version & sync manifests when tagged
+        id: meta
+        run: |
+          RAW_TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME#v}"
+          elif [ -n "${{ github.event.inputs.tag }}" ]; then
+            RAW_TAG="${{ github.event.inputs.tag }}"
+            RAW_TAG="${RAW_TAG#v}"
+          fi
+          if [ -n "${RAW_TAG}" ]; then
+            python3 - <<PY
+          import json, pathlib, re
+          ver = "${RAW_TAG}"
+          init_p = pathlib.Path("nina_pkg/nina/__init__.py")
+          init_p.write_text(re.sub(r'__version__\s*=\s*"[^"]+"', f'__version__ = "{ver}"', init_p.read_text()))
+          for toml_path in ("pyproject.toml", "nina_pkg/pyproject.toml"):
+              p = pathlib.Path(toml_path)
+              p.write_text(re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', p.read_text()))
+          pkg_p = pathlib.Path("npm/package.json")
+          pkg = json.loads(pkg_p.read_text())
+          pkg["version"] = ver
+          pkg_p.write_text(json.dumps(pkg, indent=2) + "\n")
+          print(f"Synced release version to {ver}")
+          PY
+          fi
+          VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('npm/package.json','utf8')).version)")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Python wheel and sdist
         run: |
           python -m pip install --upgrade pip
           pip install build twine
           python -m build
           twine check dist/*
+
+      - name: Stage bundled npm package, verify launcher & pack tarball
+        run: |
+          node npm/scripts/stage-pkg.mjs
+          node --test npm/test/nina.test.mjs
+          cd npm && npm pack
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: nina-agent-dist
-          path: dist/*
+          path: |
+            dist/*
+            npm/*.tgz
+
+      - name: Publish to npm (when NPM_TOKEN secret is set)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::notice::NPM_TOKEN secret is not set; skipping npm publish."
+            exit 0
+          fi
+          if npm view "nina-agent@${VER}" version >/dev/null 2>&1; then
+            echo "::notice::nina-agent@${VER} already published on npm; skipping duplicate publish."
+            exit 0
+          fi
+          cd npm
+          npm publish --access public
+
       - name: Create GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: |
+            dist/*
+            npm/*.tgz
           generate_release_notes: true
+
       - name: Publish to PyPI (when PYPI_API_TOKEN secret is set)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -64,7 +135,7 @@ jobs:
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: |
           if [ -n "$TWINE_PASSWORD" ]; then
-            twine upload dist/*
+            twine upload --skip-existing dist/*
           else
-            echo "PYPI_API_TOKEN not configured; skipping PyPI upload."
+            echo "::notice::PYPI_API_TOKEN secret not configured; skipping PyPI upload."
           fi

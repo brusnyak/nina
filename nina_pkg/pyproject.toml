@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nina-agent"
-version = "0.4.0"
+version = "0.4.1"
 description = "Nina: standalone Python autonomous agent with BYOK multi-provider support, VOC routing, Elastic Budgeted Org, temporal FTS5 vault, and verified self-development tools."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -21,7 +21,10 @@ nina = "nina.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["nina", "nina.tests"]
+include = ["nina"]
+
+[tool.setuptools.package-data]
+nina = ["skills/*.md", "skills/*/*.md", "skills/*/scripts/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

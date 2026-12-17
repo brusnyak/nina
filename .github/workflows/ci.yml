@@ -5,6 +5,7 @@ on:
     branches: [main, "feature/**", "fix/**"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,13 +33,17 @@ jobs:
       - name: Compile check
         run: python -m compileall -q nina_pkg
       - name: Run unit tests and deterministic evals
-        run: python -m pytest -v nina_pkg/tests nina_pkg/nina/evals
-      - name: Smoke check CLI and JSON bridge
         env:
-          NINA_HOME: ${{ runner.temp }}/nina_home
+          NINA_HOME: ${{ runner.temp }}/nina_home_pytest
+        run: python -m pytest -v nina_pkg/tests nina_pkg/nina/evals
+      - name: Smoke check CLI, TUI import, and JSON bridge
+        env:
+          NINA_HOME: ${{ runner.temp }}/nina_home_smoke
           NINA_WORKDIR: ${{ github.workspace }}
         run: |
           nina --help
+          nina --version
+          python -c "from nina.tui import NinaTui, filter_slash_commands; assert filter_slash_commands('/th')[0]['cmd'] == '/theme'"
           PYTHONPATH=nina_pkg python -m nina.bridge state
           PYTHONPATH=nina_pkg python -m nina.bridge test
 
@@ -49,7 +54,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -60,8 +65,25 @@ jobs:
             echo "Secret env file tracked in git: $tracked_env"
             exit 1
           fi
+      - name: Verify version parity across Python & npm manifests
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+          init_ver = re.search(r'__version__\s*=\s*"([^"]+)"', pathlib.Path("nina_pkg/nina/__init__.py").read_text()).group(1)
+          root_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pathlib.Path("pyproject.toml").read_text()).group(1)
+          pkg_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pathlib.Path("nina_pkg/pyproject.toml").read_text()).group(1)
+          npm_ver = json.loads(pathlib.Path("npm/package.json").read_text())["version"]
+          versions = {"__init__": init_ver, "root_pyproject": root_ver, "pkg_pyproject": pkg_ver, "npm": npm_ver}
+          print("Versions:", versions)
+          assert len(set(versions.values())) == 1, f"Version mismatch: {versions}"
+          PY
       - name: Test Node CLI launcher
         run: node --test npm/test/nina.test.mjs
+      - name: Verify npm package staging & tarball dry-run
+        run: |
+          node npm/scripts/stage-pkg.mjs
+          cd npm && npm pack --dry-run
+          rm -rf nina_pkg
       - name: Verify web workspace if present
         run: |
           if [ -f package.json ]; then
@@ -78,15 +100,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Build and check distributions
         run: |
           python -m pip install --upgrade pip
           pip install build twine
           python -m build
           twine check dist/*
-      - name: Verify isolated wheel install
+      - name: Verify isolated wheel install & packaged skills
         run: |
           python -m venv "${{ runner.temp }}/wheel_venv"
           "${{ runner.temp }}/wheel_venv/bin/pip" install --quiet dist/*.whl
           "${{ runner.temp }}/wheel_venv/bin/nina" --help
+          "${{ runner.temp }}/wheel_venv/bin/python" -c "import pathlib, nina; skills = list((pathlib.Path(nina.__file__).parent / 'skills').glob('*/SKILL.md')); assert skills, 'Missing packaged SKILL.md files'"

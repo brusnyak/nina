@@ -7,7 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 from .config import PROVIDER_DEFAULTS, NinaConfig, get_api_key_for_provider
 from .vault import NinaVault
@@ -193,6 +193,247 @@ def _http_json(
     raise last_err or RuntimeError(f"Request failed for {url}")
 
 
+def _normalize_chat_response(provider: str, model: str, res: dict[str, Any]) -> dict[str, Any]:
+    if res.get("error"):
+        raise RuntimeError(f"Provider error ({provider}): {res['error']}")
+    choices = res.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(f"Provider ({provider}) returned no completion choices.")
+    choice = choices[0] if isinstance(choices[0], dict) else {}
+    msg = choice.get("message") or {}
+    tool_calls = _parse_tool_calls(msg.get("tool_calls") or [])
+    content = msg.get("content") or ""
+    reasoning_content = msg.get("reasoning_content") or ""
+    return {
+        "provider": provider,
+        "model": res.get("model", model),
+        "content": content,
+        "reasoning_content": reasoning_content,
+        "tool_calls": tool_calls,
+        "usage": res.get("usage") or {},
+        "raw_message": {
+            "role": "assistant",
+            "content": msg.get("content") if msg.get("content") is not None else "",
+            **(
+                {
+                    "tool_calls": [
+                        {
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": tc["function"],
+                        }
+                        for tc in tool_calls
+                    ]
+                }
+                if tool_calls
+                else {}
+            ),
+        },
+    }
+
+
+def _http_sse_chat(
+    provider: str,
+    model: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    payload: dict[str, Any],
+    timeout: float = 90.0,
+    max_retries: int = 2,
+    on_token: Callable[[str], None] | None = None,
+    on_reasoning_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    req_headers = {
+        "Accept": "text/event-stream, application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "nina-agent/0.4",
+    }
+    if headers:
+        req_headers.update(headers)
+    stream_payload = dict(payload)
+    stream_payload["stream"] = True
+    data = json.dumps(stream_payload).encode("utf-8")
+
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise KeyboardInterrupt("Cancelled by user")
+        req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+        tokens_started = False
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp_headers = getattr(resp, "headers", None)
+                ctype = str(resp_headers.get("Content-Type", "") if resp_headers else "").lower()
+                if "application/json" in ctype and "text/event-stream" not in ctype:
+                    raw_text = resp.read().decode("utf-8", errors="replace")
+                    parsed = json.loads(raw_text)
+                    if not isinstance(parsed, dict):
+                        raise RuntimeError(f"Unexpected JSON type from {url}: {type(parsed).__name__}")
+                    normalized = _normalize_chat_response(provider, model, parsed)
+                    if normalized.get("reasoning_content") and on_reasoning_token is not None:
+                        on_reasoning_token(normalized["reasoning_content"])
+                    if normalized.get("content") and on_token is not None:
+                        on_token(normalized["content"])
+                    return normalized
+
+                resolved_model = model
+                usage: dict[str, Any] = {}
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                tc_buckets: dict[int, dict[str, Any]] = {}
+                saw_choice = False
+
+                for raw_line in resp:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise KeyboardInterrupt("Cancelled by user")
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith(":") or stripped.startswith("event:"):
+                        continue
+                    if not stripped.startswith("data:"):
+                        # Handle fallback where server omits Content-Type and sends plain JSON
+                        if not saw_choice and stripped.startswith("{"):
+                            try:
+                                parsed = json.loads(stripped)
+                                if isinstance(parsed, dict) and ("choices" in parsed or "error" in parsed):
+                                    normalized = _normalize_chat_response(provider, model, parsed)
+                                    if normalized.get("reasoning_content") and on_reasoning_token is not None:
+                                        on_reasoning_token(normalized["reasoning_content"])
+                                    if normalized.get("content") and on_token is not None:
+                                        on_token(normalized["content"])
+                                    return normalized
+                            except json.JSONDecodeError:
+                                pass
+                        continue
+                    data_str = stripped[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        if data_str == "[DONE]":
+                            break
+                        continue
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error"):
+                        raise RuntimeError(f"Provider error ({provider}): {chunk['error']}")
+                    if chunk.get("model"):
+                        resolved_model = str(chunk["model"])
+                    if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                        usage = chunk["usage"]
+
+                    choices = chunk.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    saw_choice = True
+                    choice = choices[0] if isinstance(choices[0], dict) else {}
+                    delta = choice.get("delta")
+                    if not isinstance(delta, dict):
+                        delta = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+
+                    r_piece = delta.get("reasoning_content")
+                    if isinstance(r_piece, str) and r_piece:
+                        tokens_started = True
+                        reasoning_parts.append(r_piece)
+                        if on_reasoning_token is not None:
+                            on_reasoning_token(r_piece)
+
+                    c_piece = delta.get("content")
+                    if isinstance(c_piece, str) and c_piece:
+                        tokens_started = True
+                        content_parts.append(c_piece)
+                        if on_token is not None:
+                            on_token(c_piece)
+
+                    raw_tcs = delta.get("tool_calls")
+                    if isinstance(raw_tcs, list):
+                        for pos, tc in enumerate(raw_tcs):
+                            if not isinstance(tc, dict):
+                                continue
+                            tokens_started = True
+                            idx = int(tc.get("index", pos) or 0)
+                            bucket = tc_buckets.setdefault(
+                                idx,
+                                {"id": "", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tc.get("id"):
+                                bucket["id"] = str(tc["id"])
+                            fn = tc.get("function")
+                            if isinstance(fn, dict):
+                                fn_name = fn.get("name")
+                                if isinstance(fn_name, str) and fn_name:
+                                    if bucket["function"]["name"] != fn_name:
+                                        bucket["function"]["name"] += fn_name
+                                fn_args = fn.get("arguments")
+                                if isinstance(fn_args, str) and fn_args:
+                                    bucket["function"]["arguments"] += fn_args
+                                elif isinstance(fn_args, dict):
+                                    bucket["function"]["arguments"] = json.dumps(fn_args)
+
+                if cancel_event is not None and cancel_event.is_set():
+                    raise KeyboardInterrupt("Cancelled by user")
+                if not saw_choice and not content_parts and not tc_buckets:
+                    raise RuntimeError(f"Provider ({provider}) returned no completion choices.")
+
+                ordered_calls = [tc_buckets[i] for i in sorted(tc_buckets)]
+                tool_calls = _parse_tool_calls(ordered_calls)
+                content = "".join(content_parts)
+                reasoning_content = "".join(reasoning_parts)
+                return {
+                    "provider": provider,
+                    "model": resolved_model,
+                    "content": content,
+                    "reasoning_content": reasoning_content,
+                    "tool_calls": tool_calls,
+                    "usage": usage,
+                    "raw_message": {
+                        "role": "assistant",
+                        "content": content,
+                        **(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "id": tc["id"],
+                                        "type": "function",
+                                        "function": tc["function"],
+                                    }
+                                    for tc in tool_calls
+                                ]
+                            }
+                            if tool_calls
+                            else {}
+                        ),
+                    },
+                }
+        except KeyboardInterrupt:
+            raise
+        except urllib.error.HTTPError as err:
+            body = err.read().decode("utf-8", errors="replace")[:400]
+            last_err = RuntimeError(f"HTTP {err.code} from {url}: {body}")
+            if not tokens_started and err.code in {429, 500, 502, 503, 504} and attempt < max_retries:
+                retry_after_raw = err.headers.get("Retry-After") if err.headers else None
+                delay = 1.0 * (2**attempt)
+                if retry_after_raw:
+                    try:
+                        delay = min(15.0, max(0.5, float(retry_after_raw)))
+                    except ValueError:
+                        pass
+                time.sleep(delay)
+                continue
+            raise last_err from err
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
+            last_err = RuntimeError(f"Network error contacting {url}: {err}")
+            if not tokens_started and attempt < max_retries:
+                time.sleep(1.0 * (2**attempt))
+                continue
+            raise last_err from err
+
+    raise last_err or RuntimeError(f"Request failed for {url}")
+
+
 def discover_models(cfg: NinaConfig, chat_only: bool = True) -> list[str]:
     """Query the active provider's live /models endpoint and optionally filter to chat-capable models."""
     provider = cfg.provider
@@ -305,6 +546,10 @@ def _chat_completion_litellm(
     temperature: float = 0.25,
     max_tokens: int = 4096,
     timeout: float = 90.0,
+    stream: bool = False,
+    on_token: Callable[[str], None] | None = None,
+    on_reasoning_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Optional OSS LiteLLM SDK backend (supports 100+ providers when `litellm` is installed)."""
     import litellm  # type: ignore
@@ -312,12 +557,14 @@ def _chat_completion_litellm(
     model = resolve_model(cfg, thinking_level=thinking_level, model_override=model_override)
     if "/" not in model and cfg.provider in {"gemini", "anthropic", "openrouter"}:
         model = f"{cfg.provider}/{model}"
+    want_stream = bool(stream or on_token is not None or on_reasoning_token is not None)
     kwargs: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
         "timeout": timeout,
+        "stream": want_stream,
     }
     api_key = get_api_key_for_provider(cfg.provider)
     if api_key:
@@ -327,6 +574,78 @@ def _chat_completion_litellm(
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = "auto"
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise KeyboardInterrupt("Cancelled by user")
+
+    if want_stream:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tc_buckets: dict[int, dict[str, Any]] = {}
+        resolved_model = model
+        usage: dict[str, Any] = {}
+        for chunk in litellm.completion(**kwargs):
+            if cancel_event is not None and cancel_event.is_set():
+                raise KeyboardInterrupt("Cancelled by user")
+            if getattr(chunk, "model", None):
+                resolved_model = str(chunk.model)
+            if getattr(chunk, "usage", None):
+                usage = dict(chunk.usage or {})
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+            r_piece = getattr(delta, "reasoning_content", None)
+            if isinstance(r_piece, str) and r_piece:
+                reasoning_parts.append(r_piece)
+                if on_reasoning_token is not None:
+                    on_reasoning_token(r_piece)
+            c_piece = getattr(delta, "content", None)
+            if isinstance(c_piece, str) and c_piece:
+                content_parts.append(c_piece)
+                if on_token is not None:
+                    on_token(c_piece)
+            raw_tcs = getattr(delta, "tool_calls", None) or []
+            for pos, tc in enumerate(raw_tcs):
+                idx = int(getattr(tc, "index", pos) or 0)
+                bucket = tc_buckets.setdefault(idx, {"id": "", "function": {"name": "", "arguments": ""}})
+                if getattr(tc, "id", None):
+                    bucket["id"] = str(tc.id)
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    fn_name = getattr(fn, "name", None)
+                    if isinstance(fn_name, str) and fn_name and bucket["function"]["name"] != fn_name:
+                        bucket["function"]["name"] += fn_name
+                    fn_args = getattr(fn, "arguments", None)
+                    if isinstance(fn_args, str) and fn_args:
+                        bucket["function"]["arguments"] += fn_args
+        tool_calls = _parse_tool_calls([tc_buckets[i] for i in sorted(tc_buckets)])
+        content = "".join(content_parts)
+        reasoning_content = "".join(reasoning_parts)
+        return {
+            "provider": cfg.provider,
+            "model": resolved_model,
+            "content": content,
+            "reasoning_content": reasoning_content,
+            "tool_calls": tool_calls,
+            "usage": usage,
+            "raw_message": {
+                "role": "assistant",
+                "content": content,
+                **(
+                    {
+                        "tool_calls": [
+                            {"id": tc["id"], "type": "function", "function": tc["function"]}
+                            for tc in tool_calls
+                        ]
+                    }
+                    if tool_calls
+                    else {}
+                ),
+            },
+        }
 
     resp = litellm.completion(**kwargs)
     choice = resp.choices[0]
@@ -381,6 +700,10 @@ def _chat_completion_single(
     temperature: float = 0.25,
     max_tokens: int = 4096,
     timeout: float = 90.0,
+    stream: bool = False,
+    on_token: Callable[[str], None] | None = None,
+    on_reasoning_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     provider = cfg.provider
     use_litellm = (
@@ -397,6 +720,10 @@ def _chat_completion_single(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout=timeout,
+                stream=stream,
+                on_token=on_token,
+                on_reasoning_token=on_reasoning_token,
+                cancel_event=cancel_event,
             )
         except ImportError:
             if provider == "anthropic":
@@ -434,6 +761,20 @@ def _chat_completion_single(
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
 
+    want_stream = bool(stream or on_token is not None or on_reasoning_token is not None)
+    if want_stream:
+        return _http_sse_chat(
+            provider,
+            model,
+            f"{base}/chat/completions",
+            headers=headers,
+            payload=payload,
+            timeout=timeout,
+            on_token=on_token,
+            on_reasoning_token=on_reasoning_token,
+            cancel_event=cancel_event,
+        )
+
     res = _http_json(
         f"{base}/chat/completions",
         method="POST",
@@ -441,48 +782,16 @@ def _chat_completion_single(
         payload=payload,
         timeout=timeout,
     )
-    if res.get("error"):
-        raise RuntimeError(f"Provider error ({provider}): {res['error']}")
-    choices = res.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise RuntimeError(f"Provider ({provider}) returned no completion choices.")
-    choice = choices[0] if isinstance(choices[0], dict) else {}
-    msg = choice.get("message") or {}
-    tool_calls = _parse_tool_calls(msg.get("tool_calls") or [])
-
-    return {
-        "provider": provider,
-        "model": res.get("model", model),
-        "content": msg.get("content") or "",
-        "reasoning_content": msg.get("reasoning_content") or "",
-        "tool_calls": tool_calls,
-        "usage": res.get("usage") or {},
-        "raw_message": {
-            "role": "assistant",
-            "content": msg.get("content"),
-            **(
-                {
-                    "tool_calls": [
-                        {
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": tc["function"],
-                        }
-                        for tc in tool_calls
-                    ]
-                }
-                if tool_calls
-                else {}
-            ),
-        },
-    }
+    return _normalize_chat_response(provider, model, res)
 
 
 def _should_failover(err: Exception) -> bool:
     msg = str(err).lower()
     markers = (
+        "402",
         "429",
         "529",
+        "payment required",
         "rate limit",
         "rate_limit",
         "usage limit",
@@ -512,6 +821,10 @@ def chat_completion(
     timeout: float = 90.0,
     allow_failover: bool = True,
     cooldown_seconds: float = 60.0,
+    stream: bool = False,
+    on_token: Callable[[str], None] | None = None,
+    on_reasoning_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Unified chat + function-calling call with LiteLLM-style fallback & cooldown circuit breaker."""
     failover_enabled = allow_failover and bool(
@@ -528,6 +841,8 @@ def chat_completion(
 
     errors: list[str] = []
     for idx, prov in enumerate(ordered):
+        if cancel_event is not None and cancel_event.is_set():
+            raise KeyboardInterrupt("Cancelled by user")
         is_primary = prov == cfg.provider
         cand_cfg = (
             cfg
@@ -551,11 +866,17 @@ def chat_completion(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout=timeout,
+                stream=stream,
+                on_token=on_token,
+                on_reasoning_token=on_reasoning_token,
+                cancel_event=cancel_event,
             )
             if errors:
                 out["fallback_from"] = cfg.provider
                 out["fallback_trace"] = errors
             return out
+        except KeyboardInterrupt:
+            raise
         except Exception as err:
             errors.append(f"{prov}: {err}")
             if not failover_enabled or idx == len(ordered) - 1 or not _should_failover(err):

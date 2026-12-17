@@ -692,7 +692,15 @@ def run_repo_checks(workdir: Path, include_tests: bool = True) -> dict[str, Any]
 
     try:
         compile_proc = subprocess.run(
-            [sys.executable, "-m", "compileall", "-q", str(pkg_dir)],
+            [
+                sys.executable,
+                "-m",
+                "compileall",
+                "-q",
+                "-x",
+                r"(?:^|[\\/])(?:\.git|node_modules|\.venv|venv|dist|build)(?:[\\/]|$)",
+                str(pkg_dir),
+            ],
             cwd=str(base),
             env=safe_env,
             capture_output=True,

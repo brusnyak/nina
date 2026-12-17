@@ -1,10 +1,9 @@
 # Nina Design System — TUI rework
 
-**Status:** spec (design baseline, R3 ground truth) — not yet implemented  
-**Method:** `~/memory-vault/pages/styles/design-sop.md` (Superdesign lift, v1 2026-10-15)  
-**Judge:** `~/memory-vault/pages/roles/design-critic.md`  
-**Brand:** Lingonberry (lingonberry-router sibling product)  
-**Constraint:** NO forced red — red is harsh on the eyes; lingonberry mark rendered in green/blue (D1 palette, already approved)
+**Status:** implemented (`nina_pkg/nina/theme.py`, `nina_pkg/nina/tui.py`, `src/index.css`)  
+**Themes:** Night (`#0B1014` ink slate), Day (`#F8FAFC` clean slate), Warm (`#1F1D1B` sepia) — switchable via `/theme` or `F2`  
+**Brand:** Lingonberry (`❍` mark in emerald `#1FB684` + clear blue `#3B8EDF` secondary)  
+**Constraint:** NO forced red — red (`#C0504A` / `#DC2626`) reserved strictly for failures and rollbacks; live `/` command drawer + full-bleed `Dimension(weight=1)` transcript + pinned composer & status bar.
 
 ---
 

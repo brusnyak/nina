@@ -19,7 +19,9 @@ interface SlashCommandSpec {
 
 const DEFAULT_SLASH_COMMANDS: SlashCommandSpec[] = [
   { cmd: "/help", usage: "/help", description: "List universal commands & shortcuts" },
-  { cmd: "/status", usage: "/status", description: "Show provider, model, failover chain, cooldowns, and vault" },
+  { cmd: "/status", usage: "/status", description: "Show provider, model, approval mode, cooldowns, and vault" },
+  { cmd: "/approve", usage: "/approve [auto|prompt|plan]", description: "Set tool approval mode (auto, prompt, or read-only plan)", takesArg: true },
+  { cmd: "/eval", usage: "/eval [limit]", description: "Inspect turn self-eval scores, flags, and syntax health", takesArg: true },
   { cmd: "/doctor", usage: "/doctor", description: "Run provider key, model, and repo checks" },
   { cmd: "/checks", usage: "/checks", description: "Run Python compileall + unit tests" },
   { cmd: "/pulse", usage: "/pulse", description: "Run proactive EVI watcher sweep" },
@@ -116,6 +118,7 @@ export function TerminalView({
   const [busy, setBusy] = useState(false);
   const [statusLabel, setStatusLabel] = useState("Ready for instructions");
   const [liveTools, setLiveTools] = useState<ToolTraceItem[]>([]);
+  const [liveText, setLiveText] = useState("");
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [paletteIdx, setPaletteIdx] = useState(0);
@@ -173,7 +176,7 @@ export function TerminalView({
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [entries, busy, liveTools.length]);
+  }, [entries, busy, liveTools.length, liveText]);
 
   const appendSystem = useCallback(
     (title: string, lines: string[], tone: "normal" | "ok" | "warn" | "error" = "normal") => {
@@ -388,6 +391,7 @@ export function TerminalView({
       abortRef.current = controller;
       setBusy(true);
       setLiveTools([]);
+      setLiveText("");
       setStatusLabel("Thinking");
       try {
         const res = await fetch("/api/turn/stream", {
@@ -440,13 +444,18 @@ export function TerminalView({
             const ev = JSON.parse(jsonText) as
               | { type: "status"; message?: string }
               | { type: "tool"; trace?: ToolTraceItem }
+              | { type: "token"; delta?: string }
+              | { type: "reasoning"; delta?: string }
               | { type: "result"; data?: TurnResponse }
               | { type: "error"; error?: string; aborted?: boolean };
 
             if (ev.type === "status" && ev.message) {
               setStatusLabel(ev.message);
             } else if (ev.type === "tool" && ev.trace) {
+              setLiveText("");
               setLiveTools((prev) => [...prev, ev.trace as ToolTraceItem]);
+            } else if (ev.type === "token" && ev.delta) {
+              setLiveText((prev) => prev + ev.delta);
             } else if (ev.type === "result" && ev.data) {
               finalTurn = ev.data;
             } else if (ev.type === "error") {
@@ -497,6 +506,7 @@ export function TerminalView({
       } finally {
         abortRef.current = null;
         setLiveTools([]);
+        setLiveText("");
         setBusy(false);
         setStatusLabel("Ready for instructions");
       }
@@ -785,6 +795,11 @@ export function TerminalView({
                   ))}
                 </div>
               )}
+              {liveText && (
+                <pre className="whitespace-pre-wrap break-words text-[13px] leading-relaxed" style={{ color: "var(--term-fg)" }}>
+                  {liveText}
+                </pre>
+              )}
               <div className="flex items-center gap-3" style={{ color: "var(--term-secondary)" }}>
                 <span className="inline-block animate-spin font-semibold">⠋</span>
                 <span>{statusLabel}...</span>
@@ -887,7 +902,7 @@ export function TerminalView({
                 {busy ? "BUSY" : "NORMAL"}
               </span>
               <span className="truncate">
-                {activeProviderLabel}/{activeModelLabel} · {activeSession} · {entries.length} items
+                {activeProviderLabel}/{activeModelLabel} · mode:{state?.approval_mode || "auto"} · {activeSession} · {entries.length} items
               </span>
             </div>
 

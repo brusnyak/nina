@@ -14,9 +14,12 @@
 | `voc.py` | VOC metareasoning router: routes each turn between skill_direct, bounded_tactical, deep_escalation |
 | `org.py` | Elastic Budgeted Org: Planner/Engineer/Researcher/Reviewer tickets with hard token budgets + Reviewer Gate |
 | `daemon.py` | Proactive EVI watcher daemon: local checks + GitHub releases/commits, Telegram alerts |
-| `cli.py` | Interactive CLI (setup, model, doctor, test, pulse, daemon, telegram, update, chat) |
-| `bridge.py` | JSON bridge entrypoint for external UIs/servers (turn, doctor, test, pulse, state) |
-| `updater.py` | Self-update via git pull --ff-only or signed zipball, syntax-verified before overwrite |
+| `cli.py` | Interactive CLI (setup, model, doctor, test, pulse, daemon, telegram, theme, update, TUI/REPL launcher) |
+| `tui.py` | Full-screen `prompt_toolkit` TUI with thread-safe `call_soon_threadsafe` streaming, live `/` command drawer, welcome guide, markdown rendering, and `Ctrl+C` rollback |
+| `theme.py` | Unified Lingonberry Night / Day / Warm palettes (`prompt_toolkit` + 24-bit ANSI) |
+| `presenter.py` | Universal turn & tool-line formatting (`name + target + duration`) across CLI, TUI, Web, and Telegram |
+| `bridge.py` | JSON & NDJSON `--stream` bridge entrypoint for external UIs/servers (turn, slash, doctor, test, pulse, state) |
+| `updater.py` | OpenCode-style self-update supporting npm, local git checkouts, pipx (with remote SHA check), and zipballs |
 | `telegram_bridge.py` | Telegram Bot API long-poller with approve/reject callbacks for evolution proposals |
 
 ## Tool categories

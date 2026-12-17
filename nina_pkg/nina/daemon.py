@@ -16,7 +16,11 @@ from .tools import run_repo_checks, tool_web_search
 from .vault import NinaVault
 
 
-def _fetch_watcher_snapshot(watcher: dict[str, Any], workdir: Path) -> tuple[str, str | None, bool] | None:
+def _fetch_watcher_snapshot(
+    watcher: dict[str, Any],
+    workdir: Path,
+    vault: NinaVault | None = None,
+) -> tuple[str, str | None, bool] | None:
     """Return (digest, url, is_urgent_failure) or None if unavailable."""
     kind = watcher["kind"]
     target = watcher["target"]
@@ -31,11 +35,20 @@ def _fetch_watcher_snapshot(watcher: dict[str, Any], workdir: Path) -> tuple[str
         return (f"LOCAL_FAIL:{stage}:{err_snip}", None, True)
 
     if kind == "daily_checkin":
-        vault = NinaVault()
-        open_items = [t for t in vault.list_backlog() if t.get("status") in {"queued", "in_progress"}]
+        active_vault = vault or NinaVault()
+        open_items = [t for t in active_vault.list_backlog() if t.get("status") in {"queued", "in_progress"}]
         top = ", ".join(t["title"][:48] for t in open_items[:3]) or "no queued items"
-        digest = f"Open Runway items ({len(open_items)}): {top}. Reply with today's wins or run /digest to queue next."
-        return (digest[:280], None, False)
+        eval_info = active_vault.eval_summary(limit=15)
+        drift_note = ""
+        urgent = False
+        if eval_info.get("consecutive_failures", 0) >= 2:
+            drift_note = f" | Alert: {eval_info['consecutive_failures']} consecutive low-score/unverified turns (run /eval)."
+            urgent = True
+        digest = (
+            f"Open Runway items ({len(open_items)}): {top}.{drift_note} "
+            "Reply with today's wins or run /digest to queue next."
+        )
+        return (digest[:280], None, urgent)
 
     if kind == "ai_topic" and target.strip():
         search_res = tool_web_search(target, max_results=3)
@@ -186,7 +199,10 @@ def run_pulse_sweep(
                 pass
 
         try:
-            snap = _fetch_watcher_snapshot(watcher, workdir)
+            if watcher["kind"] == "daily_checkin":
+                snap = _fetch_watcher_snapshot(watcher, workdir, vault=vault)
+            else:
+                snap = _fetch_watcher_snapshot(watcher, workdir)
             if snap is None:
                 continue
             digest, url, is_urgent_failure = snap

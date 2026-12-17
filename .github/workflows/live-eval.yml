@@ -1,0 +1,105 @@
+name: Nina Live Multi-Provider & Packaging Evals
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Optional specific provider to smoke-test (nim, gemini, openrouter, or all)"
+        required: false
+        default: "all"
+
+jobs:
+  offline-evals:
+    name: Deterministic Eval & Strict Self-Eval Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Nina
+        run: pip install -e "./nina_pkg[all]"
+      - name: Run unit tests and deterministic evals
+        env:
+          NINA_HOME: ${{ runner.temp }}/nina_home_eval
+        run: |
+          python -m pytest -v nina_pkg/tests nina_pkg/nina/evals
+          nina eval --json --limit 20
+
+  live-provider-smoke:
+    name: Live BYOK Provider Smoke (${{ matrix.provider }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: nim
+            env_name: NVIDIA_API_KEY
+          - provider: gemini
+            env_name: GEMINI_API_KEY
+          - provider: openrouter
+            env_name: OPENROUTER_API_KEY
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Nina
+        run: pip install -e "./nina_pkg[all]"
+      - name: Run live provider doctor & SSE turn smoke (if key configured)
+        if: >-
+          github.event.inputs.provider == '' ||
+          github.event.inputs.provider == 'all' ||
+          github.event.inputs.provider == matrix.provider
+        env:
+          NINA_HOME: ${{ runner.temp }}/nina_home_${{ matrix.provider }}
+          NINA_WORKDIR: ${{ github.workspace }}
+          PROVIDER_NAME: ${{ matrix.provider }}
+          ENV_NAME: ${{ matrix.env_name }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          KEY_VAL="${!ENV_NAME:-}"
+          if [ -z "$KEY_VAL" ]; then
+            echo "::notice::Secret ${ENV_NAME} is not set; skipping live ${PROVIDER_NAME} smoke test."
+            exit 0
+          fi
+          PYTHONPATH=nina_pkg python -m nina.bridge doctor --provider "${PROVIDER_NAME}"
+          PYTHONPATH=nina_pkg python -m nina.bridge turn \
+            --provider "${PROVIDER_NAME}" \
+            --approve plan \
+            --stream \
+            --prompt "Use fs_glob to list Python files in nina_pkg/nina and summarize in one sentence."
+
+  npm-global-install-check:
+    name: End-to-End npm Global Install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Pack npm tarball and test global install
+        env:
+          NINA_HOME: ${{ runner.temp }}/nina_home_npm
+          NINA_WORKDIR: ${{ github.workspace }}
+        run: |
+          node npm/scripts/stage-pkg.mjs
+          cd npm
+          TARBALL=$(npm pack --quiet | tail -n 1)
+          npm install -g "./${TARBALL}" --prefix "${{ runner.temp }}/npm_global"
+          "${{ runner.temp }}/npm_global/bin/nina" --version
+          "${{ runner.temp }}/npm_global/bin/nina" eval --json
+          rm -rf nina_pkg "${TARBALL}"

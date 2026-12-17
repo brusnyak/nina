@@ -17,7 +17,8 @@ An agent is "shipable without babysitting" only if **every mutation** satisfies 
 | 9 | Single active feature branch at a time | Done (`tools.py` `git_commit` enforces single `feature/`/`fix/` branch) |
 | 10 | Human approval before merge to main | Done (`nina approve-merge <branch>`) |
 | 11 | Subprocess secret scrubbing & offline self-dev flag | Done (`_sanitized_subprocess_env` + `NINA_NO_NET=1`) |
-| 12 | OS-level sandbox (container/seccomp/`sandbox-exec`/`bwrap`) for self-dev | **Gap** — process-level confinement only |
+| 12 | Mid-turn `cancel_event`, malformed tool JSON recovery, & per-turn read deduplication | Done (`kernel.py`, `providers.py`, `tools.py` line hints) |
+| 13 | OS-level sandbox (container/seccomp/`sandbox-exec`/`bwrap`) for self-dev | **Gap** — process-level confinement only |
 
 ## Evals without a live model (deterministic sandbox)
 
@@ -27,13 +28,13 @@ Modeled on Hermes `ab_eval`: isolated `tempfile.mkdtemp` sandbox per task → ac
 
 | File | Tests | What they assert |
 |---|---|---|
-| `nina_pkg/tests/` | 24 | Vault FTS5/skills/settings, config/YAML/retries, tools/kernel synthesis/max-steps rollback/`external_call`/`security_audit`, daemon EVI isolation, Telegram allowlist/chunking/slash commands |
+| `nina_pkg/tests/` | 51+ | Vault FTS5/skills/settings, config/YAML/retries, tools/kernel synthesis/cancel rollback/read dedup/JSON recovery/`external_call`, themes, TUI slash drawer & thread-safe scheduling, daemon EVI isolation, bridge `--stream`, Telegram allowlist/slash commands |
 | `test_command_allowlist.py` | 6 | `python3 --version`/`git status` OK; `python -c` blocked; `pip install/download` blocked; shell metacharacters blocked; destructive git blocked; `.env` reads blocked |
 | `test_path_confinement.py` | 6 | `../` rejected; absolute `/etc/passwd` rejected; symlink escaping rejected; `.env` blocked, `.env.example` allowed; write→read roundtrip works |
 | `test_agent_tasks.py` | 1 | Isolated sandbox task suite (write+verify, path escape, arbitrary-code, pip install, rollback) |
 | `test_self_dev.py` | 6 | Edit→verify→commit to feature branch; refuses `main`; rollback on broken edit; path escape blocked; `python3 -c` blocked; single active feature branch + `nina approve-merge` gate |
 
-Run: `PYTHONPATH=nina_pkg python3 -m unittest discover -s nina_pkg/tests && PYTHONPATH=nina_pkg python3 -m unittest discover -s nina_pkg/nina/evals` → **43 passed** (or `pytest -q nina_pkg/tests nina_pkg/nina/evals`).
+Run: `PYTHONPATH=nina_pkg python3 -m unittest discover -s nina_pkg/tests && PYTHONPATH=nina_pkg python3 -m unittest discover -s nina_pkg/nina/evals` (or `pytest -q nina_pkg/tests nina_pkg/nina/evals`).
 
 ## Observability (what to keep for auditing unattended agents)
 

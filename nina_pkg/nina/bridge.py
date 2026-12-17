@@ -80,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     turn_p.add_argument("--surface", default="terminal")
     turn_p.add_argument("--provider", default="")
     turn_p.add_argument("--session", default="studio_main")
+    turn_p.add_argument("--approve", choices=["auto", "prompt", "plan"], default="")
     turn_p.add_argument("--stream", action="store_true")
 
     doc_p = sub.add_parser("doctor")
@@ -482,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
                     "version": get_version_info()["display"],
                     "provider": cfg.provider,
                     "model": cfg.model or "auto",
+                    "approval_mode": getattr(cfg, "approval_mode", "auto"),
                     "theme": getattr(cfg, "theme", "night"),
                     "available_themes": ["night", "day", "warm"],
                     "workdir": str(cfg.resolved_workdir()),
@@ -499,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
                     "service": service_status(),
                     "slash_commands": SLASH_SPECS,
                     "stats": vault.stats(),
+                    "eval_summary": vault.eval_summary(limit=20),
                     "watchers": vault.list_watchers(),
                     "evi_logs": vault.list_evi_logs(limit=15),
                     "proposals": vault.list_proposals(),
@@ -517,6 +520,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config()
         if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
             cfg.provider = args.provider
+        if getattr(args, "approve", ""):
+            cfg.approval_mode = args.approve
         vault = NinaVault()
         kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
         stream_mode = bool(getattr(args, "stream", False))
@@ -526,6 +531,8 @@ def main(argv: list[str] | None = None) -> int:
 
         on_status = (lambda msg: _emit_stream({"type": "status", "message": msg})) if stream_mode else None
         on_tool = (lambda tr: _emit_stream({"type": "tool", "trace": tr})) if stream_mode else None
+        on_token = (lambda d: _emit_stream({"type": "token", "delta": d})) if stream_mode else None
+        on_reasoning = (lambda d: _emit_stream({"type": "reasoning", "delta": d})) if stream_mode else None
 
         try:
             res = kernel.run_turn(
@@ -533,6 +540,9 @@ def main(argv: list[str] | None = None) -> int:
                 surface=args.surface,
                 on_status=on_status,
                 on_tool_finish=on_tool,
+                on_token=on_token,
+                on_reasoning_token=on_reasoning,
+                approval_mode=getattr(cfg, "approval_mode", "auto"),
             )
         except KeyboardInterrupt:
             if stream_mode:
@@ -566,6 +576,9 @@ def main(argv: list[str] | None = None) -> int:
             "tokens_used": res.tokens_used,
             "duration_ms": res.duration_ms,
             "tools": res.tools,
+            "eval_score": getattr(res, "eval_score", 1.0),
+            "eval_flags": list(getattr(res, "eval_flags", None) or []),
+            "approval_mode": getattr(res, "approval_mode", getattr(cfg, "approval_mode", "auto")),
             **pres,
             "voc": {
                 "tier": res.voc.tier,

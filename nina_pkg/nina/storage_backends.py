@@ -163,7 +163,10 @@ CREATE TABLE IF NOT EXISTS episodes (
     steps_count INTEGER NOT NULL,
     verified INTEGER NOT NULL,
     summary TEXT NOT NULL,
+    tools_used_json TEXT NOT NULL DEFAULT '[]',
     tokens_used INTEGER NOT NULL DEFAULT 0,
+    eval_score DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    eval_flags_json TEXT NOT NULL DEFAULT '[]',
     timestamp TEXT NOT NULL
 );
 

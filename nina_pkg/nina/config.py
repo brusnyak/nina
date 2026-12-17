@@ -81,6 +81,18 @@ PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
+APPROVAL_MODES: tuple[str, ...] = ("auto", "prompt", "plan")
+
+
+def normalize_approval_mode(value: str | None) -> str:
+    raw = (value or "auto").strip().lower()
+    if raw in {"prompt", "ask", "confirm"}:
+        return "prompt"
+    if raw in {"plan", "readonly", "read-only"}:
+        return "plan"
+    return "auto"
+
+
 @dataclass
 class NinaConfig:
     provider: str = "nim"
@@ -90,6 +102,7 @@ class NinaConfig:
     update_source: str = ""
     workdir: str = ""
     theme: str = "night"
+    approval_mode: str = "auto"
     org_default_budget: int = 12000
     evi_threshold: float = 0.45
     max_steps: int = 16
@@ -235,6 +248,7 @@ def load_config(path: Path | None = None) -> NinaConfig:
             server_url=os.environ.get("NINA_SERVER_URL", "http://localhost:3000"),
             update_source=os.environ.get("NINA_UPDATE_SOURCE", ""),
             workdir=os.environ.get("NINA_WORKDIR", ""),
+            approval_mode=normalize_approval_mode(os.environ.get("NINA_APPROVAL_MODE", "auto")),
         )
     data = _parse_simple_yaml(cfg_path.read_text(encoding="utf-8"))
     model_block = data.get("model", {}) if isinstance(data.get("model"), dict) else {}
@@ -256,6 +270,9 @@ def load_config(path: Path | None = None) -> NinaConfig:
         ),
         workdir=_str(data.get("workdir", os.environ.get("NINA_WORKDIR", ""))),
         theme=_str(data.get("theme", os.environ.get("NINA_THEME", "night")), "night"),
+        approval_mode=normalize_approval_mode(
+            _str(data.get("approval_mode", os.environ.get("NINA_APPROVAL_MODE", "auto")), "auto")
+        ),
         org_default_budget=int(org_block.get("default_budget", 12000)),
         evi_threshold=float(data.get("evi_threshold", 0.45)),
         max_steps=int(data.get("max_steps", 16)),
@@ -285,6 +302,7 @@ def _dump_yaml_block(key: str, val: Any, indent: int = 0) -> list[str]:
 def save_config(cfg: NinaConfig, path: Path | None = None) -> None:
     ensure_nina_home()
     cfg_path = path or get_config_path()
+    mode = normalize_approval_mode(getattr(cfg, "approval_mode", "auto"))
     lines = [
         "# Nina configuration (secrets belong in ~/.nina/.env)",
         "model:",
@@ -298,14 +316,31 @@ def save_config(cfg: NinaConfig, path: Path | None = None) -> None:
         f'  update_source: "{cfg.update_source}"',
         f'workdir: "{cfg.workdir}"',
         f'theme: "{cfg.theme}"',
+        f'approval_mode: "{mode}"',
         f"evi_threshold: {cfg.evi_threshold}",
         f"max_steps: {cfg.max_steps}",
     ]
     extra = cfg.extra if isinstance(cfg.extra, dict) else {}
-    for section in ("mcp_servers", "external_apps", "local_apps"):
-        block = extra.get(section)
-        if isinstance(block, dict) and block:
-            lines.extend(_dump_yaml_block(section, block, 0))
+    canonical_keys = {
+        "model",
+        "provider",
+        "base_url",
+        "org",
+        "sync",
+        "server_url",
+        "update_source",
+        "workdir",
+        "theme",
+        "approval_mode",
+        "evi_threshold",
+        "max_steps",
+    }
+    for key, val in extra.items():
+        if key in canonical_keys or val is None:
+            continue
+        if isinstance(val, dict) and not val:
+            continue
+        lines.extend(_dump_yaml_block(str(key), val, 0))
     cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

@@ -24,6 +24,8 @@ __pycache__/
 venv/
 nina_pkg/build/
 nina_pkg/dist/
+npm/nina_pkg/
+npm/*.tgz
 
 # Secrets & OS logs
 .DS_Store

@@ -141,6 +141,8 @@ class NinaVault:
                     summary TEXT NOT NULL,
                     tools_used_json TEXT NOT NULL,
                     tokens_used INTEGER NOT NULL DEFAULT 0,
+                    eval_score REAL NOT NULL DEFAULT 1.0,
+                    eval_flags_json TEXT NOT NULL DEFAULT '[]',
                     timestamp TEXT NOT NULL
                 );
 
@@ -316,6 +318,13 @@ class NinaVault:
             ):
                 if col_name not in bcols:
                     conn.execute(f"ALTER TABLE backlog_tickets ADD COLUMN {col_name} {col_def}")
+            ecols = {row["name"] for row in conn.execute("PRAGMA table_info(episodes)").fetchall()}
+            for col_name, col_def in (
+                ("eval_score", "REAL NOT NULL DEFAULT 1.0"),
+                ("eval_flags_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if col_name not in ecols:
+                    conn.execute(f"ALTER TABLE episodes ADD COLUMN {col_name} {col_def}")
             conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -712,13 +721,16 @@ class NinaVault:
         summary: str,
         tools_used: list[str],
         tokens_used: int = 0,
+        eval_score: float = 1.0,
+        eval_flags: list[str] | None = None,
     ) -> str:
         eid = _uid("ep")
+        flags = [str(f) for f in (eval_flags or [])]
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO episodes (id, goal, surface, voc_tier, voc_score, steps_count, verified, summary, tools_used_json, tokens_used, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO episodes (id, goal, surface, voc_tier, voc_score, steps_count, verified, summary, tools_used_json, tokens_used, eval_score, eval_flags_json, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     eid,
@@ -731,11 +743,84 @@ class NinaVault:
                     summary[:500],
                     json.dumps(tools_used),
                     int(tokens_used),
+                    round(max(0.0, min(1.0, float(eval_score))), 3),
+                    json.dumps(flags),
                     _now_iso(),
                 ),
             )
             conn.commit()
         return eid
+
+    def list_episodes(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM episodes ORDER BY timestamp DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["tools_used"] = json.loads(item.get("tools_used_json") or "[]")
+            except Exception:
+                item["tools_used"] = []
+            try:
+                item["eval_flags"] = json.loads(item.get("eval_flags_json") or "[]")
+            except Exception:
+                item["eval_flags"] = []
+            out.append(item)
+        return out
+
+    def query_relevant_episodes(self, goal: str, limit: int = 3) -> list[dict[str, Any]]:
+        tokens = set(_tokenize(goal))
+        recent = self.list_episodes(limit=60)
+        if not recent:
+            return []
+        if not tokens:
+            return recent[:limit]
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for idx, ep in enumerate(recent):
+            ep_tokens = set(_tokenize(f"{ep.get('goal', '')} {ep.get('summary', '')}"))
+            overlap = len(tokens & ep_tokens)
+            if overlap == 0:
+                continue
+            jaccard = overlap / max(1, len(tokens | ep_tokens))
+            recency_bonus = max(0.0, 0.25 * (1.0 - idx / 60.0))
+            scored.append((round(jaccard + recency_bonus, 4), ep))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [ep for _, ep in scored[:limit]]
+
+    def eval_summary(self, limit: int = 30) -> dict[str, Any]:
+        eps = self.list_episodes(limit=limit)
+        if not eps:
+            return {
+                "total": 0,
+                "verified_count": 0,
+                "pass_rate": 1.0,
+                "avg_eval_score": 1.0,
+                "recent_flags": {},
+                "consecutive_failures": 0,
+            }
+        verified_count = sum(1 for ep in eps if ep.get("verified"))
+        scores = [float(ep.get("eval_score", 1.0) or 0.0) for ep in eps]
+        flag_counts: dict[str, int] = {}
+        for ep in eps:
+            for fl in ep.get("eval_flags") or []:
+                flag_counts[fl] = flag_counts.get(fl, 0) + 1
+        consec_failures = 0
+        for ep in eps:
+            if not ep.get("verified") or float(ep.get("eval_score", 1.0) or 0.0) < 0.6:
+                consec_failures += 1
+            else:
+                break
+        return {
+            "total": len(eps),
+            "verified_count": verified_count,
+            "pass_rate": round(verified_count / len(eps), 3),
+            "avg_eval_score": round(sum(scores) / len(scores), 3),
+            "recent_flags": dict(sorted(flag_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "consecutive_failures": consec_failures,
+        }
 
     def get_historical_failure_rate(self, goal: str) -> float:
         tokens = set(_tokenize(goal))

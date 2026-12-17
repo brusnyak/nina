@@ -21,6 +21,7 @@ from .config import (
     get_env_path,
     load_config,
     mask_secrets,
+    normalize_approval_mode,
     save_config,
     save_env_key,
 )
@@ -53,12 +54,13 @@ SLATE = "\033[90m"
 def _print_banner(mode_label: str, cfg: NinaConfig, vault: NinaVault) -> None:
     theme = get_theme(getattr(cfg, "theme", "night"))
     resolved_model = cfg.model or "auto (chat-filtered)"
+    mode_str = normalize_approval_mode(getattr(cfg, "approval_mode", "auto"))
     stats = vault.stats()
     ver = get_version_info()["display"]
     cooldowns = get_provider_cooldowns()
     cd_part = f" · cooldowns={len(cooldowns)}" if cooldowns else ""
     subtitle = (
-        f"provider={cfg.provider} · model={resolved_model} · "
+        f"provider={cfg.provider} · model={resolved_model} · mode={mode_str} · "
         f"facts={stats['active_facts']} · rules={stats['rules']} · "
         f"kb={stats.get('kb_chunks', 0)} · open={stats.get('open_backlog', 0)}{cd_part} · theme={theme.name} · /help"
     )
@@ -72,6 +74,7 @@ def _render_turn(
     is_first: bool = True,
     cfg: NinaConfig | None = None,
     skip_tools: bool = False,
+    skip_content: bool = False,
 ) -> None:
     theme = get_theme(cfg.theme if cfg else None)
     if not is_first:
@@ -96,18 +99,41 @@ def _render_turn(
     if res.rolled_back:
         print(f"{theme.ansi_error}  [rolled back] {', '.join(res.rolled_back)}{theme.ansi_reset}")
 
-    try:
-        from rich.console import Console
-        from rich.markdown import Markdown
+    eval_flags = getattr(res, "eval_flags", None) or []
+    if eval_flags:
+        eval_score = float(getattr(res, "eval_score", 1.0))
+        print(f"{theme.ansi_warn}  [eval {eval_score:.2f}] {', '.join(eval_flags)}{theme.ansi_reset}")
 
-        Console().print(Markdown(res.content))
-    except ImportError:
-        print(f"\n{res.content}\n")
+    if not skip_content:
+        try:
+            from rich.console import Console
+            from rich.markdown import Markdown
+
+            Console().print(Markdown(res.content))
+        except ImportError:
+            print(f"\n{res.content}\n")
 
     footer = format_status_footer(res, include_voc=True)
     rule_len = max(6, 76 - len(footer))
     color = theme.ansi_muted if res.verified else theme.ansi_error
     print(f"{color}{footer} {'─' * rule_len}{theme.ansi_reset}\n")
+
+
+def _cli_confirm_tool(req: dict[str, Any], theme: Any = None) -> str:
+    tool_name = str(req.get("tool") or "tool")
+    target = str(req.get("target") or "").strip()
+    label = f"{tool_name} {target}".strip()
+    accent = getattr(theme, "ansi_warn", AMBER)
+    reset = getattr(theme, "ansi_reset", RESET)
+    try:
+        ans = input(f"\n{accent}[approve?] {label} · [y] once / [a] always / [N] deny: {reset}").strip().lower()
+    except EOFError:
+        return "deny"
+    if ans in {"y", "yes"}:
+        return "once"
+    if ans in {"a", "always", "all"}:
+        return "always"
+    return "deny"
 
 
 def _prompt_pending_proposals(vault: NinaVault) -> None:
@@ -305,6 +331,51 @@ def cmd_test(live: bool = False) -> int:
     return 0
 
 
+def cmd_eval(limit: int = 20, json_out: bool = False, strict: bool = False) -> int:
+    cfg = load_config()
+    vault = NinaVault()
+    ev = vault.eval_summary(limit=max(1, min(100, int(limit))))
+    episodes = vault.list_episodes(limit=min(10, max(1, int(limit))))
+    pkg_root = Path(__file__).resolve().parent.parent
+    workdir = cfg.resolved_workdir()
+    check_root = pkg_root if workdir == Path.home().resolve() else workdir
+    syntax_chk = run_repo_checks(check_root, include_tests=False)
+
+    if json_out:
+        print(
+            json.dumps(
+                {
+                    "eval_summary": ev,
+                    "episodes": episodes,
+                    "syntax_check": syntax_chk,
+                },
+                indent=2,
+            )
+        )
+    else:
+        flags_hist = ev.get("recent_flags") or {}
+        flags_text = ", ".join(f"{k}={v}" for k, v in sorted(flags_hist.items())) if flags_hist else "none"
+        print(f"\n{BOLD}Nina Self-Eval (window={ev['total']} episodes){RESET}\n")
+        print(f"  Pass rate           : {round(ev['pass_rate'] * 100)}% ({ev.get('verified_count', 0)}/{ev['total']} verified)")
+        print(f"  Avg eval score      : {ev['avg_eval_score']:.2f}")
+        print(f"  Consecutive failures: {ev['consecutive_failures']}")
+        print(f"  Flag histogram      : {flags_text}")
+        print(f"  Repo syntax         : {'PASS' if syntax_chk.get('ok') else 'FAIL'} ({syntax_chk.get('stage')})")
+        flagged = [ep for ep in episodes if ep.get("eval_flags") or not ep.get("verified")]
+        if flagged:
+            print("\n  Recent flagged/unverified episodes:")
+            for ep in flagged[:5]:
+                fl = ",".join(ep.get("eval_flags") or []) or "UNVERIFIED"
+                print(f"    - [{ep.get('eval_score', 0.0):.2f} · {fl}] {str(ep.get('goal') or '')[:80]}")
+        print()
+
+    if not syntax_chk.get("ok"):
+        return 1
+    if strict and (ev.get("consecutive_failures", 0) > 0 or bool(ev.get("recent_flags"))):
+        return 1
+    return 0 if int(ev.get("consecutive_failures") or 0) < 3 else 1
+
+
 def cmd_pulse(force: bool = True) -> int:
     cfg = load_config()
     vault = NinaVault()
@@ -324,15 +395,24 @@ def cmd_daemon(interval: int = 300) -> int:
     return 0
 
 
-def cmd_update(source: str = "") -> int:
-    """Seamless self-update across git checkouts, editable venvs, pipx, and PyPI/URLs."""
+def cmd_update(source: str = "", method: str = "") -> int:
+    """Seamless self-update across npm, git checkouts, editable venvs, pipx, and PyPI/URLs."""
     cfg = load_config()
-    print(f"Updating Nina ({source or cfg.update_source or 'auto-detect'}) ...")
+    theme = get_theme(getattr(cfg, "theme", "night"))
+    bar = f"{theme.ansi_muted}│{theme.ansi_reset}"
+
+    print(f"\n{theme.ansi_muted}┌{theme.ansi_reset}  {theme.ansi_bold}Upgrade{theme.ansi_reset}")
+    print(bar)
     try:
-        res = perform_self_update(cfg, source_override=source)
+        res = perform_self_update(cfg, source_override=source, method_override=method)
     except Exception as err:
-        print(f"{RED}Update failed:{RESET} {mask_secrets(str(err))}")
+        print(f"{theme.ansi_error}✗  Update failed:{theme.ansi_reset} {mask_secrets(str(err))}")
+        print(f"{theme.ansi_muted}└{theme.ansi_reset}\n")
         return 1
+
+    mode_label = res.get("mode", "auto")
+    print(f"{theme.ansi_accent}●{theme.ansi_reset}  Using method: {theme.ansi_bold}{mode_label}{theme.ansi_reset}")
+    print(bar)
 
     # Verify the CLI still runs cleanly in the active Python environment after self-update.
     try:
@@ -347,22 +427,26 @@ def cmd_update(source: str = "") -> int:
             env=probe_env,
         )
         if probe.returncode != 0:
-            print(f"{RED}Update installed but `nina --version` failed.{RESET}")
+            print(f"{theme.ansi_error}✗  Update installed but `nina --version` failed.{theme.ansi_reset}")
             if probe.stderr or probe.stdout:
                 print(mask_secrets((probe.stderr or probe.stdout)[-800:]))
+            print(f"{theme.ansi_muted}└{theme.ansi_reset}\n")
             return 1
     except Exception as err:
-        print(f"{RED}Update installed but CLI check failed:{RESET} {mask_secrets(str(err))}")
+        print(f"{theme.ansi_error}✗  CLI check failed:{theme.ansi_reset} {mask_secrets(str(err))}")
+        print(f"{theme.ansi_muted}└{theme.ansi_reset}\n")
         return 1
 
     before_v = res.get("before_version", "?")
     after_v = res.get("after_version", "?")
-    print(
-        f"{GREEN}Nina updated ({res.get('mode', 'auto')}):{RESET} {before_v} -> {after_v}"
-    )
-    if res.get("output"):
-        print(f"{SLATE}  {res['output']}{RESET}")
-    print(f"  Run {BOLD}nina doctor{RESET} to verify provider and self-checks.")
+    if res.get("already_up_to_date"):
+        print(f"{theme.ansi_secondary}●{theme.ansi_reset}  Already up to date ({after_v})")
+    else:
+        print(f"{theme.ansi_accent}●{theme.ansi_reset}  From {before_v} → {after_v}")
+    print(bar)
+    print(f"{theme.ansi_ok}◇{theme.ansi_reset}  Upgrade complete")
+    print(bar)
+    print(f"{theme.ansi_muted}└{theme.ansi_reset}  Done  {theme.ansi_muted}(run `nina doctor` to verify){theme.ansi_reset}\n")
     return 0
 
 
@@ -519,11 +603,29 @@ def cmd_telegram() -> int:
 def _get_prompt_fn():
     try:
         from prompt_toolkit import PromptSession
-        from prompt_toolkit.completion import WordCompleter
+        from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.filters import Condition
 
-        words = sorted({s["cmd"] for s in SLASH_SPECS} | {"/exit"})
+        specs = list(SLASH_SPECS) + [{"cmd": "/exit", "description": "Exit Nina"}]
+
+        class _ReplSlashCompleter(Completer):
+            def get_completions(self, document, complete_event):
+                txt = document.text_before_cursor.lstrip()
+                if not txt.startswith("/") or " " in txt:
+                    return
+                for spec in specs:
+                    cmd = spec["cmd"]
+                    if cmd.startswith(txt.lower()):
+                        yield Completion(
+                            cmd,
+                            start_position=-len(txt),
+                            display=cmd,
+                            display_meta=spec.get("description", ""),
+                        )
+
         session = PromptSession(
-            completer=WordCompleter(words, ignore_case=True)
+            completer=_ReplSlashCompleter(),
+            complete_while_typing=True,
         )
         return lambda: session.prompt("❯ ")
     except ImportError:
@@ -607,6 +709,9 @@ def run_repl(session_id: str = "cli_main") -> int:
                     cfg = load_config()
                     kernel.cfg.theme = cfg.theme
                     theme = get_theme(cfg.theme)
+                if slash_res.data.get("approval_mode"):
+                    cfg = load_config()
+                    kernel.cfg.approval_mode = cfg.approval_mode
                 if slash_res.session_id and slash_res.session_id != current_session:
                     current_session = slash_res.session_id
                     kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
@@ -620,19 +725,54 @@ def run_repl(session_id: str = "cli_main") -> int:
         try:
             print(f"{theme.ansi_accent}you  {theme.ansi_reset}{line}\n")
             tools_printed: list[dict[str, Any]] = []
+            stream_buf: list[str] = []
+            in_stream_line = [False]
+
+            def _flush_stream_line() -> None:
+                if in_stream_line[0]:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    in_stream_line[0] = False
+
+            def on_status(msg: str) -> None:
+                _flush_stream_line()
+                print(f"{theme.ansi_muted}  [{msg}]{theme.ansi_reset}")
 
             def on_tool(trace: dict[str, Any]) -> None:
+                _flush_stream_line()
+                stream_buf.clear()
                 tools_printed.append(trace)
                 color = theme.ansi_ok if trace.get("ok") else theme.ansi_error
                 print(f"  {color}{format_tool_line(trace)}{theme.ansi_reset}")
 
+            def on_token(delta: str) -> None:
+                stream_buf.append(delta)
+                sys.stdout.write(delta)
+                sys.stdout.flush()
+                in_stream_line[0] = not delta.endswith("\n")
+
+            def on_confirm(req: dict[str, Any]) -> str:
+                _flush_stream_line()
+                return _cli_confirm_tool(req, theme)
+
             res = kernel.run_turn(
                 line,
                 surface="cli",
-                on_status=lambda msg: print(f"{theme.ansi_muted}  [{msg}]{theme.ansi_reset}"),
+                on_status=on_status,
                 on_tool_finish=on_tool,
+                on_token=on_token if sys.stdout.isatty() else None,
+                on_confirm=on_confirm if sys.stdin.isatty() else None,
+                approval_mode=getattr(cfg, "approval_mode", "auto"),
             )
-            _render_turn(res, is_first=False, cfg=cfg, skip_tools=bool(tools_printed))
+            _flush_stream_line()
+            streamed_exact = bool(stream_buf) and ("".join(stream_buf).strip() == (res.content or "").strip())
+            _render_turn(
+                res,
+                is_first=False,
+                cfg=cfg,
+                skip_tools=bool(tools_printed),
+                skip_content=streamed_exact,
+            )
             if res.proposed_ids:
                 _prompt_pending_proposals(vault)
         except KeyboardInterrupt:
@@ -648,11 +788,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-p", "--prompt", help="Run a single prompt non-interactively and exit")
     parser.add_argument("--workdir", help="Override working directory for file & check tools")
     parser.add_argument("--session", default="cli_main", help="Session ID for conversation memory")
+    parser.add_argument("--approve", choices=["auto", "prompt", "plan"], default="", help="Override tool approval mode (auto, prompt, or read-only plan)")
     parser.add_argument("--repl", action="store_true", help="Launch plain REPL instead of interactive TUI")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("setup", help="Configure BYOK keys (~/.nina/.env) and provider (~/.nina/config.yaml)")
     sub.add_parser("model", help="Discover and select a live chat model from your provider")
     sub.add_parser("doctor", help="Check provider keys, live chat completion, self-checks, GitHub, and Telegram")
+    eval_p = sub.add_parser("eval", help="Inspect turn self-eval scores, failure flags, and repo syntax checks")
+    eval_p.add_argument("--limit", type=int, default=20, help="Number of recent episodes to summarize")
+    eval_p.add_argument("--json", action="store_true", help="Output JSON eval report")
+    eval_p.add_argument("--strict", action="store_true", help="Exit non-zero if recent eval flags or failures exist")
     test_p = sub.add_parser("test", help="Run syntax + pytest suite (add --live for direct API smoke test)")
     test_p.add_argument("--live", action="store_true", help="Also run a live provider tool-calling smoke test")
     sub.add_parser("pulse", help="Run a single proactive EVI watcher sweep")
@@ -662,8 +807,9 @@ def main(argv: list[str] | None = None) -> int:
     merge_p = sub.add_parser("approve-merge", help="Review checks and merge a verified self-dev branch into main")
     merge_p.add_argument("branch", help="Feature branch name to merge (e.g. feature/nina-fix)")
     merge_p.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt")
-    update_p = sub.add_parser("update", help="Self-update Nina from local git checkout, --from source, or PyPI")
+    update_p = sub.add_parser("update", help="Self-update Nina from npm, local git checkout, --from source, or PyPI")
     update_p.add_argument("--from", dest="update_from", default="", help="Optional local path, git URL, or zipball URL")
+    update_p.add_argument("--method", choices=["auto", "npm", "pipx", "git"], default="", help="Preferred upgrade channel")
     sub.add_parser("backup", help="Export vault snapshot to JSON for backup or Postgres migration")
     restore_p = sub.add_parser("restore", help="Restore vault rows from a JSON snapshot file")
     restore_p.add_argument("snapshot", help="Path to vault_snapshot_*.json")
@@ -713,6 +859,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.workdir:
         os.environ["NINA_WORKDIR"] = str(Path(args.workdir).expanduser().resolve())
+    if getattr(args, "approve", ""):
+        os.environ["NINA_APPROVAL_MODE"] = str(args.approve)
 
     try:
         if args.command == "theme":
@@ -723,6 +871,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_model()
         if args.command == "doctor":
             return cmd_doctor()
+        if args.command == "eval":
+            return cmd_eval(
+                limit=int(getattr(args, "limit", 20)),
+                json_out=bool(getattr(args, "json", False)),
+                strict=bool(getattr(args, "strict", False)),
+            )
         if args.command == "test":
             return cmd_test(live=bool(args.live))
         if args.command == "pulse":
@@ -734,7 +888,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "approve-merge":
             return cmd_approve_merge(args.branch, yes=bool(args.yes))
         if args.command == "update":
-            return cmd_update(source=getattr(args, "update_from", "") or "")
+            return cmd_update(
+                source=getattr(args, "update_from", "") or "",
+                method=getattr(args, "method", "") or "",
+            )
         if args.command == "backup":
             snap = NinaVault().export_snapshot()
             print(f"{GREEN}Vault snapshot saved:{RESET} {snap['path']}")
@@ -879,7 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
                 vault = NinaVault()
                 kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
                 return NinaTui(kernel, vault, session_id=args.session).run()
-            except ImportError:
+            except (ImportError, EOFError, OSError):
                 pass
 
         return run_repl(session_id=args.session)

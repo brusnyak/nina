@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import NinaConfig
+from .config import NinaConfig, normalize_approval_mode
 from .org import run_elastic_org_plan
 from .providers import chat_completion
 from .tools import (
@@ -23,6 +23,10 @@ from .tools import (
 )
 from .vault import NinaVault
 from .voc import VocDecision, compute_voc_decision
+
+MUTATING_TOOLS: frozenset[str] = frozenset(
+    {"fs_write", "fs_patch", "run_command", "git_commit", "external_call", "backlog_update"}
+)
 
 
 @dataclass
@@ -41,6 +45,9 @@ class AgentTurnResult:
     model: str
     provider_used: str = ""
     fallback_from: str = ""
+    eval_score: float = 1.0
+    eval_flags: list[str] = field(default_factory=list)
+    approval_mode: str = "auto"
 
 
 def _serialize_tool_output(output: Any, max_chars: int = 12000) -> str:
@@ -95,6 +102,41 @@ def _synthesize_from_tools(tool_trace: list[dict[str, Any]]) -> str:
     return "\n".join(summary)
 
 
+def _is_context_limit_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "context_length",
+            "maximum context length",
+            "context window",
+            "too many tokens",
+            "prompt is too long",
+            "exceeds the maximum",
+        )
+    )
+
+
+def _compact_messages(messages: list[dict[str, Any]], *, keep_recent_tools: int = 4) -> list[dict[str, Any]]:
+    """Compact older verbose tool outputs while preserving system, recent history, and latest tool results."""
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    stale_set = set(tool_indices[:-keep_recent_tools]) if len(tool_indices) > keep_recent_tools else set()
+    compacted: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        if idx in stale_set:
+            raw = str(msg.get("content") or "")
+            if len(raw) > 360:
+                compacted.append(
+                    {
+                        **msg,
+                        "content": raw[:280] + "\n... [earlier tool output compacted to fit context]",
+                    }
+                )
+                continue
+        compacted.append(msg)
+    return compacted
+
+
 def _run_stop_hooks(cfg: NinaConfig, workdir: Path) -> tuple[bool, str]:
     """Run optional configured Stop hooks (Claude Code contract: exit code 2 blocks turn completion)."""
     extra = cfg.extra if isinstance(cfg.extra, dict) else {}
@@ -119,6 +161,124 @@ def _run_stop_hooks(cfg: NinaConfig, workdir: Path) -> tuple[bool, str]:
         except Exception as err:
             return False, f"Stop hook error ({cmd}): {err}"
     return True, ""
+
+
+def _run_tool_hooks(
+    cfg: NinaConfig,
+    workdir: Path,
+    stage: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    *,
+    tool_ok: bool | None = None,
+) -> tuple[bool, str]:
+    """Run optional configured pre_tool / post_tool hooks (exit code 2 blocks execution in pre_tool)."""
+    import os
+
+    extra = cfg.extra if isinstance(cfg.extra, dict) else {}
+    hooks_cfg = extra.get("hooks") if isinstance(extra.get("hooks"), dict) else {}
+    hook_cmds = hooks_cfg.get(stage) if isinstance(hooks_cfg.get(stage), list) else []
+    if not hook_cmds:
+        return True, ""
+
+    env = dict(os.environ)
+    env["NINA_HOOK_STAGE"] = stage
+    env["NINA_TOOL_NAME"] = tool_name
+    env["NINA_TOOL_ARGS"] = json.dumps(tool_args, default=str)[:1200]
+    if tool_ok is not None:
+        env["NINA_TOOL_OK"] = "1" if tool_ok else "0"
+
+    notes: list[str] = []
+    for raw_cmd in hook_cmds:
+        cmd = str(raw_cmd).strip()
+        if not cmd:
+            continue
+        try:
+            argv = shlex.split(cmd)
+            proc = subprocess.run(
+                argv,
+                cwd=str(workdir.resolve()),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode == 2:
+                msg = (proc.stderr or proc.stdout or f"{stage} hook blocked tool `{tool_name}`: {cmd}").strip()
+                return False, msg[-1000:]
+            out_txt = (proc.stdout or proc.stderr or "").strip()
+            if out_txt:
+                notes.append(out_txt[-300:])
+        except Exception as err:
+            if stage == "pre_tool":
+                return False, f"{stage} hook error ({cmd}): {err}"
+            notes.append(f"{stage} hook warning ({cmd}): {err}")
+    return True, " | ".join(notes)
+
+
+def _tool_target_label(name: str, arguments: dict[str, Any]) -> str:
+    if name in {"fs_write", "fs_patch", "fs_read", "fs_symbols"}:
+        return str(arguments.get("path") or "")
+    if name == "run_command":
+        return str(arguments.get("command") or "")
+    if name == "git_commit":
+        return str(arguments.get("branch_name") or "")
+    if name == "external_call":
+        target = str(arguments.get("target") or "")
+        act = str(arguments.get("action") or "")
+        return f"{target} {act}".strip()
+    if name == "backlog_update":
+        return f"{arguments.get('ticket_id', '')}:{arguments.get('status', '')}".strip(":")
+    return name
+
+
+def _evaluate_turn_quality(
+    *,
+    content: str,
+    tool_trace: list[dict[str, Any]],
+    mutated_files: list[str],
+    verified: bool,
+    rolled_back: list[str],
+    had_loop_breaker: bool,
+) -> tuple[float, list[str]]:
+    """Deterministic post-turn self-eval inspired by ai-session-audit."""
+    flags: list[str] = []
+    score = 1.0
+    stripped = (content or "").strip()
+    if not stripped or stripped in {"No response text returned.", "Completed.", "Done."}:
+        flags.append("EMPTY_ANSWER")
+        score -= 0.2
+
+    if rolled_back:
+        flags.append("ROLLED_BACK")
+        score -= 0.35
+    elif mutated_files and not verified:
+        flags.append("UNVERIFIED_EDIT")
+        score -= 0.35
+
+    last_sig = ""
+    consec = 0
+    loop_hit = had_loop_breaker
+    failed_writes = 0
+    for tr in tool_trace:
+        sig = f"{tr.get('name')}:{tr.get('target', '')}"
+        if sig == last_sig:
+            consec += 1
+            if consec >= 3:
+                loop_hit = True
+        else:
+            last_sig = sig
+            consec = 1
+        if not tr.get("ok") and tr.get("mode") != "parallel_read":
+            failed_writes += 1
+    if loop_hit:
+        flags.append("TOOL_LOOP")
+        score -= 0.25
+    if failed_writes >= 2:
+        flags.append("REPEATED_TOOL_FAILURE")
+        score -= 0.1
+
+    return round(max(0.0, min(1.0, score)), 3), flags
 
 
 class NinaKernel:
@@ -147,10 +307,17 @@ class NinaKernel:
             return []
         return [p.parent.name for p in sorted(skills_dir.glob("*/SKILL.md"))]
 
-    def _build_system_prompt(self, voc: VocDecision, prompt: str, surface: str) -> str:
+    def _build_system_prompt(
+        self,
+        voc: VocDecision,
+        prompt: str,
+        surface: str,
+        approval_mode: str = "auto",
+    ) -> str:
         rules = self.vault.get_active_rules(surface)
         facts = self.vault.query_active(prompt, limit=6)
         kb_chunks = self.vault.search_kb(prompt, limit=3)
+        episodes = self.vault.query_relevant_episodes(prompt, limit=3)
         rules_txt = "\n".join(f"- [{r['title']}] {r['content']}" for r in rules) or "- (none)"
         facts_txt = (
             "\n".join(f"- ({f['subject']}) {f['predicate']}: {f['object']}" for f in facts)
@@ -160,6 +327,15 @@ class NinaKernel:
             "\n".join(f"- [{c['title']} · {c['source']}] {c['content'][:240]}" for c in kb_chunks)
             or "- (none matched)"
         )
+        ep_lines: list[str] = []
+        for ep in episodes:
+            status = "verified" if ep.get("verified") else "FAILED"
+            flags_str = f" flags={','.join(ep['eval_flags'])}" if ep.get("eval_flags") else ""
+            tools_str = ",".join((ep.get("tools_used") or [])[:4]) or "none"
+            ep_lines.append(
+                f"- [{status}{flags_str}] goal={ep.get('goal', '')[:90]} | tools={tools_str} | {ep.get('summary', '')[:160]}"
+            )
+        ep_txt = "\n".join(ep_lines) or "- (none matched)"
         skill_menu = self._list_skill_menu()
         menu_txt = ", ".join(skill_menu) if skill_menu else "(none)"
         skill_block = ""
@@ -173,34 +349,40 @@ class NinaKernel:
                     f"Steps:\n{steps_txt}\n"
                     f"Verify: {skill.get('verification_assertion', '')}"
                 )
+        mode_note = (
+            "plan (READ-ONLY: mutating tools are blocked; propose an explicit plan)"
+            if approval_mode == "plan"
+            else approval_mode
+        )
         return (
             "You are Nina, a Jarvis-style autonomous engineering agent: terse, truthful, does the work, "
             "verifies before claiming done, and never touches main or deploys without approval.\n"
-            f"Surface: {surface} | Working directory: {self.workdir}\n"
+            f"Surface: {surface} | Working directory: {self.workdir} | Approval Mode: {mode_note}\n"
             f"VOC Allocation: {voc.tier} (thinking={voc.thinking_level}, score={voc.voc_score})\n"
             f"Available Skills (load full steps on demand with skill_load): {menu_txt}\n\n"
             "YOUR OWN CODE (this nina package):\n"
-            "- nina/kernel.py   - agent run loop, Stop hooks, verification gate, auto-rollback\n"
+            "- nina/kernel.py   - agent run loop, Stop/PreTool hooks, verification gate, auto-rollback, self-eval\n"
             "- nina/tools.py    - fs_read/fs_write/fs_patch/fs_glob/fs_grep/fs_symbols, skill_load, run_command, run_checks,\n"
             "                     rollback_edits, vault_query, kb_search, kb_ingest, vault_upsert_fact, propose_evolution,\n"
             "                     github_inspect, github_ingest_issues, web_search, web_fetch, delegate_org_tickets,\n"
             "                     external_call (configured MCP/HTTP/CLI local apps), git_commit (feature branches only)\n"
             "- nina/config.py   - BYOK config (~/.nina/.env, config.yaml), secret redaction\n"
-            "- nina/providers.py - multi-provider failover router + cooldown circuit breaker + embeddings\n"
+            "- nina/providers.py - multi-provider failover router + SSE streaming + cooldown circuit breaker + embeddings\n"
             "- nina/vault.py    - VaultStore SQLite WAL + FTS5 + KB hybrid RRF, snapshots, rules, skills, episodes\n"
             "- nina/digest.py   - daily digest parser & bounded work-till-done runway runner\n"
             "- nina/gateway.py  - canonical ChannelEnvelope normalizing CLI, Web, Telegram, Viber, WhatsApp, and SMS/Webhooks\n"
-            "- nina/cli.py      - CLI (setup, model, doctor, test, pulse, daemon, telegram, digest, backup, restore, update, chat)\n\n"
+            "- nina/cli.py      - CLI (setup, model, doctor, test, eval, pulse, daemon, telegram, digest, backup, restore, update, chat)\n\n"
             "PORTABLE PERSONA & OUTPUT CONTRACT (applies across all LLMs):\n"
             "1. Comprehension & Intent First: Accurately infer the user's core intent. If the user asks to analyze, diagnose, or design, gather context with surgical tool calls and deliver clear, structured reasoning without unnecessary mutations. If the user requests code fixes or features, implement them precisely and verify.\n"
             "2. Minimum-Action Completeness: Batch independent fs_read, fs_glob, fs_grep, skill_load, web_search, web_fetch, kb_search, and vault_query calls in parallel. Do not make redundant file reads.\n"
             "3. Self-Edit Discipline: Always read exact target lines with fs_read before using fs_patch or fs_write.\n"
             "4. Mandatory Verification: After any code edit, run run_checks before claiming success. Never fabricate outputs.\n"
             "5. Non-Empty Synthesis: After executing tools, ALWAYS write a clear, direct, structured plain-text answer grounded in verified tool results. Never return an empty response.\n"
-            "6. Nina System Awareness: Understand Nina's native capabilities (Day/Night/Warm themes via /theme, verification gate, alternate-screen TUI, and vault memory).\n"
+            "6. Nina System Awareness: Understand Nina's native capabilities (Day/Night/Warm themes via /theme, approval modes via /approve, verification gate, alternate-screen TUI, and vault memory).\n"
             "7. Honesty & Clean Formatting: Report only tool-verified facts, file paths, and test outcomes. Keep prose scannable and free of conversational fluff.\n\n"
             f"ACTIVE VAULT RULES:\n{rules_txt}\n\n"
             f"ACTIVE TEMPORAL FACTS:\n{facts_txt}\n\n"
+            f"PAST RELEVANT EPISODES (learn from prior outcomes):\n{ep_txt}\n\n"
             f"RELEVANT KNOWLEDGE BASE:\n{kb_txt}"
             f"{skill_block}"
         )
@@ -237,6 +419,10 @@ class NinaKernel:
         messages: list[dict[str, Any]],
         voc: VocDecision,
         tool_trace: list[dict[str, Any]],
+        *,
+        on_token: Callable[[str], None] | None = None,
+        on_reasoning_token: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[str, int]:
         try:
             tool_names = ", ".join(t.get("name", "?") for t in tool_trace[-8:])
@@ -249,12 +435,23 @@ class NinaKernel:
                     ),
                 }
             ]
+            synth_kw: dict[str, Any] = {
+                "tools": None,
+                "model_override": voc.model,
+                "thinking_level": "low",
+            }
+            if on_token is not None:
+                synth_kw["stream"] = True
+                synth_kw["on_token"] = on_token
+            if on_reasoning_token is not None:
+                synth_kw["stream"] = True
+                synth_kw["on_reasoning_token"] = on_reasoning_token
+            if cancel_event is not None:
+                synth_kw["cancel_event"] = cancel_event
             synth_res = chat_completion(
                 self.cfg,
                 synth_msgs,
-                tools=None,
-                model_override=voc.model,
-                thinking_level="low",
+                **synth_kw,
             )
             tokens = int((synth_res.get("usage") or {}).get("total_tokens") or 0)
             text = (synth_res.get("content") or "").strip()
@@ -263,6 +460,8 @@ class NinaKernel:
                 if reasoning:
                     text = reasoning[:700]
             return text, tokens
+        except KeyboardInterrupt:
+            raise
         except Exception:
             return "", 0
 
@@ -273,12 +472,17 @@ class NinaKernel:
         surface: str = "cli",
         on_status: Callable[[str], None] | None = None,
         on_tool_finish: Callable[[dict[str, Any]], None] | None = None,
+        on_token: Callable[[str], None] | None = None,
+        on_reasoning_token: Callable[[str], None] | None = None,
+        on_confirm: Callable[[dict[str, Any]], Any] | None = None,
+        approval_mode: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> AgentTurnResult:
         started = time.perf_counter()
         clean_prompt = prompt.strip()
+        effective_mode = normalize_approval_mode(approval_mode or getattr(self.cfg, "approval_mode", "auto"))
         voc = compute_voc_decision(clean_prompt, self.cfg, self.vault)
-        sys_prompt = self._build_system_prompt(voc, clean_prompt, surface)
+        sys_prompt = self._build_system_prompt(voc, clean_prompt, surface, approval_mode=effective_mode)
 
         history = self.vault.get_recent_messages(self.session_id, limit=8)
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
@@ -314,6 +518,10 @@ class NinaKernel:
         checkpoint_created = False
         max_steps = max(2, int(self.cfg.max_steps))
         seen_reads: set[str] = set()
+        last_fail_sig = ""
+        consec_fail_count = 0
+        had_loop_breaker = False
+        session_approved_tools: set[str] = set()
 
         if on_status:
             on_status(f"{voc.tier} · {voc.model}")
@@ -323,13 +531,41 @@ class NinaKernel:
                 if cancel_event is not None and cancel_event.is_set():
                     raise KeyboardInterrupt("Cancelled by user")
 
-                res = chat_completion(
-                    self.cfg,
-                    messages,
-                    tools=TOOL_DECLARATIONS,
-                    model_override=voc.model,
-                    thinking_level=voc.thinking_level,
-                )
+                if len(messages) > 18:
+                    messages = _compact_messages(messages, keep_recent_tools=4)
+
+                chat_kw: dict[str, Any] = {
+                    "tools": TOOL_DECLARATIONS,
+                    "model_override": voc.model,
+                    "thinking_level": voc.thinking_level,
+                }
+                if on_token is not None:
+                    chat_kw["stream"] = True
+                    chat_kw["on_token"] = on_token
+                if on_reasoning_token is not None:
+                    chat_kw["stream"] = True
+                    chat_kw["on_reasoning_token"] = on_reasoning_token
+                if cancel_event is not None:
+                    chat_kw["cancel_event"] = cancel_event
+
+                try:
+                    res = chat_completion(
+                        self.cfg,
+                        messages,
+                        **chat_kw,
+                    )
+                except Exception as llm_err:
+                    if _is_context_limit_error(llm_err):
+                        if on_status:
+                            on_status("Context limit reached; compacting older tool outputs...")
+                        messages = _compact_messages(messages, keep_recent_tools=2)
+                        res = chat_completion(
+                            self.cfg,
+                            messages,
+                            **chat_kw,
+                        )
+                    else:
+                        raise
                 if cancel_event is not None and cancel_event.is_set():
                     raise KeyboardInterrupt("Cancelled by user")
 
@@ -391,7 +627,14 @@ class NinaKernel:
 
                     final_content = (res.get("content") or "").strip()
                     if not final_content and tool_trace:
-                        synth_text, synth_tok = self._synthesize_final_text(messages, voc, tool_trace)
+                        synth_text, synth_tok = self._synthesize_final_text(
+                            messages,
+                            voc,
+                            tool_trace,
+                            on_token=on_token,
+                            on_reasoning_token=on_reasoning_token,
+                            cancel_event=cancel_event,
+                        )
                         total_tokens += synth_tok
                         final_content = synth_text
                     if not final_content:
@@ -490,23 +733,161 @@ class NinaKernel:
                 for call in write_calls:
                     if cancel_event is not None and cancel_event.is_set():
                         raise KeyboardInterrupt("Cancelled by user")
-                    if not checkpoint_created and call["name"] in {"fs_write", "fs_patch", "git_commit"}:
-                        self._ensure_turn_checkpoint(f"turn:{call['name']}")
+                    t_name = str(call["name"])
+                    t_args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+                    target_lbl = _tool_target_label(t_name, t_args)
+
+                    if effective_mode == "plan" and t_name in MUTATING_TOOLS:
+                        blk_trace = {
+                            "name": t_name,
+                            "target": target_lbl,
+                            "mode": "serial_write",
+                            "duration_ms": 0,
+                            "ok": False,
+                        }
+                        tool_trace.append(blk_trace)
+                        if on_tool_finish:
+                            on_tool_finish(blk_trace)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call["id"],
+                                "content": json.dumps(
+                                    {
+                                        "blocked_by_plan_mode": True,
+                                        "error": (
+                                            f"Plan mode (read-only) blocked `{t_name}`. "
+                                            "Describe the proposed change to the user or switch with `/approve auto` or `/approve prompt`."
+                                        ),
+                                    }
+                                ),
+                            }
+                        )
+                        continue
+
+                    if (
+                        effective_mode == "prompt"
+                        and t_name in MUTATING_TOOLS
+                        and t_name not in session_approved_tools
+                    ):
+                        approved = False
+                        if on_confirm is not None:
+                            if on_status:
+                                on_status(f"Awaiting approval: {t_name} {target_lbl}")
+                            decision = on_confirm(
+                                {
+                                    "tool": t_name,
+                                    "target": target_lbl,
+                                    "arguments": t_args,
+                                }
+                            )
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise KeyboardInterrupt("Cancelled by user")
+                            if decision is True or str(decision).strip().lower() in {"once", "y", "yes", "allow"}:
+                                approved = True
+                            elif str(decision).strip().lower() in {"always", "session", "a"}:
+                                approved = True
+                                session_approved_tools.add(t_name)
+                        if not approved:
+                            den_trace = {
+                                "name": t_name,
+                                "target": target_lbl,
+                                "mode": "serial_write",
+                                "duration_ms": 0,
+                                "ok": False,
+                            }
+                            tool_trace.append(den_trace)
+                            if on_tool_finish:
+                                on_tool_finish(den_trace)
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call["id"],
+                                    "content": json.dumps(
+                                        {
+                                            "rejected_by_user": True,
+                                            "error": (
+                                                f"Execution of `{t_name}` ({target_lbl or 'mutating tool'}) "
+                                                "was declined or had no interactive approval handler."
+                                            ),
+                                        }
+                                    ),
+                                }
+                            )
+                            continue
+
+                    pre_ok, pre_msg = _run_tool_hooks(self.cfg, ctx.workdir, "pre_tool", t_name, t_args)
+                    if not pre_ok:
+                        hk_trace = {
+                            "name": t_name,
+                            "target": target_lbl,
+                            "mode": "serial_write",
+                            "duration_ms": 0,
+                            "ok": False,
+                        }
+                        tool_trace.append(hk_trace)
+                        if on_tool_finish:
+                            on_tool_finish(hk_trace)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call["id"],
+                                "content": json.dumps({"blocked_by_hook": True, "error": pre_msg}),
+                            }
+                        )
+                        continue
+
+                    if not checkpoint_created and t_name in {"fs_write", "fs_patch", "git_commit"}:
+                        self._ensure_turn_checkpoint(f"turn:{t_name}")
                         checkpoint_created = True
                     if on_status:
-                        on_status(f"Executing {call['name']}...")
-                    exec_res = execute_tool(call["name"], call["arguments"], ctx)
-                    if call["name"] in {"fs_write", "fs_patch", "rollback_edits"}:
+                        on_status(f"Executing {t_name}...")
+                    exec_res = execute_tool(t_name, t_args, ctx)
+                    if t_name in {"fs_write", "fs_patch", "rollback_edits"}:
                         # File state changed; allow subsequent reads of modified files.
                         seen_reads.clear()
+                    _post_ok, post_note = _run_tool_hooks(
+                        self.cfg,
+                        ctx.workdir,
+                        "post_tool",
+                        t_name,
+                        t_args,
+                        tool_ok=bool(exec_res["trace"].get("ok", True)),
+                    )
+                    if post_note and isinstance(exec_res.get("output"), dict):
+                        exec_res["output"]["hook_note"] = post_note
                     tool_trace.append(exec_res["trace"])
                     if on_tool_finish:
                         on_tool_finish(exec_res["trace"])
+                    serialized = _serialize_tool_output(exec_res["output"])
+                    fail_sig = f"{t_name}:{json.dumps(t_args, sort_keys=True)}"
+                    if not exec_res["trace"].get("ok"):
+                        if fail_sig == last_fail_sig:
+                            consec_fail_count += 1
+                        else:
+                            last_fail_sig = fail_sig
+                            consec_fail_count = 1
+                        if consec_fail_count >= 2:
+                            had_loop_breaker = True
+                            serialized = json.dumps(
+                                {
+                                    "error": exec_res["output"].get("error", "Repeated tool failure")
+                                    if isinstance(exec_res["output"], dict)
+                                    else "Repeated tool failure",
+                                    "loop_breaker": (
+                                        "This exact call failed multiple times in a row. "
+                                        "Read the file lines again or choose a different approach."
+                                    ),
+                                }
+                            )
+                    else:
+                        last_fail_sig = ""
+                        consec_fail_count = 0
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call["id"],
-                            "content": _serialize_tool_output(exec_res["output"]),
+                            "content": serialized,
                         }
                     )
         except KeyboardInterrupt:
@@ -539,7 +920,14 @@ class NinaKernel:
 
         if not final_content:
             if tool_trace:
-                synth_text, synth_tok = self._synthesize_final_text(messages, voc, tool_trace)
+                synth_text, synth_tok = self._synthesize_final_text(
+                    messages,
+                    voc,
+                    tool_trace,
+                    on_token=on_token,
+                    on_reasoning_token=on_reasoning_token,
+                    cancel_event=cancel_event,
+                )
                 total_tokens += synth_tok
                 final_content = synth_text
             if not final_content:
@@ -554,6 +942,14 @@ class NinaKernel:
 
         duration_ms = int((time.perf_counter() - started) * 1000)
         verified = (not ctx.mutated_files) or ctx.verified
+        eval_score, eval_flags = _evaluate_turn_quality(
+            content=final_content,
+            tool_trace=tool_trace,
+            mutated_files=ctx.mutated_files,
+            verified=verified,
+            rolled_back=rolled_back,
+            had_loop_breaker=had_loop_breaker,
+        )
 
         self.vault.add_message(
             session_id=self.session_id,
@@ -572,6 +968,8 @@ class NinaKernel:
             summary=final_content,
             tools_used=list(dict.fromkeys(t["name"] for t in tool_trace)),
             tokens_used=total_tokens,
+            eval_score=eval_score,
+            eval_flags=eval_flags,
         )
 
         return AgentTurnResult(
@@ -589,4 +987,7 @@ class NinaKernel:
             model=used_model,
             provider_used=used_provider,
             fallback_from=fallback_from,
+            eval_score=eval_score,
+            eval_flags=eval_flags,
+            approval_mode=effective_mode,
         )

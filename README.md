@@ -25,31 +25,39 @@ provider=nim · model=auto (chat-filtered) · facts=1 · rules=4 · /help
 | **External app client (`external_call`)** | Calls user-configured stdio MCP servers, local HTTP APIs, and CLI apps from `~/.nina/config.yaml` (`mcp_servers` / `external_apps`) without exposing Nina as an open server. |
 | **Proactive EVI daemon & Telegram** | Computes Expected Value of Information across local checks, GitHub, and web topics; dispatches alerts with inline action buttons (`Run Pulse`, `Acknowledge`), chat allowlists (`TELEGRAM_ALLOWED_CHAT_IDS`), and slash commands. |
 | **Custom Web Workspace UI** | Optional lightweight React + Express server (`server.ts`, port `3000`) backed directly by `python3 -m nina.bridge` for Overview, Agent Console, Vault & Skills, EVI Pulse, and Diagnostics. |
-| **Self-update** | `nina update` upgrades cleanly via `pipx` from PyPI or `sync.update_source` and checks `nina --help` after updating. |
+| **Self-update** | `nina update` upgrades cleanly via npm (`npm install -g nina-agent`), local git checkout, or `pipx`, using an OpenCode-style step UI and verifying `nina --version` afterward. |
+| **Interactive TUI & Web Terminal** | Full-screen Lingonberry Day/Night/Warm TUI (`F2` theme toggle, `F1` help, live `/` command suggestions, real-time tool target streaming, `Ctrl+C` cancellation with rollback) + SSE-streamed React web terminal. |
 
 ## Personality
 
 Nina speaks like an engineer to an engineer: terse, direct, no filler. A one-line question gets a one-line answer. Finished work gets a short report of what changed, what's verified, and what's left — never a replay of the process. Plain claims over adjectives; when unsure, she says so plainly.
 
-## Install & Local Sync (macOS / Oracle Linux VPS)
+## Install & Update (macOS / Linux / VPS)
 
-### From a local clone (recommended for Mac dev & Oracle VPS)
+### Recommended (`npm`, just like OpenCode / Claude Code)
+
+```bash
+npm install -g nina-agent   # installs `nina` binary, auto-syncs ~/.nina/venv[tui]
+nina setup                  # pick provider, paste API key -> ~/.nina/.env (chmod 600)
+nina doctor                 # verify provider, live chat ping, unit tests, GitHub, Telegram
+nina                        # launch full-screen TUI (or `nina --repl` for plain prompt)
+```
+
+Upgrade anytime with:
+
+```bash
+nina update                 # auto-detects npm / git checkout / pipx (or `--method npm`)
+```
+
+> **Releasing via GitHub Actions:** Pushing a semver tag (`git tag v0.4.2 && git push origin v0.4.2`) runs all tests, bundles `nina_pkg` into the npm tarball, publishes to npm (using `NPM_TOKEN` repository secret), creates a GitHub Release, and publishes to PyPI (if `PYPI_API_TOKEN` is set).
+
+### From a local git clone (`bash install.sh` / `pipx`)
 
 ```bash
 git clone https://github.com/brusnyak/nina.git
 cd nina
 bash install.sh     # detects ./nina_pkg, creates ~/.nina/venv, links ~/.local/bin/nina
-nina setup          # pick provider, paste API key -> ~/.nina/.env (chmod 600)
-nina doctor         # verify provider, live chat ping, full unit test suite, GitHub, Telegram
-nina                # start interactive CLI
-```
-
-### Alternatives (`pipx`, `uv`, or Node launcher)
-
-```bash
-pipx install -e "./nina_pkg[all]"
-# or: uv tool install -e "./nina_pkg[all]"
-# or: node npm/bin/nina.mjs doctor
+# or: pipx install -e "./nina_pkg[all]"
 ```
 
 ## Running Commands & Services
