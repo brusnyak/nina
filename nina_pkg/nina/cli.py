@@ -765,7 +765,8 @@ def main(argv: list[str] | None = None) -> int:
     merge_p.add_argument("branch", help="Feature branch name to merge (e.g. feature/nina-fix)")
     merge_p.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt")
     sub.add_parser("update", help="Sync Nina core via git or configured archive")
-    sub.add_parser("chat", help="Launch interactive Nina CLI")
+    chat_p = sub.add_parser("chat", help="Launch interactive Nina CLI (TUI by default)")
+    chat_p.add_argument("--repl", action="store_true", help="Launch the plain REPL instead of the TUI")
 
     args = parser.parse_args(argv)
     if args.workdir:
@@ -790,6 +791,16 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_approve_merge(args.branch, yes=bool(args.yes))
         if args.command == "update":
             return cmd_update()
+
+        if args.command == "chat":
+            cfg = load_config()
+            vault = NinaVault()
+            kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
+            if args.repl:
+                return run_repl(session_id=args.session)
+            from .tui import NinaTui  # noqa: PLC0415
+            tui = NinaTui(kernel, vault, session_id=args.session)
+            return tui.run()
 
         if args.prompt:
             cfg = load_config()
