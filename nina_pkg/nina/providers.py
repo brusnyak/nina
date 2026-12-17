@@ -553,3 +553,67 @@ def chat_completion(
             mark_provider_cooldown(prov, str(err), seconds=cooldown_seconds)
 
     raise RuntimeError(" ; ".join(errors) if errors else "No providers available.")
+
+
+DEFAULT_EMBED_MODELS: dict[str, str] = {
+    "gemini": "text-embedding-004",
+    "nim": "nvidia/nv-embedqa-e5-v5",
+    "openrouter": "openai/text-embedding-3-small",
+    "litellm": "text-embedding-3-small",
+    "openai_compatible": "nomic-embed-text",
+}
+
+
+def embed_text(
+    cfg: NinaConfig,
+    text: str,
+    *,
+    input_type: str = "query",
+    timeout: float = 12.0,
+) -> list[float] | None:
+    """Compute a dense embedding vector via the active provider's /embeddings endpoint; returns None if unavailable."""
+    clean = (text or "").strip()
+    if not clean:
+        return None
+    prov = cfg.provider
+    if prov == "anthropic":
+        # Anthropic has no native embeddings endpoint; prefer Gemini/OpenRouter/NIM if keyed.
+        for alt in ("gemini", "openrouter", "nim", "litellm"):
+            if get_api_key_for_provider(alt):
+                prov = alt
+                break
+        else:
+            return None
+
+    api_key = get_api_key_for_provider(prov)
+    if not api_key and prov not in {"openai_compatible", "litellm"}:
+        return None
+    meta = PROVIDER_DEFAULTS.get(prov, PROVIDER_DEFAULTS["openai_compatible"])
+    custom_model = cfg.extra.get("embedding_model") if isinstance(cfg.extra, dict) else ""
+    emb_model = str(custom_model or DEFAULT_EMBED_MODELS.get(prov, "text-embedding-3-small")).strip()
+    base = (cfg.base_url or str(meta["base_url"])).rstrip("/")
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload: dict[str, Any] = {"model": emb_model, "input": clean[:4000]}
+    if prov == "nim":
+        payload["input_type"] = input_type
+    try:
+        res = _http_json(
+            f"{base}/embeddings",
+            method="POST",
+            headers=headers,
+            payload=payload,
+            timeout=timeout,
+            max_retries=1,
+        )
+        data = res.get("data")
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            vec = data[0].get("embedding")
+            if isinstance(vec, list) and vec:
+                return [float(x) for x in vec]
+    except Exception:
+        return None
+    return None
+

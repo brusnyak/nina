@@ -1274,6 +1274,22 @@ class NinaVault:
             conn.commit()
         return {"doc_id": doc_id, "chunks_added": added}
 
+    def list_kb_chunks_missing_embeddings(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, doc_id, source, title, content, created_at FROM kb_chunks WHERE embedding_json IS NULL ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_kb_chunk_embedding(self, chunk_id: str, embedding: list[float]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE kb_chunks SET embedding_json = ? WHERE id = ?",
+                (json.dumps([float(x) for x in embedding]), chunk_id),
+            )
+            conn.commit()
+
     def search_kb(
         self,
         query: str,

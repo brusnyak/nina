@@ -23,7 +23,8 @@ const DEFAULT_SLASH_COMMANDS: SlashCommandSpec[] = [
   { cmd: "/checks", usage: "/checks", description: "Run Python compileall + unit tests" },
   { cmd: "/pulse", usage: "/pulse", description: "Run proactive EVI watcher sweep" },
   { cmd: "/vault", usage: "/vault [query]", description: "Inspect vault facts, rules, skills, or search", takesArg: true },
-  { cmd: "/kb", usage: "/kb <query>", description: "Search chunked Knowledge Base (FTS5 + vector RRF)", takesArg: true },
+  { cmd: "/kb", usage: "/kb <query|reindex>", description: "Search Knowledge Base or backfill missing embeddings", takesArg: true },
+  { cmd: "/mcp", usage: "/mcp [list|add <name>]", description: "List or install curated MCP/external app presets", takesArg: true },
   { cmd: "/digest", usage: "/digest [run|text]", description: "Parse raw thoughts into tickets or run next item", takesArg: true },
   { cmd: "/runway", usage: "/runway", description: "Show Runway milestones, open backlog, and checkpoints" },
   { cmd: "/backlog", usage: "/backlog", description: "Inspect queued deferred research tickets" },
@@ -489,7 +490,7 @@ export function TerminalView({
           <div className="space-y-0.5 pb-2">
             <div>
               <span className="font-semibold" style={{ color: "var(--term-accent)" }}>
-                ❍ Nina
+                ❍ Nina{state?.version ? ` v${state.version}` : ""}
               </span>{" "}
               <span style={{ color: "var(--term-muted)" }}>
                 · standalone · session={activeSession}
@@ -498,7 +499,9 @@ export function TerminalView({
             </div>
             <div className="text-xs" style={{ color: "var(--term-muted)" }}>
               provider={activeProviderLabel} · model={activeModelLabel}
-              {state?.stats ? ` · facts=${state.stats.active_facts} · rules=${state.stats.rules}` : ""}
+              {state?.stats
+                ? ` · facts=${state.stats.active_facts} · rules=${state.stats.rules} · kb=${state.stats.kb_chunks ?? 0}`
+                : ""}
               {state?.fallback_chain && state.fallback_chain.length > 1
                 ? ` · failover=${state.fallback_chain.join("->")}`
                 : ""}

@@ -30,7 +30,8 @@ SLASH_SPECS: list[dict[str, str]] = [
     {"cmd": "/checks", "usage": "/checks", "description": "Run compileall + pytest/unittest verification suite"},
     {"cmd": "/pulse", "usage": "/pulse", "description": "Run proactive EVI watcher sweep"},
     {"cmd": "/vault", "usage": "/vault [query]", "description": "Inspect vault facts, rules, skills, or search"},
-    {"cmd": "/kb", "usage": "/kb <query>", "description": "Search chunked Knowledge Base (FTS5 + vector RRF)"},
+    {"cmd": "/kb", "usage": "/kb <query|reindex>", "description": "Search Knowledge Base or backfill missing embeddings"},
+    {"cmd": "/mcp", "usage": "/mcp [list|add <name>]", "description": "List or install curated MCP/external app presets"},
     {"cmd": "/digest", "usage": "/digest [run|text]", "description": "Parse raw thoughts into tickets or run next item"},
     {"cmd": "/runway", "usage": "/runway", "description": "Show Runway milestones, open backlog, and checkpoints"},
     {"cmd": "/backlog", "usage": "/backlog", "description": "Show queued deferred research tickets"},
@@ -80,6 +81,12 @@ class SlashResult:
 def normalize_webhook_envelope(channel: str, payload: dict[str, Any]) -> ChannelEnvelope:
     """Normalize inbound webhook payloads from Telegram, Viber, WhatsApp, Slack, Discord, or SMS."""
     ch = channel.strip().lower()
+    if ch == "telegram":
+        msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+        chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+        peer = str(chat.get("id") or payload.get("peer_id") or payload.get("user_id") or "default")
+        text = str(msg.get("text") or payload.get("text") or "")
+        return ChannelEnvelope(channel="telegram", peer_id=peer, text=text, metadata={"raw": payload})
     if ch == "viber":
         sender = payload.get("sender") if isinstance(payload.get("sender"), dict) else {}
         msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
@@ -91,9 +98,24 @@ def normalize_webhook_envelope(channel: str, payload: dict[str, Any]) -> Channel
         text = str(payload.get("Body") or payload.get("body") or payload.get("text") or "")
         return ChannelEnvelope(channel="whatsapp", peer_id=peer, text=text, metadata={"raw": payload})
     if ch == "sms":
-        peer = str(payload.get("From") or payload.get("peer_id") or "default")
-        text = str(payload.get("Body") or payload.get("text") or "")
+        peer = str(payload.get("From") or payload.get("from") or payload.get("peer_id") or "default")
+        text = str(payload.get("Body") or payload.get("body") or payload.get("text") or "")
         return ChannelEnvelope(channel="sms", peer_id=peer, text=text, metadata={"raw": payload})
+    if ch == "slack":
+        event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
+        peer = str(event.get("user") or payload.get("user_id") or payload.get("peer_id") or "default")
+        text = str(event.get("text") or payload.get("text") or "")
+        meta = {
+            "channel_id": str(event.get("channel") or payload.get("channel_id") or ""),
+            "thread_ts": str(event.get("thread_ts") or event.get("ts") or ""),
+            "raw": payload,
+        }
+        return ChannelEnvelope(channel="slack", peer_id=peer, text=text, metadata=meta)
+    if ch == "discord":
+        author = payload.get("author") if isinstance(payload.get("author"), dict) else {}
+        peer = str(payload.get("channel_id") or author.get("id") or payload.get("peer_id") or "default")
+        text = str(payload.get("content") or payload.get("text") or "")
+        return ChannelEnvelope(channel="discord", peer_id=peer, text=text, metadata={"raw": payload})
     peer = str(payload.get("peer_id") or payload.get("user_id") or "default")
     text = str(payload.get("text") or "")
     return ChannelEnvelope(channel=ch, peer_id=peer, text=text, metadata={"raw": payload})
@@ -270,16 +292,31 @@ def dispatch_slash_command(
         )
 
     if cmd == "/kb":
+        import os
+        from .providers import embed_text
+        from .storage_backends import reindex_kb_embeddings
+
         if not arg:
             return SlashResult(
                 handled=True,
                 ok=False,
                 title="kb",
-                text="Usage: /kb <search query>",
+                text="Usage: /kb <search query>  OR  /kb reindex",
                 emoji="❌",
                 session_id=session_id,
             )
-        hits = active_vault.search_kb(arg, limit=6)
+        if arg.strip().lower() == "reindex":
+            res = reindex_kb_embeddings(active_vault, active_cfg)
+            return SlashResult(
+                handled=True,
+                ok=bool(res.get("ok")),
+                title="kb",
+                text=f"KB embedding reindex: checked={res.get('checked', 0)}, updated={res.get('updated', 0)}, skipped={res.get('skipped', 0)}.",
+                session_id=session_id,
+                data=res,
+            )
+        q_vec = embed_text(active_cfg, arg, input_type="query") if os.environ.get("NINA_NO_NET") != "1" else None
+        hits = active_vault.search_kb(arg, limit=6, query_embedding=q_vec)
         lines = [f"Knowledge Base matches for {arg!r} ({len(hits)}):"]
         for h in hits:
             lines.append(f"- [{h['match_mode']} · {h['score']}] {h['title']} ({h['source']}): {h['content'][:140]}")
@@ -294,18 +331,60 @@ def dispatch_slash_command(
             data={"chunks": hits},
         )
 
+    if cmd == "/mcp":
+        from .presets import install_preset, list_presets
+
+        sub_parts = arg.split()
+        sub_act = sub_parts[0].lower() if sub_parts else "list"
+        if sub_act == "add" and len(sub_parts) >= 2:
+            res = install_preset(sub_parts[1], active_cfg)
+            if not res.get("ok"):
+                return SlashResult(
+                    handled=True,
+                    ok=False,
+                    title="mcp",
+                    text=str(res.get("error") or "Failed to install MCP preset"),
+                    emoji="❌",
+                    session_id=session_id,
+                )
+            msg = (
+                f"Preset '{res['name']}' is already configured."
+                if res.get("already_installed")
+                else f"Installed MCP preset '{res['name']}' into ~/.nina/config.yaml ({res['section']})."
+            )
+            return SlashResult(handled=True, ok=True, title="mcp", text=msg, session_id=session_id, data=res)
+
+        presets = list_presets(active_cfg)
+        lines = ["MCP & External App Presets:"]
+        for p in presets:
+            mark = "installed" if p["installed"] else "available"
+            lines.append(f"- {p['name']} [{mark}] ({p['section']}): {p['description']}")
+        lines.append("Usage: /mcp add <name>")
+        return SlashResult(handled=True, ok=True, title="mcp", text="\n".join(lines), session_id=session_id, data={"presets": presets})
+
     if cmd == "/digest":
-        from .digest import parse_daily_digest, run_digest_ticket
+        from .digest import parse_daily_digest, run_digest_all, run_digest_ticket
 
         if not arg:
             digests = active_vault.list_digests(limit=5)
             lines = [f"Recent Digests ({len(digests)}):"]
             for d in digests:
                 lines.append(f"- [{d['id']}] {d['title']} ({d['items_count']} items) — {d['summary']}")
-            lines.append("Usage: /digest <raw notes text>  OR  /digest run [ticket_id]")
+            lines.append("Usage: /digest <raw notes text>  OR  /digest run [ticket_id|all]")
             return SlashResult(handled=True, ok=True, title="digest", text="\n".join(lines), session_id=session_id, data={"digests": digests})
         if arg.lower() == "run" or arg.lower().startswith("run "):
             tid = arg[3:].strip() or None
+            if tid and tid.lower() == "all":
+                out = run_digest_all(active_cfg, active_vault, surface=surface)
+                return SlashResult(
+                    handled=True,
+                    ok=bool(out.get("ok")),
+                    title="digest",
+                    text=str(out.get("content") or out.get("error") or "Done"),
+                    emoji="👍" if out.get("ok") else "❌",
+                    session_id=session_id,
+                    data=out,
+                )
             out = run_digest_ticket(active_cfg, active_vault, ticket_id=tid, surface=surface)
             if not out.get("ok"):
                 return SlashResult(

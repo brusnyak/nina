@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import get_version_info
 from .config import (
     PROVIDER_DEFAULTS,
     NinaConfig,
@@ -27,9 +28,10 @@ from .daemon import run_daemon_loop, run_pulse_sweep
 from .gateway import SLASH_SPECS, dispatch_slash_command
 from .kernel import AgentTurnResult, NinaKernel
 from .presenter import format_status_footer, format_telegram_turn, format_tool_line, reasoning_excerpt
-from .providers import chat_completion, discover_models, resolve_model
+from .providers import chat_completion, discover_models, get_provider_cooldowns, resolve_model
 from .telegram_bridge import TelegramBotBridge
 from .tools import run_repo_checks
+from .updater import perform_self_update
 from .vault import NinaVault
 
 try:
@@ -49,11 +51,15 @@ SLATE = "\033[90m"
 def _print_banner(mode_label: str, cfg: NinaConfig, vault: NinaVault) -> None:
     resolved_model = cfg.model or "auto (chat-filtered)"
     stats = vault.stats()
+    ver = get_version_info()["display"]
+    cooldowns = get_provider_cooldowns()
+    cd_part = f" · cooldowns={len(cooldowns)}" if cooldowns else ""
     subtitle = (
         f"provider={cfg.provider} · model={resolved_model} · "
-        f"facts={stats['active_facts']} · rules={stats['rules']} · /help"
+        f"facts={stats['active_facts']} · rules={stats['rules']} · "
+        f"kb={stats.get('kb_chunks', 0)} · open={stats.get('open_backlog', 0)}{cd_part} · /help"
     )
-    print(f"\n{BOLD}Nina{RESET} {DIM}· {mode_label}{RESET}")
+    print(f"\n{BOLD}Nina v{ver}{RESET} {DIM}· {mode_label}{RESET}")
     print(f"{SLATE}{subtitle}{RESET}")
     print(f"{SLATE}{'─' * 68}{RESET}")
 
@@ -308,66 +314,40 @@ def cmd_daemon(interval: int = 300) -> int:
     return 0
 
 
-def cmd_update() -> int:
-    """Seamless self-update: re-install nina-agent into its own venv from the
-    configured source (PyPI stable or git main), then verify the CLI still runs.
-    No manual pull/reinstall required."""
-    import shutil
-
+def cmd_update(source: str = "") -> int:
+    """Seamless self-update across git checkouts, editable venvs, pipx, and PyPI/URLs."""
     cfg = load_config()
-    nina_exe = Path(sys.executable).parent / "nina"
-
-    source = cfg.update_source.strip()
-    if not source:
-        spec = "nina-agent[tui]"
-        source_label = "PyPI stable (nina-agent[tui])"
-    else:
-        # pipx needs a git+ spec for git URLs.
-        spec = source if source.startswith("git+") else "git+" + source
-        source_label = source
-
-    print(f"Updating Nina from {source_label} ...")
-
-    pipx_bin = shutil.which("pipx")
-    if not pipx_bin:
-        print(f"{RED}Update failed:{RESET} pipx not found on PATH.")
-        return 1
-
-    # When update_source is configured, reinstall directly from it (git/zipball).
-    # Otherwise upgrade the pinned package from PyPI.
+    print(f"Updating Nina ({source or cfg.update_source or 'auto-detect'}) ...")
     try:
-        if source:
-            proc = subprocess.run(
-                [pipx_bin, "install", "--force", spec],
-                capture_output=True, text=True, timeout=120,
-            )
-        else:
-            proc = subprocess.run(
-                [pipx_bin, "upgrade", "nina-agent"],
-                capture_output=True, text=True, timeout=120,
-            )
-        if proc.returncode != 0:
-            print(f"{RED}Update failed:{RESET}")
-            print(mask_secrets(proc.stderr[-2000:] or proc.stdout[-2000:]))
-            return 1
+        res = perform_self_update(cfg, source_override=source)
     except Exception as err:
         print(f"{RED}Update failed:{RESET} {mask_secrets(str(err))}")
         return 1
 
-    # Verify the CLI still runs after the self-update.
+    # Verify the CLI still runs cleanly in the active Python environment after self-update.
     try:
         probe = subprocess.run(
-            [str(nina_exe), "--help"],
-            capture_output=True, text=True, timeout=30,
+            [sys.executable, "-m", "nina.cli", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
         if probe.returncode != 0:
-            print(f"{RED}Update installed but `nina --help` failed.{RESET}")
+            print(f"{RED}Update installed but `nina --version` failed.{RESET}")
+            if probe.stderr or probe.stdout:
+                print(mask_secrets((probe.stderr or probe.stdout)[-800:]))
             return 1
     except Exception as err:
         print(f"{RED}Update installed but CLI check failed:{RESET} {mask_secrets(str(err))}")
         return 1
 
-    print(f"{GREEN}Nina updated successfully from {source_label}.{RESET}")
+    before_v = res.get("before_version", "?")
+    after_v = res.get("after_version", "?")
+    print(
+        f"{GREEN}Nina updated ({res.get('mode', 'auto')}):{RESET} {before_v} -> {after_v}"
+    )
+    if res.get("output"):
+        print(f"{SLATE}  {res['output']}{RESET}")
     print(f"  Run {BOLD}nina doctor{RESET} to verify provider and self-checks.")
     return 0
 
@@ -610,9 +590,11 @@ def run_repl(session_id: str = "cli_main") -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nina", description="Nina Standalone Autonomous Agent CLI")
+    parser.add_argument("-v", "--version", action="store_true", help="Print installed Nina version and commit")
     parser.add_argument("-p", "--prompt", help="Run a single prompt non-interactively and exit")
     parser.add_argument("--workdir", help="Override working directory for file & check tools")
     parser.add_argument("--session", default="cli_main", help="Session ID for conversation memory")
+    parser.add_argument("--repl", action="store_true", help="Launch plain REPL instead of interactive TUI")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("setup", help="Configure BYOK keys (~/.nina/.env) and provider (~/.nina/config.yaml)")
     sub.add_parser("model", help="Discover and select a live chat model from your provider")
@@ -626,7 +608,8 @@ def main(argv: list[str] | None = None) -> int:
     merge_p = sub.add_parser("approve-merge", help="Review checks and merge a verified self-dev branch into main")
     merge_p.add_argument("branch", help="Feature branch name to merge (e.g. feature/nina-fix)")
     merge_p.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt")
-    sub.add_parser("update", help="Sync Nina core via git or configured archive")
+    update_p = sub.add_parser("update", help="Self-update Nina from local git checkout, --from source, or PyPI")
+    update_p.add_argument("--from", dest="update_from", default="", help="Optional local path, git URL, or zipball URL")
     sub.add_parser("backup", help="Export vault snapshot to JSON for backup or Postgres migration")
     restore_p = sub.add_parser("restore", help="Restore vault rows from a JSON snapshot file")
     restore_p.add_argument("snapshot", help="Path to vault_snapshot_*.json")
@@ -638,10 +621,40 @@ def main(argv: list[str] | None = None) -> int:
     dp_parse.add_argument("--no-llm", action="store_true")
     dp_run = digest_sub.add_parser("run", help="Work the next (or specified) backlog ticket to verified completion")
     dp_run.add_argument("--id", default="", help="Optional specific backlog ticket ID")
+    dp_run.add_argument("--all", action="store_true", help="Work queued tickets sequentially until empty, capped, or blocked")
+    dp_run.add_argument("--max-tickets", type=int, default=5, help="Maximum queued tickets for --all (default 5)")
+    kb_p = sub.add_parser("kb", help="Search Knowledge Base or reindex missing embeddings")
+    kb_sub = kb_p.add_subparsers(dest="kb_action", required=True)
+    kb_search_p = kb_sub.add_parser("search", help="Hybrid FTS5 + embedding search over kb_chunks")
+    kb_search_p.add_argument("query", help="Search query")
+    kb_search_p.add_argument("--limit", type=int, default=6)
+    kb_reindex_p = kb_sub.add_parser("reindex", help="Backfill embeddings for kb_chunks missing vectors")
+    kb_reindex_p.add_argument("--limit", type=int, default=80)
+    mig_p = sub.add_parser("migrate", help="Generate or apply Vault migration to PostgreSQL + pgvector")
+    mig_p.add_argument("--to", choices=["postgres"], default="postgres")
+    mig_p.add_argument("--url", default="", help="PostgreSQL connection string (or set NINA_POSTGRES_URL)")
+    mig_p.add_argument("--sql-only", action="store_true", help="Write SQL migration script without executing")
+    mcp_p = sub.add_parser("mcp", help="List, install, or test curated MCP presets")
+    mcp_sub = mcp_p.add_subparsers(dest="mcp_action", required=True)
+    mcp_sub.add_parser("list", help="List curated MCP/external app presets")
+    mcp_add_p = mcp_sub.add_parser("add", help="Install a curated preset into ~/.nina/config.yaml")
+    mcp_add_p.add_argument("name", help="Preset name (github, filesystem, fetch, sqlite, memory, ollama)")
+    mcp_test_p = mcp_sub.add_parser("test", help="Probe a configured MCP or external target via external_call")
+    mcp_test_p.add_argument("target", help="Configured target name (e.g. github)")
+    svc_p = sub.add_parser("service", help="Manage user-level launchd/systemd background daemon")
+    svc_sub = svc_p.add_subparsers(dest="svc_action", required=True)
+    svc_inst_p = svc_sub.add_parser("install", help="Install launchd plist or systemd --user daemon unit")
+    svc_inst_p.add_argument("--interval", type=int, default=300)
+    svc_sub.add_parser("uninstall", help="Uninstall background daemon unit")
+    svc_sub.add_parser("status", help="Show background daemon service status")
+    sub.add_parser("channels", help="Show inbound verification and outbound delivery readiness per channel")
     chat_p = sub.add_parser("chat", help="Launch interactive Nina CLI (TUI by default)")
     chat_p.add_argument("--repl", action="store_true", help="Launch the plain REPL instead of the TUI")
 
     args = parser.parse_args(argv)
+    if args.version:
+        print(f"nina {get_version_info()['display']}")
+        return 0
     if args.workdir:
         os.environ["NINA_WORKDIR"] = str(Path(args.workdir).expanduser().resolve())
 
@@ -663,7 +676,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "approve-merge":
             return cmd_approve_merge(args.branch, yes=bool(args.yes))
         if args.command == "update":
-            return cmd_update()
+            return cmd_update(source=getattr(args, "update_from", "") or "")
         if args.command == "backup":
             snap = NinaVault().export_snapshot()
             print(f"{GREEN}Vault snapshot saved:{RESET} {snap['path']}")
@@ -672,8 +685,86 @@ def main(argv: list[str] | None = None) -> int:
             counts = NinaVault().import_snapshot(Path(args.snapshot).expanduser().resolve())
             print(f"{GREEN}Vault snapshot restored:{RESET} {counts}")
             return 0
+        if args.command == "kb":
+            from .providers import embed_text
+            from .storage_backends import reindex_kb_embeddings
+
+            cfg = load_config()
+            vault = NinaVault()
+            if args.kb_action == "reindex":
+                res = reindex_kb_embeddings(vault, cfg, limit=int(args.limit))
+                print(
+                    f"{GREEN if res.get('ok') else AMBER}KB reindex:{RESET} "
+                    f"checked={res.get('checked', 0)} updated={res.get('updated', 0)} skipped={res.get('skipped', 0)}"
+                )
+                return 0 if res.get("ok") else 1
+            q_vec = embed_text(cfg, args.query, input_type="query") if os.environ.get("NINA_NO_NET") != "1" else None
+            hits = vault.search_kb(args.query, limit=int(args.limit), query_embedding=q_vec)
+            for h in hits:
+                print(f"- [{h['match_mode']} · {h['score']}] {h['title']} ({h['source']}): {h['content'][:140]}")
+            return 0
+        if args.command == "migrate":
+            from .storage_backends import migrate_vault_to_postgres
+
+            vault = NinaVault()
+            res = migrate_vault_to_postgres(
+                vault,
+                postgres_url=args.url,
+                sql_only=bool(args.sql_only),
+            )
+            print(f"{GREEN}Postgres migration ready ({res['mode']}):{RESET} {res['sql_path']} ({res['rows_exported']} rows)")
+            if res.get("hint"):
+                print(f"  Next: {res['hint']}")
+            return 0
+        if args.command == "mcp":
+            from .presets import install_preset, list_presets
+            from .tools import ToolContext, tool_external_call
+
+            cfg = load_config()
+            if args.mcp_action == "list":
+                for p in list_presets(cfg):
+                    mark = f"{GREEN}installed{RESET}" if p["installed"] else f"{SLATE}available{RESET}"
+                    print(f"  - {p['name']:<12} [{mark}] {p['description']}")
+                return 0
+            if args.mcp_action == "add":
+                res = install_preset(args.name, cfg)
+                if not res.get("ok"):
+                    print(f"{RED}{res.get('error')}{RESET}")
+                    return 1
+                print(f"{GREEN}Configured '{res['name']}'{RESET} ({res['section']})")
+                if res.get("env_hint"):
+                    print(f"  Remember to set {res['env_hint']} in ~/.nina/.env")
+                return 0
+            ctx = ToolContext(workdir=cfg.resolved_workdir(), vault=NinaVault(), cfg=cfg)
+            probe = tool_external_call(ctx, target=args.target, action="tools/list")
+            print(json.dumps(probe, indent=2))
+            return 0 if "error" not in probe else 1
+        if args.command == "service":
+            from .service import install_service, service_status, uninstall_service
+
+            if args.svc_action == "install":
+                res = install_service(interval_seconds=int(args.interval))
+                print(f"{GREEN}Service installed:{RESET} {res['manifest_path']} ({res['note']})")
+                return 0
+            if args.svc_action == "uninstall":
+                res = uninstall_service()
+                print(f"{GREEN}Service uninstalled:{RESET} {res['manifest_path']}")
+                return 0
+            st = service_status()
+            print(f"Service ({st['platform']}): {st['detail']} — {st['manifest_path']}")
+            return 0
+        if args.command == "channels":
+            from .channels import channels_status
+
+            load_config()
+            st = channels_status()
+            for ch, info in st.items():
+                inb = f"{GREEN}verified{RESET}" if info["inbound_verified"] else f"{SLATE}unverified{RESET}"
+                outb = f"{GREEN}ready{RESET}" if info["outbound_ready"] else f"{SLATE}unset{RESET}"
+                print(f"  - {ch:<10} inbound={inb} · outbound={outb}")
+            return 0
         if args.command == "digest":
-            from .digest import parse_daily_digest, run_digest_ticket
+            from .digest import parse_daily_digest, run_digest_all, run_digest_ticket
 
             cfg = load_config()
             vault = NinaVault()
@@ -684,6 +775,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{GREEN}Digest [{res['digest']['id']}] ({res['mode']}):{RESET} {res['digest']['summary']}")
                 for t in res["tickets"]:
                     print(f"  - [{t['id']}] ({t['pillar']} · p{t['priority']}) {t['title']}")
+                return 0
+            if getattr(args, "all", False):
+                out = run_digest_all(cfg, vault, max_tickets=int(args.max_tickets))
+                if not out.get("ok"):
+                    print(f"{RED}Digest --all stopped:{RESET} {out.get('error') or out.get('content')}")
+                    return 1
+                print(f"{GREEN}Digest --all:{RESET} {out.get('content')}")
                 return 0
             out = run_digest_ticket(cfg, vault, ticket_id=args.id.strip() or None)
             if not out.get("ok"):
@@ -713,6 +811,18 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as err:
                 print(f"{RED}Error: {err}{RESET}")
                 return 1
+
+        if not args.repl and sys.stdin.isatty() and sys.stdout.isatty():
+            try:
+                import prompt_toolkit  # noqa: F401
+                from .tui import NinaTui  # noqa: PLC0415
+
+                cfg = load_config()
+                vault = NinaVault()
+                kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
+                return NinaTui(kernel, vault, session_id=args.session).run()
+            except ImportError:
+                pass
 
         return run_repl(session_id=args.session)
     except KeyboardInterrupt:

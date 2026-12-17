@@ -225,6 +225,166 @@ class TestRunwayAndDigest(unittest.TestCase):
                 self.assertIn("digests", data["tables"])
                 self.assertIn("kb_chunks", data["tables"])
 
+    def test_perform_self_update_git_checkout_and_cli_version(self) -> None:
+        import io
+        import shutil
+        import subprocess
+        from contextlib import redirect_stdout
+        from nina import __version__
+        from nina.cli import cmd_update, main as cli_main
+        from nina.updater import perform_self_update
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--version"])
+        self.assertEqual(rc, 0)
+        self.assertIn(__version__, buf.getvalue())
+
+        if not shutil.which("git"):
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare = root / "remote.git"
+            seed = root / "seed"
+            local = root / "local"
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+            for p in (seed,):
+                subprocess.run(["git", "config", "user.email", "test@nina.local"], cwd=str(p), check=True)
+                subprocess.run(["git", "config", "user.name", "Nina Test"], cwd=str(p), check=True)
+
+            pkg_dir = seed / "nina_pkg" / "nina"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "__init__.py").write_text('__version__ = "0.4.0"\n', encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(seed), check=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=str(seed), check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "HEAD"], cwd=str(seed), check=True, capture_output=True)
+
+            subprocess.run(["git", "clone", str(bare), str(local)], check=True, capture_output=True)
+
+            # Push a second commit from seed to simulate a remote update after `git push`
+            (pkg_dir / "marker.py").write_text("UPDATED_MARKER = True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(seed), check=True)
+            subprocess.run(["git", "commit", "-m", "update"], cwd=str(seed), check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "HEAD"], cwd=str(seed), check=True, capture_output=True)
+
+            cfg = NinaConfig(workdir=str(local))
+            with patch("nina.updater._discover_local_repo", return_value=local), patch(
+                "nina.updater._is_editable_match", return_value=True
+            ):
+                res = perform_self_update(cfg)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "git_checkout")
+            self.assertTrue((local / "nina_pkg" / "nina" / "marker.py").is_file())
+
+        with patch(
+            "nina.cli.perform_self_update",
+            return_value={
+                "ok": True,
+                "mode": "git_checkout",
+                "before_version": "0.3.2",
+                "after_version": __version__,
+                "output": "Fast-forward",
+            },
+        ):
+            self.assertEqual(cmd_update(), 0)
+
+    def test_embed_text_and_kernel_kb_auto_injection(self) -> None:
+        from nina.kernel import NinaKernel
+        from nina.providers import embed_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"NINA_HOME": tmp, "GEMINI_API_KEY": "test-gem-key"}, clear=False):
+                cfg = NinaConfig(provider="gemini", workdir=tmp)
+                with patch(
+                    "nina.providers._http_json",
+                    return_value={"data": [{"embedding": [0.25, 0.75, 0.5]}]},
+                ):
+                    vec = embed_text(cfg, "hybrid pgvector retrieval", input_type="query")
+                    self.assertEqual(vec, [0.25, 0.75, 0.5])
+
+                with patch("nina.providers._http_json", side_effect=RuntimeError("offline")):
+                    self.assertIsNone(embed_text(cfg, "offline test"))
+
+                vault = NinaVault(Path(tmp) / "vault.db")
+                vault.ingest_document(
+                    source="digest:arch",
+                    title="Postgres Runway Note",
+                    text="Postgres pgvector handles long-term multi-surface vector recall.",
+                )
+                kernel = NinaKernel(cfg, vault=vault, workdir=Path(tmp))
+                voc = VocDecision(
+                    tier="low",
+                    thinking_level="low",
+                    provider="gemini",
+                    model="gemini-2.5-flash",
+                    voc_score=0.2,
+                    ambiguity=0.1,
+                    mutation_risk=0.1,
+                    skill_match_score=0.0,
+                    matched_skill_name=None,
+                    rationale="test",
+                )
+                sys_prompt = kernel._build_system_prompt(voc, "Postgres pgvector recall", "cli")
+                self.assertIn("RELEVANT KNOWLEDGE BASE:", sys_prompt)
+                self.assertIn("Postgres Runway Note", sys_prompt)
+
+    def test_run_digest_all_and_sandbox_auto_default(self) -> None:
+        from nina.digest import run_digest_all
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nina_home = Path(tmp) / ".nina"
+            clean_env = dict(os.environ)
+            clean_env["NINA_HOME"] = str(nina_home)
+            clean_env.pop("NINA_OS_SANDBOX", None)
+            with patch.dict(os.environ, clean_env, clear=True):
+                vault = NinaVault(nina_home / "vault.db")
+                ctx = ToolContext(workdir=Path(tmp), vault=vault, cfg=NinaConfig(workdir=tmp))
+                cmd_res = tool_run_command(ctx, "python3 -m unittest --help")
+                self.assertEqual(cmd_res["returncode"], 0)
+                self.assertIn(cmd_res["sandbox"], {"bwrap", "sandbox-exec", "process"})
+
+                parse_daily_digest(
+                    "- Configure LiteLLM cooldown persistence.\n- Build multi-surface Viber gateway tests.\n",
+                    vault,
+                    title="Batch Test",
+                    use_llm=False,
+                )
+                mock_turn = AgentTurnResult(
+                    content="Verified batch ticket.",
+                    reasoning_content="",
+                    model="gemini-2.5-flash",
+                    provider_used="gemini",
+                    fallback_from="",
+                    voc=VocDecision(
+                        tier="low",
+                        thinking_level="low",
+                        provider="gemini",
+                        model="gemini-2.5-flash",
+                        voc_score=0.3,
+                        ambiguity=0.1,
+                        mutation_risk=0.1,
+                        skill_match_score=0.0,
+                        matched_skill_name=None,
+                        rationale="test",
+                    ),
+                    tools=[],
+                    verified=True,
+                    verification_note="tests passed",
+                    rolled_back=[],
+                    proposed_ids=[],
+                    org_run=None,
+                    tokens_used=120,
+                    duration_ms=150,
+                )
+                cfg = NinaConfig(provider="gemini", workdir=tmp)
+                with patch("nina.digest.NinaKernel.run_turn", return_value=mock_turn):
+                    batch = run_digest_all(cfg, vault, max_tickets=5, workdir=Path(tmp))
+                self.assertTrue(batch["ok"])
+                self.assertGreaterEqual(batch["completed"], 2)
+                self.assertEqual(batch["blocked"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

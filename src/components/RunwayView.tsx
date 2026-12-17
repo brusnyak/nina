@@ -138,6 +138,29 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
     }
   }
 
+  async function handleRunAll() {
+    if (runningId) return;
+    setRunningId("__all__");
+    setRunResult(null);
+    try {
+      const res = await fetch("/api/digest/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ all: true, max_tickets: 5 }),
+      });
+      const data = (await res.json()) as DigestRunResponse;
+      if (!res.ok && !data.error) {
+        throw new Error("Runway batch execution failed");
+      }
+      setRunResult(data);
+      await onRefreshState();
+    } catch (err) {
+      setRunResult({ ok: false, error: (err as Error).message });
+    } finally {
+      setRunningId(null);
+    }
+  }
+
   async function handleTicketStatus(ticket: BacklogItem, status: "queued" | "done") {
     if (updatingId) return;
     setUpdatingId(ticket.id);
@@ -180,7 +203,7 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
               Ingest raw daily thoughts into the Knowledge Vault, extract prioritized tickets, and execute bounded work with verification.
             </p>
           </div>
-          <div className="flex items-center gap-6 font-mono text-xs tabular-nums">
+          <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums">
             <div>
               <span style={{ color: "var(--term-muted)" }}>Queued </span>
               <span className="font-semibold">{counts.queued}</span>
@@ -193,19 +216,35 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
               <span style={{ color: "var(--term-muted)" }}>KB Chunks </span>
               <span className="font-semibold">{state?.stats?.kb_chunks ?? 0}</span>
             </div>
-            <button
-              type="button"
-              disabled={Boolean(runningId) || counts.queued + counts.in_progress === 0}
-              onClick={() => void handleRunTicket()}
-              className="inline-flex items-center gap-2 px-4 py-2 font-sans text-xs font-medium whitespace-nowrap shrink-0 transition-opacity disabled:opacity-45"
-              style={{
-                backgroundColor: "var(--term-accent)",
-                color: "#ffffff",
-              }}
-            >
-              <Play className="h-3.5 w-3.5" aria-hidden="true" />
-              {runningId === "__next__" ? "Working Ticket..." : "Run Next Ticket"}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={Boolean(runningId) || counts.queued + counts.in_progress === 0}
+                onClick={() => void handleRunTicket()}
+                className="inline-flex items-center gap-2 px-3.5 py-2 font-sans text-xs font-medium whitespace-nowrap shrink-0 transition-opacity disabled:opacity-45"
+                style={{
+                  backgroundColor: "var(--term-accent)",
+                  color: "#ffffff",
+                }}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                {runningId === "__next__" ? "Working Ticket..." : "Run Next Ticket"}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(runningId) || counts.queued + counts.in_progress === 0}
+                onClick={() => void handleRunAll()}
+                className="inline-flex items-center gap-1.5 border px-3 py-2 font-sans text-xs font-medium whitespace-nowrap shrink-0 transition-opacity disabled:opacity-45"
+                style={{
+                  backgroundColor: "var(--term-bg)",
+                  borderColor: "var(--term-rule)",
+                  color: "var(--term-fg)",
+                }}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                {runningId === "__all__" ? "Running Queue..." : "Run All Queued"}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -394,13 +433,19 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
                     className="font-semibold"
                     style={{ color: runResult.ok ? "var(--term-ok)" : "var(--term-err)" }}
                   >
-                    {runResult.ok
-                      ? `✓ Verified ticket ${runResult.ticket?.id ?? ""}`
-                      : `✗ Ticket execution did not pass (${runResult.error || runResult.verification_note || "blocked"})`}
+                    {runResult.completed !== undefined
+                      ? runResult.ok
+                        ? `✓ Verified ${runResult.completed} queued ticket(s)`
+                        : `✗ Queue run stopped (${runResult.completed} done, ${runResult.blocked ?? 0} blocked${runResult.error ? ` — ${runResult.error}` : ""})`
+                      : runResult.ok
+                        ? `✓ Verified ticket ${runResult.ticket?.id ?? ""}`
+                        : `✗ Ticket execution did not pass (${runResult.error || runResult.verification_note || "blocked"})`}
                   </span>
-                  {runResult.model && (
+                  {(runResult.model || runResult.total_tokens !== undefined) && (
                     <span className="font-mono tabular-nums" style={{ color: "var(--term-muted)" }}>
-                      {runResult.provider_used}/{runResult.model} · {runResult.tokens_used ?? 0} tok
+                      {runResult.model
+                        ? `${runResult.provider_used}/${runResult.model} · ${runResult.tokens_used ?? 0} tok`
+                        : `${runResult.total_tokens ?? 0} total tok`}
                     </span>
                   )}
                 </div>
@@ -449,6 +494,12 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
                           <span>{ticket.pillar || ticket.category}</span>
                           <span aria-hidden="true">·</span>
                           <span>{ticket.id}</span>
+                          {ticket.branch_name && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{ticket.branch_name}</span>
+                            </>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">

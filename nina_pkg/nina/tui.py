@@ -261,8 +261,10 @@ class NinaTui:
     # -- rendering ---------------------------------------------------------
 
     def _render_banner(self) -> FormattedText:
+        from . import get_version_info
         from .config import load_config
 
+        ver = get_version_info()["display"]
         try:
             cfg = load_config()
             model = cfg.model or "auto"
@@ -272,10 +274,10 @@ class NinaTui:
             provider = "?"
         return FormattedText([
             ("fg:#1FB684 bold", f"{MARK}  "),
-            ("fg:#E8EEF3", "Nina"),
+            ("fg:#E8EEF3", f"Nina v{ver}"),
             ("fg:#8FA3B4", "  ·  standalone  ·  "),
             ("fg:#3B8EDF", f"{provider}/{model}"),
-            ("fg:#8FA3B4", "   /help   /exit   F1 help"),
+            ("fg:#8FA3B4", "   /help   /digest   /runway   /exit   F1 help"),
         ])
 
     def _render_transcript(self) -> FormattedText:
@@ -283,6 +285,7 @@ class NinaTui:
 
     def _render_status(self) -> FormattedText:
         from .config import load_config
+        from .providers import get_provider_cooldowns
 
         try:
             cfg = load_config()
@@ -291,9 +294,17 @@ class NinaTui:
         except Exception:
             model = "?"
             prov = "?"
+        stats = self.vault.stats()
+        cd_count = len(get_provider_cooldowns())
         msg_count = len(self.vault.get_recent_messages(self.session_id, limit=50))
         return FormattedText([
-            ("fg:#8FA3B4", f"nina · {prov}/{model} · {self.session_id} · {msg_count} msgs · "),
+            (
+                "fg:#8FA3B4",
+                f"nina · {prov}/{model} · {self.session_id} · {msg_count} msgs · "
+                f"kb={stats.get('kb_chunks', 0)} · open={stats.get('open_backlog', 0)}"
+                + (f" · cooldowns={cd_count}" if cd_count else "")
+                + " · ",
+            ),
             ("fg:#E8EEF3", f"{_now()}"),
         ])
 

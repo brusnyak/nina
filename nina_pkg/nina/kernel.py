@@ -130,9 +130,14 @@ class NinaKernel:
     def _build_system_prompt(self, voc: VocDecision, prompt: str, surface: str) -> str:
         rules = self.vault.get_active_rules(surface)
         facts = self.vault.query_active(prompt, limit=6)
+        kb_chunks = self.vault.search_kb(prompt, limit=3)
         rules_txt = "\n".join(f"- [{r['title']}] {r['content']}" for r in rules) or "- (none)"
         facts_txt = (
             "\n".join(f"- ({f['subject']}) {f['predicate']}: {f['object']}" for f in facts)
+            or "- (none matched)"
+        )
+        kb_txt = (
+            "\n".join(f"- [{c['title']} · {c['source']}] {c['content'][:240]}" for c in kb_chunks)
             or "- (none matched)"
         )
         skill_menu = self._list_skill_menu()
@@ -157,23 +162,25 @@ class NinaKernel:
             "YOUR OWN CODE (this nina package):\n"
             "- nina/kernel.py   - agent run loop, Stop hooks, verification gate, auto-rollback\n"
             "- nina/tools.py    - fs_read/fs_write/fs_patch/fs_glob/fs_grep/fs_symbols, skill_load, run_command, run_checks,\n"
-            "                     rollback_edits, vault_query, vault_upsert_fact, propose_evolution,\n"
+            "                     rollback_edits, vault_query, kb_search, kb_ingest, vault_upsert_fact, propose_evolution,\n"
             "                     github_inspect, github_ingest_issues, web_search, web_fetch, delegate_org_tickets,\n"
             "                     external_call (configured MCP/HTTP/CLI local apps), git_commit (feature branches only)\n"
             "- nina/config.py   - BYOK config (~/.nina/.env, config.yaml), secret redaction\n"
-            "- nina/providers.py - multi-provider failover router + cooldown circuit breaker\n"
-            "- nina/vault.py    - VaultStore SQLite WAL + FTS5 temporal knowledge, snapshots, rules, skills, episodes\n"
-            "- nina/gateway.py  - canonical ChannelEnvelope normalizing CLI, Web, Telegram, and SMS/Webhooks\n"
-            "- nina/cli.py      - CLI (setup, model, doctor, test, pulse, daemon, telegram, backup, update, chat)\n\n"
+            "- nina/providers.py - multi-provider failover router + cooldown circuit breaker + embeddings\n"
+            "- nina/vault.py    - VaultStore SQLite WAL + FTS5 + KB hybrid RRF, snapshots, rules, skills, episodes\n"
+            "- nina/digest.py   - daily digest parser & bounded work-till-done runway runner\n"
+            "- nina/gateway.py  - canonical ChannelEnvelope normalizing CLI, Web, Telegram, Viber, WhatsApp, and SMS/Webhooks\n"
+            "- nina/cli.py      - CLI (setup, model, doctor, test, pulse, daemon, telegram, digest, backup, restore, update, chat)\n\n"
             "PORTABLE PERSONA & OUTPUT CONTRACT (applies across all LLMs):\n"
-            "1. Minimum-Action Completeness: Batch independent fs_read, fs_glob, fs_grep, skill_load, web_search, web_fetch, and vault_query calls in parallel.\n"
+            "1. Minimum-Action Completeness: Batch independent fs_read, fs_glob, fs_grep, skill_load, web_search, web_fetch, kb_search, and vault_query calls in parallel.\n"
             "2. Self-Edit Discipline: Always read target lines with fs_read before fs_patch or fs_write.\n"
             "3. Mandatory Verification: After any code edit, run run_checks before claiming success. Never fabricate outputs.\n"
             "4. Non-Empty Synthesis: After executing tools, ALWAYS write a clear, direct plain-text answer grounded in the tool output. Never end a turn with empty text.\n"
             "5. Elastic Org: Operate solo by default; invoke delegate_org_tickets only when multi-role execution adds value.\n"
             "6. Honesty & Clean Formatting: Report only tool-verified facts, file paths, and test outcomes. Use plain ASCII punctuation (- instead of em-dashes) and keep replies concise.\n\n"
             f"ACTIVE VAULT RULES:\n{rules_txt}\n\n"
-            f"ACTIVE TEMPORAL FACTS:\n{facts_txt}"
+            f"ACTIVE TEMPORAL FACTS:\n{facts_txt}\n\n"
+            f"RELEVANT KNOWLEDGE BASE:\n{kb_txt}"
             f"{skill_block}"
         )
 

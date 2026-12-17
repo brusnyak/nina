@@ -824,9 +824,14 @@ def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
     if exe in {"python", "python3"}:
         argv[0] = sys.executable
 
-    sandbox_on = os.environ.get("NINA_OS_SANDBOX") == "1" or (
-        isinstance(ctx.cfg.extra, dict) and bool(ctx.cfg.extra.get("os_sandbox"))
-    )
+    raw_sbox_env = os.environ.get("NINA_OS_SANDBOX", "").strip().lower()
+    cfg_sbox = ctx.cfg.extra.get("os_sandbox", "auto") if isinstance(ctx.cfg.extra, dict) else "auto"
+    if raw_sbox_env in {"0", "false", "off", "no"}:
+        sandbox_on = False
+    elif raw_sbox_env in {"1", "true", "on", "yes", "auto"}:
+        sandbox_on = True
+    else:
+        sandbox_on = str(cfg_sbox).strip().lower() not in {"0", "false", "off", "no"}
     run_argv, sandbox_mode = _wrap_os_sandbox(argv, ctx.workdir, sandbox_on)
 
     try:
@@ -1594,13 +1599,27 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
                     else:
                         out = {"error": f"Skill '{req_name}' not found.", "available": [a["name"] for a in available]}
         elif name == "kb_search":
-            chunks = ctx.vault.search_kb(str(args.get("query", "")), limit=int(args.get("limit", 6) or 6))
+            from .providers import embed_text
+
+            q_str = str(args.get("query", ""))
+            q_vec = None
+            if os.environ.get("NINA_NO_NET") != "1":
+                q_vec = embed_text(ctx.cfg, q_str, input_type="query")
+            chunks = ctx.vault.search_kb(q_str, limit=int(args.get("limit", 6) or 6), query_embedding=q_vec)
             out = {"chunks": chunks, "count": len(chunks)}
         elif name == "kb_ingest":
+            from .providers import embed_text
+
+            def _embed_passage(txt: str) -> list[float] | None:
+                if os.environ.get("NINA_NO_NET") == "1":
+                    return None
+                return embed_text(ctx.cfg, txt, input_type="passage")
+
             out = ctx.vault.ingest_document(
                 source=str(args.get("source", "note")),
                 title=str(args.get("title", "Untitled")),
                 text=str(args.get("text", "")),
+                embed_fn=_embed_passage,
             )
         elif name == "backlog_update":
             updated = ctx.vault.update_backlog_ticket(

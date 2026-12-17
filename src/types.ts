@@ -123,6 +123,9 @@ export interface DigestRunResponse {
   provider_used?: string;
   tokens_used?: number;
   duration_ms?: number;
+  completed?: number;
+  blocked?: number;
+  total_tokens?: number;
 }
 
 export interface ProviderCooldownInfo {
@@ -139,6 +142,7 @@ export interface SlashCommandMeta {
 }
 
 export interface NinaStateResponse {
+  version?: string;
   provider: string;
   model: string;
   workdir: string;
@@ -151,6 +155,22 @@ export interface NinaStateResponse {
   has_telegram_token: boolean;
   fallback_chain?: string[];
   provider_cooldowns?: Record<string, ProviderCooldownInfo>;
+  channels?: Record<string, { inbound_verified: boolean; outbound_ready: boolean }>;
+  kb_backends?: {
+    active: string;
+    sqlite_fts5: boolean;
+    sqlite_vec: boolean;
+    lancedb: boolean;
+    psycopg: boolean;
+    postgres_configured: boolean;
+  };
+  service?: {
+    platform: string;
+    manifest_path: string;
+    installed: boolean;
+    active: boolean;
+    detail: string;
+  };
   slash_commands?: SlashCommandMeta[];
   stats: VaultStats;
   watchers: WatcherItem[];

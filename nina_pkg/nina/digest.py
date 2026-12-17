@@ -170,11 +170,23 @@ def parse_daily_digest(
     max_items: int = 8,
 ) -> dict[str, Any]:
     """Ingest raw thoughts into Knowledge Base, extract structured backlog tickets, and record digest."""
+    import os
+    from .providers import embed_text
+
     clean = (raw_text or "").strip()
     if not clean:
         raise ValueError("Digest text cannot be empty.")
 
-    kb_res = vault.ingest_document(source=f"digest:{title.lower().replace(' ', '_')}", title=title, text=clean)
+    embed_fn = None
+    if cfg is not None and os.environ.get("NINA_NO_NET") != "1":
+        embed_fn = lambda chunk: embed_text(cfg, chunk, input_type="passage")
+
+    kb_res = vault.ingest_document(
+        source=f"digest:{title.lower().replace(' ', '_')}",
+        title=title,
+        text=clean,
+        embed_fn=embed_fn,
+    )
 
     extracted: tuple[str, list[dict[str, Any]]] | None = None
     if use_llm and cfg is not None:
@@ -215,6 +227,8 @@ def run_digest_ticket(
     surface: str = "cli",
 ) -> dict[str, Any]:
     """Work a queued Runway/Digest ticket end-to-end with checkpoint, verification gate, and status update."""
+    import subprocess
+
     target: dict[str, Any] | None = None
     if ticket_id:
         for t in vault.list_backlog():
@@ -237,7 +251,7 @@ def run_digest_ticket(
         f"Rationale: {target.get('rationale', '')}\n"
         f"Acceptance Criteria: {target.get('acceptance_criteria') or 'Verify any changes with run_checks or concrete tool evidence.'}\n\n"
         "Work this ticket thoroughly to completion. Read relevant files or search KB/web first, verify any edits with run_checks, "
-        "and report exact verified evidence."
+        f"and if editing code commit to feature/{target['id']} (never main). Report exact verified evidence."
     )
 
     kernel = NinaKernel(cfg, vault=vault, workdir=workdir, session_id=f"digest_{target['id']}")
@@ -247,10 +261,31 @@ def run_digest_ticket(
         vault.update_backlog_ticket(target["id"], status="blocked", verification_evidence=f"Error: {err}"[:400])
         return {"ok": False, "ticket_id": target["id"], "error": str(err)}
 
+    branch_name = None
+    try:
+        br = subprocess.run(
+            ["git", "symbolic-ref", "--short", "HEAD"],
+            cwd=str(kernel.workdir),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if br.returncode == 0:
+            cur_branch = br.stdout.strip()
+            if cur_branch and cur_branch not in {"main", "master"}:
+                branch_name = cur_branch
+    except Exception:
+        branch_name = None
+
     passed = bool(res.verified) and not res.rolled_back and bool(res.content.strip())
     new_status = "done" if passed else "blocked"
     evidence = f"{res.verification_note} | {res.content[:260]}"
-    updated = vault.update_backlog_ticket(target["id"], status=new_status, verification_evidence=evidence)
+    updated = vault.update_backlog_ticket(
+        target["id"],
+        status=new_status,
+        verification_evidence=evidence,
+        branch_name=branch_name,
+    )
     return {
         "ok": passed,
         "ticket": updated,
@@ -264,3 +299,52 @@ def run_digest_ticket(
         "model": res.model,
         "provider_used": res.provider_used,
     }
+
+
+def run_digest_all(
+    cfg: NinaConfig,
+    vault: NinaVault,
+    *,
+    max_tickets: int = 5,
+    workdir: Path | None = None,
+    surface: str = "cli",
+) -> dict[str, Any]:
+    """Bounded work-till-done loop advancing queued Runway tickets sequentially until empty, capped, or blocked."""
+    cap = max(1, min(20, int(max_tickets)))
+    results: list[dict[str, Any]] = []
+    completed = 0
+    blocked = 0
+    total_tokens = 0
+
+    for _ in range(cap):
+        nxt = vault.get_next_backlog_ticket()
+        if not nxt:
+            break
+        out = run_digest_ticket(
+            cfg,
+            vault,
+            ticket_id=nxt["id"],
+            workdir=workdir,
+            surface=surface,
+        )
+        results.append(out)
+        total_tokens += int(out.get("tokens_used") or 0)
+        if out.get("ok"):
+            completed += 1
+        else:
+            blocked += 1
+            break
+
+    if not results:
+        return {"ok": False, "error": "No queued backlog tickets available.", "results": [], "completed": 0, "blocked": 0}
+
+    return {
+        "ok": blocked == 0 and completed > 0,
+        "completed": completed,
+        "blocked": blocked,
+        "total_tokens": total_tokens,
+        "results": results,
+        "ticket": results[-1].get("ticket"),
+        "content": f"Ran {len(results)} ticket(s): {completed} verified done, {blocked} blocked.",
+    }
+

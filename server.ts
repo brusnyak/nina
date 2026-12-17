@@ -89,7 +89,11 @@ async function runBridge(args: string[], timeoutMs = 120_000): Promise<unknown> 
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "256kb" }));
+  const captureRaw = (req: express.Request, _res: express.Response, buf: Buffer) => {
+    (req as express.Request & { rawBody?: string }).rawBody = buf.toString("utf8");
+  };
+  app.use(express.json({ limit: "256kb", verify: captureRaw }));
+  app.use(express.urlencoded({ extended: false, limit: "256kb", verify: captureRaw }));
   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (err instanceof SyntaxError && "body" in err) {
       res.status(400).json({ error: "Invalid JSON request body." });
@@ -326,6 +330,9 @@ async function startServer() {
   app.post("/api/digest/run", async (req, res) => {
     const id = typeof req.body?.id === "string" ? req.body.id.trim() : "";
     const provider = typeof req.body?.provider === "string" ? req.body.provider.trim() : "";
+    const runAll = Boolean(req.body?.all);
+    const rawMax = Number(req.body?.max_tickets ?? 5);
+    const maxTickets = Number.isFinite(rawMax) ? Math.max(1, Math.min(20, Math.round(rawMax))) : 5;
     if (id && !SAFE_ID_RE.test(id)) {
       res.status(400).json({ error: "Invalid ticket identifier." });
       return;
@@ -336,9 +343,13 @@ async function startServer() {
     }
     try {
       const args = ["digest-run"];
-      if (id) args.push("--id", id);
+      if (runAll) {
+        args.push("--all", "--max-tickets", String(maxTickets));
+      } else if (id) {
+        args.push("--id", id);
+      }
       if (provider) args.push("--provider", provider);
-      const data = await runBridge(args, 120_000);
+      const data = await runBridge(args, runAll ? 240_000 : 120_000);
       res.json(data);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -351,6 +362,15 @@ async function startServer() {
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(20, Math.round(rawLimit))) : 8;
     try {
       const data = await runBridge(["kb-search", "--query", q, "--limit", String(limit)], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/kb/reindex", async (_req, res) => {
+    try {
+      const data = await runBridge(["kb-reindex"], 60_000);
       res.json(data);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -407,41 +427,45 @@ async function startServer() {
     }
 
     const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
-    let rawPeer = "default";
-    let text = "";
-
-    if (channel === "viber") {
-      const sender = (body.sender && typeof body.sender === "object" ? body.sender : {}) as Record<string, unknown>;
-      const msg = (body.message && typeof body.message === "object" ? body.message : {}) as Record<string, unknown>;
-      rawPeer = String(sender.id ?? body.user_id ?? body.peer_id ?? "default").trim();
-      text = String(msg.text ?? body.text ?? "").trim();
-    } else if (channel === "whatsapp" || channel === "sms") {
-      rawPeer = String(body.From ?? body.from ?? body.peer_id ?? "default").trim();
-      text = String(body.Body ?? body.body ?? body.text ?? "").trim();
-    } else {
-      rawPeer = String(body.peer_id ?? body.user_id ?? "default").trim();
-      text = String(body.text ?? "").trim();
-    }
-
-    const safePeer = rawPeer.replace(/[^a-zA-Z0-9_.+:-]/g, "").slice(0, 48) || "default";
-    const provider = typeof body.provider === "string" ? body.provider.trim() : "";
-    if (!text || text.length > 8000) {
-      res.status(400).json({ error: "Message text must be between 1 and 8000 characters." });
+    const rawBody =
+      (req as express.Request & { rawBody?: string }).rawBody ?? JSON.stringify(body);
+    if (rawBody.length > 64_000) {
+      res.status(400).json({ error: "Webhook payload exceeds size limit." });
       return;
     }
+    const provider = typeof body.provider === "string" ? body.provider.trim() : "";
     if (!ALLOWED_PROVIDERS.has(provider)) {
       res.status(400).json({ error: "Unsupported provider selection." });
       return;
     }
-    const session = `${channel}:${safePeer}`.slice(0, 64);
+
+    const safeHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === "string") safeHeaders[k] = v;
+    }
+    const requestUrl = `${req.protocol}://${req.get("host") || ""}${req.originalUrl}`;
+    const sendReply = Boolean(body.send_reply) || req.query?.send_reply === "1";
+
     try {
-      const isSlash = text.startsWith("/");
-      const args = isSlash
-        ? ["slash", "--command", text, "--surface", channel, "--session", session]
-        : ["turn", "--prompt", text, "--surface", channel, "--session", session];
+      const args = [
+        "webhook",
+        "--channel",
+        channel,
+        "--raw-body",
+        rawBody || JSON.stringify(body),
+        "--headers-json",
+        JSON.stringify(safeHeaders),
+        "--request-url",
+        requestUrl,
+      ];
       if (provider) args.push("--provider", provider);
-      const data = await runBridge(args, 120_000);
-      res.json({ channel, session, ...(typeof data === "object" && data ? data : {}) });
+      if (sendReply) args.push("--send-reply");
+      const data = (await runBridge(args, 120_000)) as Record<string, unknown>;
+      if (data && data.status_code === 401) {
+        res.status(401).json(data);
+        return;
+      }
+      res.json(data);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

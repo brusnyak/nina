@@ -1,6 +1,6 @@
 {
   "name": "nina-agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-bloat CLI bootstrapper for Nina (standalone Python autonomous agent with NVIDIA NIM / BYOK, VOC routing, Elastic Org, and EVI daemon)",
   "type": "module",
   "bin": {

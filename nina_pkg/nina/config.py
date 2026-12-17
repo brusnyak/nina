@@ -326,6 +326,17 @@ SECRET_ENV_KEYS: frozenset[str] = frozenset(
         "LITELLM_API_KEY",
         "ANTHROPIC_API_KEY",
         "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_WEBHOOK_SECRET",
+        "VIBER_AUTH_TOKEN",
+        "TWILIO_ACCOUNT_SID",
+        "TWILIO_AUTH_TOKEN",
+        "TWILIO_FROM_NUMBER",
+        "SLACK_BOT_TOKEN",
+        "SLACK_SIGNING_SECRET",
+        "DISCORD_BOT_TOKEN",
+        "DISCORD_WEBHOOK_URL",
+        "NINA_WEBHOOK_SECRET",
+        "NINA_POSTGRES_URL",
         "GITHUB_TOKEN",
     }
 )

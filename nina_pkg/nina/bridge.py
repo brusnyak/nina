@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import get_version_info
 from .config import get_api_key_for_provider, load_config, save_config
 from .daemon import run_pulse_sweep
 from .gateway import SLASH_SPECS, dispatch_slash_command
@@ -17,6 +18,7 @@ from .providers import (
     chat_completion,
     configured_fallback_chain,
     discover_models,
+    embed_text,
     get_provider_cooldowns,
     resolve_model,
 )
@@ -122,9 +124,20 @@ def main(argv: list[str] | None = None) -> int:
     drun_p = sub.add_parser("digest-run")
     drun_p.add_argument("--id", default="")
     drun_p.add_argument("--provider", default="")
+    drun_p.add_argument("--all", action="store_true")
+    drun_p.add_argument("--max-tickets", type=int, default=5)
     kb_p = sub.add_parser("kb-search")
     kb_p.add_argument("--query", required=True)
     kb_p.add_argument("--limit", type=int, default=6)
+    kbr_p = sub.add_parser("kb-reindex")
+    kbr_p.add_argument("--limit", type=int, default=80)
+    wh_p = sub.add_parser("webhook")
+    wh_p.add_argument("--channel", required=True)
+    wh_p.add_argument("--raw-body", default="")
+    wh_p.add_argument("--headers-json", default="{}")
+    wh_p.add_argument("--request-url", default="")
+    wh_p.add_argument("--provider", default="")
+    wh_p.add_argument("--send-reply", action="store_true")
     models_p = sub.add_parser("models")
     models_p.add_argument("--provider", default="")
 
@@ -283,20 +296,120 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "digest-run":
-        from .digest import run_digest_ticket
+        from .digest import run_digest_all, run_digest_ticket
 
         cfg = load_config()
         if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
             cfg.provider = args.provider
         vault = NinaVault()
-        res = run_digest_ticket(cfg, vault, ticket_id=args.id.strip() or None, surface="terminal")
+        if getattr(args, "all", False):
+            res = run_digest_all(
+                cfg,
+                vault,
+                max_tickets=max(1, min(20, int(args.max_tickets))),
+                surface="terminal",
+            )
+        else:
+            res = run_digest_ticket(cfg, vault, ticket_id=args.id.strip() or None, surface="terminal")
         print(json.dumps(res))
         return 0
 
     if args.action == "kb-search":
+        cfg = load_config()
         vault = NinaVault()
-        chunks = vault.search_kb(args.query, limit=max(1, min(20, int(args.limit))))
+        q_emb = None
+        if os.environ.get("NINA_NO_NET") != "1":
+            q_emb = embed_text(cfg, args.query, input_type="query")
+        chunks = vault.search_kb(args.query, limit=max(1, min(20, int(args.limit))), query_embedding=q_emb)
         print(json.dumps({"ok": True, "chunks": chunks}))
+        return 0
+
+    if args.action == "kb-reindex":
+        from .storage_backends import reindex_kb_embeddings
+
+        cfg = load_config()
+        vault = NinaVault()
+        res = reindex_kb_embeddings(vault, cfg, limit=int(args.limit))
+        print(json.dumps(res))
+        return 0
+
+    if args.action == "webhook":
+        from .channels import send_channel_reply, verify_webhook_signature
+        from .gateway import normalize_webhook_envelope
+
+        cfg = load_config()
+        if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
+            cfg.provider = args.provider
+        try:
+            headers = json.loads(args.headers_json) if args.headers_json else {}
+        except json.JSONDecodeError:
+            headers = {}
+        raw_body = args.raw_body or ""
+        try:
+            payload = json.loads(raw_body) if raw_body.strip() else {}
+        except json.JSONDecodeError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+
+        sig_res = verify_webhook_signature(
+            args.channel,
+            headers if isinstance(headers, dict) else {},
+            raw_body,
+            request_url=args.request_url,
+            form_params={str(k): str(v) for k, v in payload.items()},
+        )
+        if not sig_res.get("ok"):
+            print(json.dumps({"ok": False, "status_code": 401, "error": sig_res.get("reason", "Unauthorized webhook")}))
+            return 1
+
+        if args.channel.strip().lower() == "slack" and payload.get("type") == "url_verification" and payload.get("challenge"):
+            print(json.dumps({"ok": True, "challenge": str(payload["challenge"]), "signature": sig_res}))
+            return 0
+
+        env = normalize_webhook_envelope(args.channel, payload)
+        if not env.text.strip():
+            print(json.dumps({"ok": True, "ignored": True, "reason": "no text payload", "signature": sig_res}))
+            return 0
+
+        vault = NinaVault()
+        session = env.resolved_session_id()[:64]
+        clean_text = env.text.strip()
+        if clean_text.startswith("/"):
+            slash_res = dispatch_slash_command(clean_text, cfg=cfg, vault=vault, surface=env.channel, session_id=session)
+            reply_text = slash_res.text
+            out_payload: dict[str, Any] = {
+                "ok": slash_res.ok,
+                "handled": slash_res.handled,
+                "channel": env.channel,
+                "session": session,
+                "signature": sig_res,
+                "title": slash_res.title,
+                "text": slash_res.text,
+            }
+        else:
+            kernel = NinaKernel(cfg, vault=vault, session_id=session)
+            res = kernel.run_turn(clean_text, surface=env.channel)
+            reply_text = res.content
+            out_payload = {
+                "ok": True,
+                "channel": env.channel,
+                "session": session,
+                "signature": sig_res,
+                "content": res.content,
+                "verified": res.verified,
+                "model": res.model,
+                "provider_used": res.provider_used or cfg.provider,
+                "tokens_used": res.tokens_used,
+            }
+
+        if args.send_reply:
+            try:
+                out_payload["outbound"] = send_channel_reply(env.channel, env.peer_id, reply_text, metadata=env.metadata)
+            except Exception as err:
+                out_payload["outbound"] = {"sent": False, "error": str(err)}
+
+        print(json.dumps(out_payload))
         return 0
 
     if args.action == "backlog":
@@ -356,11 +469,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "state":
+        from .channels import channels_status
+        from .service import service_status
+        from .storage_backends import detect_kb_backends
+
         cfg = load_config()
         vault = NinaVault()
         print(
             json.dumps(
                 {
+                    "version": get_version_info()["display"],
                     "provider": cfg.provider,
                     "model": cfg.model or "auto",
                     "workdir": str(cfg.resolved_workdir()),
@@ -373,6 +491,9 @@ def main(argv: list[str] | None = None) -> int:
                     "has_telegram_token": bool(os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()),
                     "fallback_chain": configured_fallback_chain(cfg),
                     "provider_cooldowns": get_provider_cooldowns(),
+                    "channels": channels_status(),
+                    "kb_backends": detect_kb_backends(),
+                    "service": service_status(),
                     "slash_commands": SLASH_SPECS,
                     "stats": vault.stats(),
                     "watchers": vault.list_watchers(),

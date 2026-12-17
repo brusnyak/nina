@@ -34,6 +34,7 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
 
   const [clearingCooldowns, setClearingCooldowns] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
+  const [reindexingKb, setReindexingKb] = useState(false);
   const [restoringPath, setRestoringPath] = useState<string | null>(null);
   const [resolvingProposalId, setResolvingProposalId] = useState<string | null>(null);
   const [togglingWatcherId, setTogglingWatcherId] = useState<string | null>(null);
@@ -88,6 +89,29 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
       setNotice({ ok: false, text: (err as Error).message });
     } finally {
       setBackingUp(false);
+    }
+  }
+
+  async function handleReindexKb() {
+    if (reindexingKb) return;
+    setReindexingKb(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/kb/reindex", { method: "POST" });
+      const data = (await res.json()) as { ok?: boolean; checked?: number; updated?: number; reason?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || "KB reindex failed");
+      setNotice({
+        ok: Boolean(data.ok),
+        text: data.reason
+          ? `KB reindex skipped: ${data.reason}`
+          : `Reindexed KB embeddings: updated ${data.updated ?? 0} of ${data.checked ?? 0} missing chunk(s).`,
+      });
+      await runKbSearch(kbQuery);
+      await onRefreshState();
+    } catch (err) {
+      setNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setReindexingKb(false);
     }
   }
 
@@ -221,12 +245,28 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
                 <div>
                   <h2 className="font-display text-base font-semibold">Hybrid Knowledge Base</h2>
                   <p className="text-xs" style={{ color: "var(--term-muted)" }}>
-                    SQLite WAL + FTS5 BM25 retrieval ready for vector RRF and Postgres/LanceDB scaling.
+                    Backend: {state?.kb_backends?.active ?? "sqlite_fts5_hybrid"} · vector RRF + Postgres/LanceDB scale seam.
                   </p>
                 </div>
-                <span className="font-mono text-xs tabular-nums" style={{ color: "var(--term-muted)" }}>
-                  {state?.stats?.kb_chunks ?? 0} chunks
-                </span>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono text-xs tabular-nums" style={{ color: "var(--term-muted)" }}>
+                    {state?.stats?.kb_chunks ?? 0} chunks
+                  </span>
+                  <button
+                    type="button"
+                    disabled={reindexingKb}
+                    onClick={() => void handleReindexKb()}
+                    className="inline-flex items-center gap-1 border px-2.5 py-1 text-xs whitespace-nowrap shrink-0 disabled:opacity-45"
+                    style={{
+                      backgroundColor: "var(--term-bg)",
+                      borderColor: "var(--term-rule)",
+                      color: "var(--term-fg)",
+                    }}
+                  >
+                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                    {reindexingKb ? "Indexing..." : "Reindex Vectors"}
+                  </button>
+                </div>
               </div>
 
               <form
@@ -515,6 +555,38 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
                     >
                       {w.enabled ? "enabled" : "paused"}
                     </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            {/* Channel & Daemon Readiness */}
+            <section
+              className="border p-5 space-y-3"
+              style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+            >
+              <div className="flex items-center justify-between pb-2 border-b" style={{ borderColor: "var(--term-rule)" }}>
+                <h2 className="font-display text-base font-semibold">Channels &amp; Daemon Service</h2>
+                <span className="font-mono text-[11px]" style={{ color: "var(--term-muted)" }}>
+                  {state?.service?.active ? "daemon active" : state?.service?.installed ? "daemon installed" : "on-demand"}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
+                {Object.entries(state?.channels ?? {}).map(([ch, info]) => (
+                  <div key={ch} className="flex items-center justify-between">
+                    <span className="capitalize">{ch}</span>
+                    <span
+                      className="font-mono text-[11px]"
+                      style={{
+                        color: info.outbound_ready
+                          ? "var(--term-ok)"
+                          : info.inbound_verified
+                            ? "var(--term-warn)"
+                            : "var(--term-muted)",
+                      }}
+                    >
+                      {info.outbound_ready ? "✓ 2-way" : info.inbound_verified ? "verified in" : "webhook only"}
+                    </span>
                   </div>
                 ))}
               </div>

@@ -33,11 +33,31 @@ function hasInstalledNina(pyBin) {
   return res.status === 0;
 }
 
+function installedVersion(pyBin) {
+  const res = spawnSync(pyBin, ['-c', 'import nina; print(getattr(nina, "__version__", ""))'], {
+    encoding: 'utf8',
+    shell: false,
+  });
+  return res.status === 0 ? (res.stdout || '').trim() : '';
+}
+
+function localPackageVersion() {
+  try {
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'npm', 'package.json'), 'utf8'));
+    return String(pkgJson.version || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 function ensureBootstrap(sysPy) {
   fs.mkdirSync(NINA_HOME, { recursive: true });
   const hasLocal = fs.existsSync(LOCAL_PKG_DIR);
+  const expectedVer = localPackageVersion();
+  const currentVer = fs.existsSync(VENV_PY) ? installedVersion(VENV_PY) : '';
+  const needsSync = hasLocal && expectedVer && currentVer && currentVer !== expectedVer;
 
-  if (!fs.existsSync(VENV_PY) || !hasInstalledNina(VENV_PY)) {
+  if (!fs.existsSync(VENV_PY) || !hasInstalledNina(VENV_PY) || needsSync) {
     if (!fs.existsSync(VENV_PY)) {
       const mk = spawnSync(sysPy, ['-m', 'venv', VENV_DIR], {
         stdio: hasLocal ? 'pipe' : 'inherit',
@@ -57,15 +77,14 @@ function ensureBootstrap(sysPy) {
       }
     }
 
-    const target = hasLocal
-      ? LOCAL_PKG_DIR
-      : process.env.NINA_INSTALL_SPEC || 'nina-agent';
+    const pipArgs = hasLocal
+      ? ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '-e', LOCAL_PKG_DIR]
+      : ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', process.env.NINA_INSTALL_SPEC || 'nina-agent'];
 
-    const pipInstall = spawnSync(
-      VENV_PY,
-      ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', target],
-      { stdio: hasLocal ? 'pipe' : 'inherit', shell: false }
-    );
+    const pipInstall = spawnSync(VENV_PY, pipArgs, {
+      stdio: hasLocal ? 'pipe' : 'inherit',
+      shell: false,
+    });
     if (pipInstall.status !== 0) {
       if (hasLocal) {
         return { python: sysPy, useLocalPythonPath: true };
