@@ -46,6 +46,7 @@ SLASH_SPECS: list[dict[str, str]] = [
     {"cmd": "/new", "usage": "/new [session_id]", "description": "Start or switch to a clean session"},
     {"cmd": "/resume", "usage": "/resume <session_id>", "description": "Resume an existing session"},
     {"cmd": "/restart", "usage": "/restart", "description": "Clear active session and reload config"},
+    {"cmd": "/theme", "usage": "/theme [night|day|warm]", "description": "Switch Night (ink), Day (light), or Warm theme"},
     {"cmd": "/clear", "usage": "/clear", "description": "Clear active session history"},
 ]
 
@@ -691,6 +692,25 @@ def dispatch_slash_command(
             text=f"Session {session_id} restarted cleanly.",
             session_id=session_id,
             cleared=True,
+        )
+
+    if cmd == "/theme":
+        from .theme import cycle_theme, get_theme, normalize_theme_name
+        current_theme = getattr(active_cfg, "theme", "night") or "night"
+        if not arg:
+            target_theme = cycle_theme(current_theme)
+        else:
+            target_theme = normalize_theme_name(arg)
+        active_cfg.theme = target_theme
+        save_config(active_cfg)
+        theme_obj = get_theme(target_theme)
+        return SlashResult(
+            handled=True,
+            ok=True,
+            title="theme",
+            text=f"Theme set to {theme_obj.display_name}. (Options: /theme night, /theme day, /theme warm)",
+            session_id=session_id,
+            data={"theme": target_theme, "is_dark": theme_obj.is_dark},
         )
 
     if cmd == "/clear":

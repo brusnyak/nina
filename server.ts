@@ -1,5 +1,5 @@
 import express from "express";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -495,6 +495,137 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
+  });
+
+  app.post("/api/turn/stream", (req, res) => {
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    const provider = typeof req.body?.provider === "string" ? req.body.provider.trim() : "";
+    const session = typeof req.body?.session === "string" ? req.body.session.trim() : "studio_main";
+    if (!prompt || prompt.length > 8000) {
+      res.status(400).json({ error: "Prompt must be between 1 and 8000 characters." });
+      return;
+    }
+    if (!ALLOWED_PROVIDERS.has(provider)) {
+      res.status(400).json({ error: "Unsupported provider selection." });
+      return;
+    }
+    if (!SAFE_ID_RE.test(session)) {
+      res.status(400).json({ error: "Invalid session identifier." });
+      return;
+    }
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PYTHONUNBUFFERED: "1",
+      PYTHONPATH: process.env.PYTHONPATH
+        ? `${NINA_PKG_DIR}${path.delimiter}${process.env.PYTHONPATH}`
+        : NINA_PKG_DIR,
+      NINA_WORKDIR: process.env.NINA_WORKDIR || ROOT_DIR,
+    };
+
+    const args = ["-u", "-m", "nina.bridge", "turn", "--prompt", prompt, "--surface", "terminal", "--session", session, "--stream"];
+    if (provider) args.push("--provider", provider);
+
+    const child = spawn("python3", args, {
+      cwd: ROOT_DIR,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    let sentTerminalEvent = false;
+    let closed = false;
+
+    const sendEvent = (payload: unknown) => {
+      if (closed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const timeout = setTimeout(() => {
+      if (!closed) {
+        child.kill("SIGTERM");
+        if (!sentTerminalEvent) {
+          sentTerminalEvent = true;
+          sendEvent({ type: "error", error: "Turn timed out after 180s." });
+        }
+        closed = true;
+        if (!res.writableEnded) res.end();
+      }
+    }, 180_000);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      let nl = stdoutBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (line.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(line) as { type?: string };
+            if (parsed.type === "result" || parsed.type === "error") {
+              sentTerminalEvent = true;
+            }
+            sendEvent(parsed);
+          } catch {
+            // ignore non-JSON debug lines
+          }
+        }
+        nl = stdoutBuf.indexOf("\n");
+      }
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrBuf.length < 8192) {
+        stderrBuf += chunk.toString("utf8");
+      }
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timeout);
+      if (!sentTerminalEvent) {
+        sentTerminalEvent = true;
+        sendEvent({ type: "error", error: redactSecrets(err.message) });
+      }
+      closed = true;
+      if (!res.writableEnded) res.end();
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timeout);
+      const trailing = stdoutBuf.trim();
+      if (trailing.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trailing) as { type?: string };
+          if (parsed.type === "result" || parsed.type === "error") {
+            sentTerminalEvent = true;
+          }
+          sendEvent(parsed);
+        } catch {
+          // ignore
+        }
+      }
+      if (!sentTerminalEvent) {
+        sentTerminalEvent = true;
+        const detail = redactSecrets(stderrBuf.trim() || `Nina turn exited with code ${code ?? "unknown"}.`);
+        sendEvent({ type: "error", error: detail });
+      }
+      closed = true;
+      if (!res.writableEnded) res.end();
+    });
+
+    res.on("close", () => {
+      clearTimeout(timeout);
+      if (!res.writableEnded && !closed) {
+        closed = true;
+        child.kill("SIGTERM");
+      }
+    });
   });
 
   if (process.env.NODE_ENV === "production") {

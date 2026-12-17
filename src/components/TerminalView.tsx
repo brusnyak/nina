@@ -6,6 +6,7 @@ import type {
   SlashResponse,
   TerminalSkin,
   ThemeMode,
+  ToolTraceItem,
   TurnResponse,
 } from "../types";
 
@@ -39,7 +40,7 @@ const DEFAULT_SLASH_COMMANDS: SlashCommandSpec[] = [
   { cmd: "/new", usage: "/new [session_id]", description: "Start a fresh session", takesArg: true },
   { cmd: "/resume", usage: "/resume <session_id>", description: "Resume an existing session", takesArg: true },
   { cmd: "/restart", usage: "/restart", description: "Clear active session and reload state" },
-  { cmd: "/theme", usage: "/theme [light|dark|system]", description: "Switch Light, Dark, or System theme", takesArg: true },
+  { cmd: "/theme", usage: "/theme [night|day|warm]", description: "Switch Night, Day, or Warm theme", takesArg: true },
   { cmd: "/skin", usage: "/skin [lingonberry|warm|mono]", description: "Switch terminal palette skin", takesArg: true },
   { cmd: "/clear", usage: "/clear", description: "Clear terminal transcript and active session" },
 ];
@@ -114,6 +115,7 @@ export function TerminalView({
   const [providerOverride, setProviderOverride] = useState("");
   const [busy, setBusy] = useState(false);
   const [statusLabel, setStatusLabel] = useState("Ready for instructions");
+  const [liveTools, setLiveTools] = useState<ToolTraceItem[]>([]);
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [paletteIdx, setPaletteIdx] = useState(0);
@@ -122,6 +124,7 @@ export function TerminalView({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadSessionMessages = useCallback(async (sid: string) => {
     try {
@@ -170,7 +173,7 @@ export function TerminalView({
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [entries, busy]);
+  }, [entries, busy, liveTools.length]);
 
   const appendSystem = useCallback(
     (title: string, lines: string[], tone: "normal" | "ok" | "warn" | "error" = "normal") => {
@@ -235,14 +238,39 @@ export function TerminalView({
       const arg = raw.trim().slice(parts[0].length).trim();
 
       if (cmd === "/theme") {
-        if (arg === "light" || arg === "dark" || arg === "system") {
-          onThemeChange(arg);
-          appendSystem("theme", [`Theme set to ${arg}.`], "ok");
+        const lowerArg = arg.toLowerCase();
+        let targetTheme: ThemeMode = themeMode;
+        if (lowerArg === "light" || lowerArg === "day") {
+          targetTheme = "light";
+          onThemeChange("light");
+        } else if (lowerArg === "dark" || lowerArg === "night") {
+          targetTheme = "dark";
+          onThemeChange("dark");
+        } else if (lowerArg === "warm") {
+          onSkinChange("warm");
+          appendSystem("theme", ["Theme skin set to warm."], "ok");
+          return;
+        } else if (lowerArg === "system") {
+          targetTheme = "system";
+          onThemeChange("system");
         } else {
-          const next: ThemeMode = themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
-          onThemeChange(next);
-          appendSystem("theme", [`Theme cycled to ${next}. (Options: light, dark, system)`], "ok");
+          targetTheme = themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
+          onThemeChange(targetTheme);
         }
+        try {
+          await fetch("/api/slash", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              command: raw.trim(),
+              provider: providerOverride,
+              session: activeSession,
+            }),
+          });
+        } catch {
+          // ignore
+        }
+        appendSystem("theme", [`Theme set to ${targetTheme}. (Options: light, dark, warm, system)`], "ok");
         return;
       }
 
@@ -322,6 +350,13 @@ export function TerminalView({
     ]
   );
 
+  const cancelActiveTurn = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+  }, []);
+
   const submitPrompt = useCallback(
     async (rawText?: string) => {
       const text = (rawText ?? input).trim();
@@ -332,11 +367,7 @@ export function TerminalView({
       setInput("");
       setPaletteDismissed(false);
 
-      if (text.startsWith("/")) {
-        await runSlashCommand(text);
-        return;
-      }
-
+      // Always commit user input to transcript immediately for instantaneous feedback
       setEntries((prev) => [
         ...prev,
         {
@@ -348,10 +379,18 @@ export function TerminalView({
         },
       ]);
 
+      if (text.startsWith("/")) {
+        await runSlashCommand(text);
+        return;
+      }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
       setBusy(true);
-      setStatusLabel("Thinking...");
+      setLiveTools([]);
+      setStatusLabel("Thinking");
       try {
-        const res = await fetch("/api/turn", {
+        const res = await fetch("/api/turn/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -359,26 +398,105 @@ export function TerminalView({
             provider: providerOverride,
             session: activeSession,
           }),
+          signal: controller.signal,
         });
-        const data = (await res.json()) as TurnResponse & { error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || "Agent turn failed");
+
+        const contentType = res.headers.get("content-type") || "";
+        if (!res.ok || contentType.includes("application/json")) {
+          const data = (await res.json()) as TurnResponse & { error?: string };
+          if (!res.ok) {
+            throw new Error(data.error || "Agent turn failed");
+          }
+          setEntries((prev) => [
+            ...prev,
+            {
+              id: `asst-${Date.now()}`,
+              kind: "assistant",
+              timestamp: new Date().toISOString(),
+              surface: "terminal",
+              text: data.content,
+              turn: data,
+            },
+          ]);
+          await onRefreshState();
+          return;
         }
-        setEntries((prev) => [
-          ...prev,
-          {
-            id: `asst-${Date.now()}`,
-            kind: "assistant",
-            timestamp: new Date().toISOString(),
-            surface: "terminal",
-            text: data.content,
-            turn: data,
-          },
-        ]);
-        await onRefreshState();
+
+        const reader = res.body?.getReader();
+        if (!reader) {
+          throw new Error("Streaming response body unavailable.");
+        }
+
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let finalTurn: TurnResponse | null = null;
+
+        const handleFrame = (rawFrame: string) => {
+          const lines = rawFrame.split("\n");
+          for (const line of lines) {
+            if (!line.startsWith("data:")) continue;
+            const jsonText = line.slice(5).trim();
+            if (!jsonText) continue;
+            const ev = JSON.parse(jsonText) as
+              | { type: "status"; message?: string }
+              | { type: "tool"; trace?: ToolTraceItem }
+              | { type: "result"; data?: TurnResponse }
+              | { type: "error"; error?: string; aborted?: boolean };
+
+            if (ev.type === "status" && ev.message) {
+              setStatusLabel(ev.message);
+            } else if (ev.type === "tool" && ev.trace) {
+              setLiveTools((prev) => [...prev, ev.trace as ToolTraceItem]);
+            } else if (ev.type === "result" && ev.data) {
+              finalTurn = ev.data;
+            } else if (ev.type === "error") {
+              throw new Error(ev.error || "Agent turn failed");
+            }
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let sep = buffer.indexOf("\n\n");
+          while (sep !== -1) {
+            const frame = buffer.slice(0, sep);
+            buffer = buffer.slice(sep + 2);
+            handleFrame(frame);
+            sep = buffer.indexOf("\n\n");
+          }
+        }
+        if (buffer.trim()) {
+          handleFrame(buffer);
+        }
+
+        if (finalTurn) {
+          const completed: TurnResponse = finalTurn;
+          setEntries((prev) => [
+            ...prev,
+            {
+              id: `asst-${Date.now()}`,
+              kind: "assistant",
+              timestamp: new Date().toISOString(),
+              surface: "terminal",
+              text: completed.content,
+              turn: completed,
+            },
+          ]);
+          await onRefreshState();
+        } else {
+          throw new Error("Stream ended before returning a result.");
+        }
       } catch (err) {
-        appendSystem("error", [(err as Error).message], "error");
+        if ((err as Error).name === "AbortError") {
+          appendSystem("cancelled", ["Turn cancelled by user."], "warn");
+        } else {
+          appendSystem("error", [(err as Error).message], "error");
+        }
       } finally {
+        abortRef.current = null;
+        setLiveTools([]);
         setBusy(false);
         setStatusLabel("Ready for instructions");
       }
@@ -563,12 +681,17 @@ export function TerminalView({
                 {turn && turn.tools.length > 0 && (
                   <div className="space-y-0.5 text-xs">
                     {turn.tools.map((t, idx) => (
-                      <div key={`${t.name}-${idx}`} className="flex items-center gap-2">
-                        <span style={{ color: t.ok ? "var(--term-ok)" : "var(--term-err)" }}>
+                      <div key={`${t.name}-${idx}`} className="flex items-center gap-2 min-w-0">
+                        <span className="shrink-0" style={{ color: t.ok ? "var(--term-ok)" : "var(--term-err)" }}>
                           {t.ok ? "✓" : "✗"}
                         </span>
-                        <span>{t.name}</span>
-                        <span className="tabular-nums" style={{ color: "var(--term-muted)" }}>
+                        <span className="shrink-0">{t.name}</span>
+                        {t.target && (
+                          <span className="truncate max-w-md" style={{ color: "var(--term-secondary)" }}>
+                            {t.target}
+                          </span>
+                        )}
+                        <span className="tabular-nums shrink-0" style={{ color: "var(--term-muted)" }}>
                           ({formatDuration(t.duration_ms)})
                         </span>
                       </div>
@@ -641,8 +764,42 @@ export function TerminalView({
           })}
 
           {busy && (
-            <div className="pl-1 text-xs" style={{ color: "var(--term-muted)" }}>
-              ◇ {statusLabel}
+            <div className="space-y-1.5 pl-1 text-xs">
+              {liveTools.length > 0 && (
+                <div className="space-y-0.5">
+                  {liveTools.map((t, idx) => (
+                    <div key={`live-${t.name}-${idx}`} className="flex items-center gap-2 min-w-0">
+                      <span className="shrink-0" style={{ color: t.ok ? "var(--term-ok)" : "var(--term-err)" }}>
+                        {t.ok ? "✓" : "✗"}
+                      </span>
+                      <span className="shrink-0">{t.name}</span>
+                      {t.target && (
+                        <span className="truncate max-w-md" style={{ color: "var(--term-secondary)" }}>
+                          {t.target}
+                        </span>
+                      )}
+                      <span className="tabular-nums shrink-0" style={{ color: "var(--term-muted)" }}>
+                        ({formatDuration(t.duration_ms)})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-center gap-3" style={{ color: "var(--term-secondary)" }}>
+                <span className="inline-block animate-spin font-semibold">⠋</span>
+                <span>{statusLabel}...</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    cancelActiveTurn();
+                  }}
+                  className="hover:underline"
+                  style={{ color: "var(--term-muted)" }}
+                >
+                  [cancel]
+                </button>
+              </div>
             </div>
           )}
         </div>

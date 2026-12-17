@@ -260,29 +260,39 @@ def _parse_tool_calls(raw_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     parsed: list[dict[str, Any]] = []
     for tc in raw_calls:
         fn = tc.get("function") or {}
-        raw_args = fn.get("arguments") or "{}"
-        if isinstance(raw_args, dict):
+        raw_args = fn.get("arguments")
+        parse_error = ""
+        if raw_args is None or raw_args == "":
+            args_dict: dict[str, Any] = {}
+            raw_args_str = "{}"
+        elif isinstance(raw_args, dict):
             args_dict = raw_args
             raw_args_str = json.dumps(raw_args)
         else:
             raw_args_str = str(raw_args)
             try:
                 loaded = json.loads(raw_args_str)
-                args_dict = loaded if isinstance(loaded, dict) else {}
-            except json.JSONDecodeError:
+                if isinstance(loaded, dict):
+                    args_dict = loaded
+                else:
+                    args_dict = {}
+                    parse_error = f"Expected JSON object for tool arguments, got {type(loaded).__name__}."
+            except json.JSONDecodeError as err:
                 args_dict = {}
-        parsed.append(
-            {
-                "id": str(tc.get("id") or f"call_{len(parsed)}"),
-                "type": "function",
+                parse_error = f"Invalid JSON in tool arguments: {err}"
+        entry: dict[str, Any] = {
+            "id": str(tc.get("id") or f"call_{len(parsed)}"),
+            "type": "function",
+            "name": str(fn.get("name") or ""),
+            "arguments": args_dict,
+            "function": {
                 "name": str(fn.get("name") or ""),
-                "arguments": args_dict,
-                "function": {
-                    "name": str(fn.get("name") or ""),
-                    "arguments": raw_args_str,
-                },
-            }
-        )
+                "arguments": raw_args_str,
+            },
+        }
+        if parse_error:
+            entry["parse_error"] = parse_error
+        parsed.append(entry)
     return parsed
 
 
@@ -293,7 +303,7 @@ def _chat_completion_litellm(
     model_override: str | None = None,
     thinking_level: str = "low",
     temperature: float = 0.25,
-    max_tokens: int = 2048,
+    max_tokens: int = 4096,
     timeout: float = 90.0,
 ) -> dict[str, Any]:
     """Optional OSS LiteLLM SDK backend (supports 100+ providers when `litellm` is installed)."""
@@ -369,7 +379,7 @@ def _chat_completion_single(
     model_override: str | None = None,
     thinking_level: str = "low",
     temperature: float = 0.25,
-    max_tokens: int = 2048,
+    max_tokens: int = 4096,
     timeout: float = 90.0,
 ) -> dict[str, Any]:
     provider = cfg.provider
@@ -498,7 +508,7 @@ def chat_completion(
     model_override: str | None = None,
     thinking_level: str = "low",
     temperature: float = 0.25,
-    max_tokens: int = 2048,
+    max_tokens: int = 4096,
     timeout: float = 90.0,
     allow_failover: bool = True,
     cooldown_seconds: float = 60.0,

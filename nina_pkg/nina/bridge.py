@@ -80,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     turn_p.add_argument("--surface", default="terminal")
     turn_p.add_argument("--provider", default="")
     turn_p.add_argument("--session", default="studio_main")
+    turn_p.add_argument("--stream", action="store_true")
 
     doc_p = sub.add_parser("doctor")
     doc_p.add_argument("--provider", default="")
@@ -481,6 +482,8 @@ def main(argv: list[str] | None = None) -> int:
                     "version": get_version_info()["display"],
                     "provider": cfg.provider,
                     "model": cfg.model or "auto",
+                    "theme": getattr(cfg, "theme", "night"),
+                    "available_themes": ["night", "day", "warm"],
                     "workdir": str(cfg.resolved_workdir()),
                     "evi_threshold": cfg.evi_threshold,
                     "has_nvidia_key": bool(get_api_key_for_provider("nim")),
@@ -516,13 +519,33 @@ def main(argv: list[str] | None = None) -> int:
             cfg.provider = args.provider
         vault = NinaVault()
         kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
+        stream_mode = bool(getattr(args, "stream", False))
+
+        def _emit_stream(ev: dict[str, Any]) -> None:
+            print(json.dumps(ev), flush=True)
+
+        on_status = (lambda msg: _emit_stream({"type": "status", "message": msg})) if stream_mode else None
+        on_tool = (lambda tr: _emit_stream({"type": "tool", "trace": tr})) if stream_mode else None
+
         try:
-            res = kernel.run_turn(args.prompt, surface=args.surface)
+            res = kernel.run_turn(
+                args.prompt,
+                surface=args.surface,
+                on_status=on_status,
+                on_tool_finish=on_tool,
+            )
         except KeyboardInterrupt:
-            print(json.dumps({"aborted": True}))
+            if stream_mode:
+                _emit_stream({"type": "error", "error": "Aborted", "aborted": True})
+            else:
+                print(json.dumps({"aborted": True}))
             return 130
         except Exception as err:
-            print(json.dumps({"error": mask_secrets(str(err))}))
+            err_msg = mask_secrets(str(err))
+            if stream_mode:
+                _emit_stream({"type": "error", "error": err_msg})
+            else:
+                print(json.dumps({"error": err_msg}))
             return 1
         new_proposals = [
             p for p in vault.list_proposals(status="pending") if p.get("id") in set(res.proposed_ids)
@@ -557,7 +580,10 @@ def main(argv: list[str] | None = None) -> int:
                 "rationale": res.voc.rationale,
             },
         }
-        print(json.dumps(out))
+        if stream_mode:
+            _emit_stream({"type": "result", "data": out})
+        else:
+            print(json.dumps(out))
         return 0
 
     return 1

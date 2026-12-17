@@ -32,6 +32,7 @@ from .providers import chat_completion, discover_models, get_provider_cooldowns,
 from .telegram_bridge import TelegramBotBridge
 from .tools import run_repo_checks
 from .updater import perform_self_update
+from .theme import THEMES, cycle_theme, get_theme, normalize_theme_name
 from .vault import NinaVault
 
 try:
@@ -39,6 +40,7 @@ try:
 except ImportError:
     pass
 
+# Terminal ANSI constants
 RESET = "\033[0m"
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -49,6 +51,7 @@ SLATE = "\033[90m"
 
 
 def _print_banner(mode_label: str, cfg: NinaConfig, vault: NinaVault) -> None:
+    theme = get_theme(getattr(cfg, "theme", "night"))
     resolved_model = cfg.model or "auto (chat-filtered)"
     stats = vault.stats()
     ver = get_version_info()["display"]
@@ -57,34 +60,41 @@ def _print_banner(mode_label: str, cfg: NinaConfig, vault: NinaVault) -> None:
     subtitle = (
         f"provider={cfg.provider} · model={resolved_model} · "
         f"facts={stats['active_facts']} · rules={stats['rules']} · "
-        f"kb={stats.get('kb_chunks', 0)} · open={stats.get('open_backlog', 0)}{cd_part} · /help"
+        f"kb={stats.get('kb_chunks', 0)} · open={stats.get('open_backlog', 0)}{cd_part} · theme={theme.name} · /help"
     )
-    print(f"\n{BOLD}Nina v{ver}{RESET} {DIM}· {mode_label}{RESET}")
-    print(f"{SLATE}{subtitle}{RESET}")
-    print(f"{SLATE}{'─' * 68}{RESET}")
+    print(f"\n{theme.ansi_accent}❍ Nina v{ver}{theme.ansi_reset} {theme.ansi_dim}· {mode_label}{theme.ansi_reset}")
+    print(f"{theme.ansi_muted}{subtitle}{theme.ansi_reset}")
+    print(f"{theme.ansi_border}{'─' * 68}{theme.ansi_reset}")
 
 
-def _render_turn(res: AgentTurnResult, is_first: bool = True) -> None:
+def _render_turn(
+    res: AgentTurnResult,
+    is_first: bool = True,
+    cfg: NinaConfig | None = None,
+    skip_tools: bool = False,
+) -> None:
+    theme = get_theme(cfg.theme if cfg else None)
     if not is_first:
         print()
 
-    for t in res.tools:
-        color = GREEN if t.get("ok") else RED
-        print(f"  {color}{format_tool_line(t)}{RESET}")
+    if not skip_tools:
+        for t in res.tools:
+            color = theme.ansi_ok if t.get("ok") else theme.ansi_error
+            print(f"  {color}{format_tool_line(t)}{theme.ansi_reset}")
 
     if res.org_run and res.org_run.get("tickets"):
         for t in res.org_run["tickets"]:
             print(
-                f"{SLATE}  ├─ [{t.get('role_name')}] {t.get('title')} "
-                f"({t.get('status')}, {t.get('tokens_used', 0)}/{t.get('token_budget', 0)} tok){RESET}"
+                f"{theme.ansi_muted}  ├─ [{t.get('role_name')}] {t.get('title')} "
+                f"({t.get('status')}, {t.get('tokens_used', 0)}/{t.get('token_budget', 0)} tok){theme.ansi_reset}"
             )
 
     excerpt = reasoning_excerpt(res.reasoning_content, max_chars=220)
     if excerpt:
-        print(f"{DIM}{SLATE}  Thought: {excerpt}{RESET}")
+        print(f"{theme.ansi_dim}{theme.ansi_muted}  Thought: {excerpt}{theme.ansi_reset}")
 
     if res.rolled_back:
-        print(f"{RED}  [rolled back] {', '.join(res.rolled_back)}{RESET}")
+        print(f"{theme.ansi_error}  [rolled back] {', '.join(res.rolled_back)}{theme.ansi_reset}")
 
     try:
         from rich.console import Console
@@ -96,8 +106,8 @@ def _render_turn(res: AgentTurnResult, is_first: bool = True) -> None:
 
     footer = format_status_footer(res, include_voc=True)
     rule_len = max(6, 76 - len(footer))
-    color = SLATE if res.verified else RED
-    print(f"{color}{footer} {'─' * rule_len}{RESET}\n")
+    color = theme.ansi_muted if res.verified else theme.ansi_error
+    print(f"{color}{footer} {'─' * rule_len}{theme.ansi_reset}\n")
 
 
 def _prompt_pending_proposals(vault: NinaVault) -> None:
@@ -326,11 +336,15 @@ def cmd_update(source: str = "") -> int:
 
     # Verify the CLI still runs cleanly in the active Python environment after self-update.
     try:
+        probe_env = dict(os.environ)
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        probe_env["PYTHONPATH"] = f"{pkg_root}:{probe_env.get('PYTHONPATH', '')}".rstrip(":")
         probe = subprocess.run(
             [sys.executable, "-m", "nina.cli", "--version"],
             capture_output=True,
             text=True,
             timeout=30,
+            env=probe_env,
         )
         if probe.returncode != 0:
             print(f"{RED}Update installed but `nina --version` failed.{RESET}")
@@ -513,7 +527,34 @@ def _get_prompt_fn():
         )
         return lambda: session.prompt("❯ ")
     except ImportError:
-        return lambda: input(f"{AMBER}❯{RESET} ")
+        return lambda: input("❯ ")
+
+
+def cmd_theme(name: str = "") -> int:
+    cfg = load_config()
+    if name:
+        target = normalize_theme_name(name)
+        cfg.theme = target
+        save_config(cfg)
+        theme = get_theme(target)
+        print(f"{theme.ansi_ok}Nina theme set to {theme.display_name}.{theme.ansi_reset}")
+        return 0
+    theme = get_theme(cfg.theme)
+    print(f"\nCurrent theme: {theme.ansi_accent}{theme.display_name}{theme.ansi_reset}")
+    print(f"Available themes: {', '.join(THEMES.keys())}")
+    try:
+        pick = input("Select theme [night/day/warm] (or press Enter to cycle): ").strip()
+    except EOFError:
+        pick = ""
+    if pick:
+        target = normalize_theme_name(pick)
+    else:
+        target = cycle_theme(cfg.theme)
+    cfg.theme = target
+    save_config(cfg)
+    new_theme = get_theme(target)
+    print(f"{new_theme.ansi_ok}Theme switched to {new_theme.display_name}.{new_theme.ansi_reset}\n")
+    return 0
 
 
 def run_repl(session_id: str = "cli_main") -> int:
@@ -525,13 +566,14 @@ def run_repl(session_id: str = "cli_main") -> int:
 
     prompt_fn = _get_prompt_fn()
     while True:
+        theme = get_theme(cfg.theme)
         try:
             line = prompt_fn().strip()
         except EOFError:
             print()
             break
         except KeyboardInterrupt:
-            print(f"\n{SLATE}Tip: type /exit to quit, /restart to reset session, or press Ctrl+D.{RESET}")
+            print(f"\n{theme.ansi_muted}Tip: type /exit to quit, /restart to reset session, or press Ctrl+D.{theme.ansi_reset}")
             continue
         if not line:
             continue
@@ -561,30 +603,42 @@ def run_repl(session_id: str = "cli_main") -> int:
                 session_id=current_session,
             )
             if slash_res.handled:
+                if slash_res.data.get("theme"):
+                    cfg = load_config()
+                    kernel.cfg.theme = cfg.theme
+                    theme = get_theme(cfg.theme)
                 if slash_res.session_id and slash_res.session_id != current_session:
                     current_session = slash_res.session_id
                     kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
                 elif slash_res.cleared or line.startswith("/provider ") or line.startswith("/model "):
                     cfg = load_config()
                     kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
-                color = GREEN if slash_res.ok else RED
-                print(f"\n{color}{slash_res.text}{RESET}\n")
+                color = theme.ansi_ok if slash_res.ok else theme.ansi_error
+                print(f"\n{color}{slash_res.text}{theme.ansi_reset}\n")
                 continue
 
         try:
-            print(f"{AMBER}you  {RESET}{line}\n")
+            print(f"{theme.ansi_accent}you  {theme.ansi_reset}{line}\n")
+            tools_printed: list[dict[str, Any]] = []
+
+            def on_tool(trace: dict[str, Any]) -> None:
+                tools_printed.append(trace)
+                color = theme.ansi_ok if trace.get("ok") else theme.ansi_error
+                print(f"  {color}{format_tool_line(trace)}{theme.ansi_reset}")
+
             res = kernel.run_turn(
                 line,
                 surface="cli",
-                on_status=lambda msg: print(f"{SLATE}  [{msg}]{RESET}"),
+                on_status=lambda msg: print(f"{theme.ansi_muted}  [{msg}]{theme.ansi_reset}"),
+                on_tool_finish=on_tool,
             )
-            _render_turn(res, is_first=False)
+            _render_turn(res, is_first=False, cfg=cfg, skip_tools=bool(tools_printed))
             if res.proposed_ids:
                 _prompt_pending_proposals(vault)
         except KeyboardInterrupt:
-            print(f"\n{AMBER}[Interrupted via Ctrl+C — active turn stopped, unverified edits rolled back, session '{current_session}' preserved]{RESET}\n")
+            print(f"\n{theme.ansi_warn}[Interrupted via Ctrl+C — active turn stopped, unverified edits rolled back, session '{current_session}' preserved]{theme.ansi_reset}\n")
         except Exception as err:
-            print(f"{RED}Error: {err}{RESET}")
+            print(f"{theme.ansi_error}Error: {err}{theme.ansi_reset}")
     return 0
 
 
@@ -650,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("channels", help="Show inbound verification and outbound delivery readiness per channel")
     chat_p = sub.add_parser("chat", help="Launch interactive Nina CLI (TUI by default)")
     chat_p.add_argument("--repl", action="store_true", help="Launch the plain REPL instead of the TUI")
+    theme_p = sub.add_parser("theme", help="Inspect or switch terminal palette theme (night, day, warm)")
+    theme_p.add_argument("theme_name", nargs="?", default="", help="night, day, or warm")
 
     args = parser.parse_args(argv)
     if args.version:
@@ -659,6 +715,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["NINA_WORKDIR"] = str(Path(args.workdir).expanduser().resolve())
 
     try:
+        if args.command == "theme":
+            return cmd_theme(getattr(args, "theme_name", "") or "")
         if args.command == "setup":
             return cmd_setup()
         if args.command == "model":

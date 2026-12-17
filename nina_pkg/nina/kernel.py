@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -40,6 +41,25 @@ class AgentTurnResult:
     model: str
     provider_used: str = ""
     fallback_from: str = ""
+
+
+def _serialize_tool_output(output: Any, max_chars: int = 12000) -> str:
+    """Serialize tool output cleanly, truncating long text fields while preserving valid JSON."""
+    raw = json.dumps(output)
+    if len(raw) <= max_chars:
+        return raw
+    if isinstance(output, dict):
+        trimmed = dict(output)
+        for key in ("content", "stdout", "stderr", "text"):
+            val = trimmed.get(key)
+            if isinstance(val, str) and len(val) > max_chars // 2:
+                half = max(1000, max_chars - 1200)
+                trimmed[key] = val[:half] + f"\n... [truncated {len(val) - half} chars]"
+                trimmed["truncated_output"] = True
+        raw_trimmed = json.dumps(trimmed)
+        if len(raw_trimmed) <= max_chars:
+            return raw_trimmed
+    return json.dumps({"truncated_preview": raw[: max_chars - 64]})
 
 
 def _synthesize_from_tools(tool_trace: list[dict[str, Any]]) -> str:
@@ -172,12 +192,13 @@ class NinaKernel:
             "- nina/gateway.py  - canonical ChannelEnvelope normalizing CLI, Web, Telegram, Viber, WhatsApp, and SMS/Webhooks\n"
             "- nina/cli.py      - CLI (setup, model, doctor, test, pulse, daemon, telegram, digest, backup, restore, update, chat)\n\n"
             "PORTABLE PERSONA & OUTPUT CONTRACT (applies across all LLMs):\n"
-            "1. Minimum-Action Completeness: Batch independent fs_read, fs_glob, fs_grep, skill_load, web_search, web_fetch, kb_search, and vault_query calls in parallel.\n"
-            "2. Self-Edit Discipline: Always read target lines with fs_read before fs_patch or fs_write.\n"
-            "3. Mandatory Verification: After any code edit, run run_checks before claiming success. Never fabricate outputs.\n"
-            "4. Non-Empty Synthesis: After executing tools, ALWAYS write a clear, direct plain-text answer grounded in the tool output. Never end a turn with empty text.\n"
-            "5. Elastic Org: Operate solo by default; invoke delegate_org_tickets only when multi-role execution adds value.\n"
-            "6. Honesty & Clean Formatting: Report only tool-verified facts, file paths, and test outcomes. Use plain ASCII punctuation (- instead of em-dashes) and keep replies concise.\n\n"
+            "1. Comprehension & Intent First: Accurately infer the user's core intent. If the user asks to analyze, diagnose, or design, gather context with surgical tool calls and deliver clear, structured reasoning without unnecessary mutations. If the user requests code fixes or features, implement them precisely and verify.\n"
+            "2. Minimum-Action Completeness: Batch independent fs_read, fs_glob, fs_grep, skill_load, web_search, web_fetch, kb_search, and vault_query calls in parallel. Do not make redundant file reads.\n"
+            "3. Self-Edit Discipline: Always read exact target lines with fs_read before using fs_patch or fs_write.\n"
+            "4. Mandatory Verification: After any code edit, run run_checks before claiming success. Never fabricate outputs.\n"
+            "5. Non-Empty Synthesis: After executing tools, ALWAYS write a clear, direct, structured plain-text answer grounded in verified tool results. Never return an empty response.\n"
+            "6. Nina System Awareness: Understand Nina's native capabilities (Day/Night/Warm themes via /theme, verification gate, alternate-screen TUI, and vault memory).\n"
+            "7. Honesty & Clean Formatting: Report only tool-verified facts, file paths, and test outcomes. Keep prose scannable and free of conversational fluff.\n\n"
             f"ACTIVE VAULT RULES:\n{rules_txt}\n\n"
             f"ACTIVE TEMPORAL FACTS:\n{facts_txt}\n\n"
             f"RELEVANT KNOWLEDGE BASE:\n{kb_txt}"
@@ -251,6 +272,8 @@ class NinaKernel:
         *,
         surface: str = "cli",
         on_status: Callable[[str], None] | None = None,
+        on_tool_finish: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> AgentTurnResult:
         started = time.perf_counter()
         clean_prompt = prompt.strip()
@@ -290,12 +313,16 @@ class NinaKernel:
         repair_attempts = 0
         checkpoint_created = False
         max_steps = max(2, int(self.cfg.max_steps))
+        seen_reads: set[str] = set()
 
         if on_status:
             on_status(f"{voc.tier} · {voc.model}")
 
         try:
             for _step in range(max_steps):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise KeyboardInterrupt("Cancelled by user")
+
                 res = chat_completion(
                     self.cfg,
                     messages,
@@ -303,6 +330,9 @@ class NinaKernel:
                     model_override=voc.model,
                     thinking_level=voc.thinking_level,
                 )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise KeyboardInterrupt("Cancelled by user")
+
                 used_model = str(res.get("model") or used_model)
                 used_provider = str(res.get("provider") or used_provider)
                 if res.get("fallback_from"):
@@ -320,21 +350,25 @@ class NinaKernel:
                     if ctx.mutated_files and not ctx.verified:
                         if on_status:
                             on_status("Running mandatory verification gate...")
+                        gate_t0 = time.perf_counter()
                         check_out = run_repo_checks(ctx.workdir, include_tests=True)
+                        gate_ms = int((time.perf_counter() - gate_t0) * 1000)
                         ctx.verified = bool(check_out.get("ok"))
                         ctx.verification_note = (
                             f"Auto-gate passed ({check_out.get('stage')})"
                             if ctx.verified
                             else f"Auto-gate failed ({check_out.get('stage')})"
                         )
-                        tool_trace.append(
-                            {
-                                "name": "run_checks (auto-gate)",
-                                "mode": "serial_write",
-                                "duration_ms": 0,
-                                "ok": ctx.verified,
-                            }
-                        )
+                        gate_trace = {
+                            "name": "run_checks (auto-gate)",
+                            "target": str(check_out.get("stage") or "checks"),
+                            "mode": "serial_write",
+                            "duration_ms": gate_ms,
+                            "ok": ctx.verified,
+                        }
+                        tool_trace.append(gate_trace)
+                        if on_tool_finish:
+                            on_tool_finish(gate_trace)
                         if not ctx.verified and repair_attempts < 2:
                             repair_attempts += 1
                             messages.append(
@@ -368,41 +402,111 @@ class NinaKernel:
                         )
                     break
 
-                read_calls = [c for c in calls if c["name"] in PARALLEL_READ_TOOLS]
-                write_calls = [c for c in calls if c["name"] not in PARALLEL_READ_TOOLS]
-
-                if read_calls:
-                    if on_status:
-                        on_status(f"Executing {len(read_calls)} read tool(s)...")
-                    if len(read_calls) == 1:
-                        read_results = [(read_calls[0], execute_tool(read_calls[0]["name"], read_calls[0]["arguments"], ctx))]
-                    else:
-                        with ThreadPoolExecutor(max_workers=min(4, len(read_calls))) as pool:
-                            outputs = list(pool.map(lambda c: execute_tool(c["name"], c["arguments"], ctx), read_calls))
-                        read_results = list(zip(read_calls, outputs))
-                    for call, exec_res in read_results:
-                        tool_trace.append(exec_res["trace"])
+                valid_calls: list[dict[str, Any]] = []
+                for call in calls:
+                    if call.get("parse_error"):
+                        err_trace = {
+                            "name": call.get("name") or "?",
+                            "mode": "serial_write",
+                            "duration_ms": 0,
+                            "ok": False,
+                        }
+                        tool_trace.append(err_trace)
+                        if on_tool_finish:
+                            on_tool_finish(err_trace)
                         messages.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": call["id"],
-                                "content": json.dumps(exec_res["output"])[:6000],
+                                "content": json.dumps(
+                                    {
+                                        "error": (
+                                            f"{call['parse_error']} "
+                                            "Re-emit the tool call with valid JSON arguments."
+                                        )
+                                    }
+                                ),
+                            }
+                        )
+                    else:
+                        valid_calls.append(call)
+
+                read_calls = [c for c in valid_calls if c["name"] in PARALLEL_READ_TOOLS]
+                write_calls = [c for c in valid_calls if c["name"] not in PARALLEL_READ_TOOLS]
+
+                if read_calls:
+                    fresh_reads: list[dict[str, Any]] = []
+                    deduped_calls: list[dict[str, Any]] = []
+                    for c in read_calls:
+                        sig = f"{c['name']}:{json.dumps(c['arguments'], sort_keys=True)}"
+                        if sig in seen_reads:
+                            deduped_calls.append(c)
+                        else:
+                            seen_reads.add(sig)
+                            fresh_reads.append(c)
+
+                    for c in deduped_calls:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": c["id"],
+                                "content": json.dumps(
+                                    {
+                                        "deduplicated": True,
+                                        "note": (
+                                            f"Identical `{c['name']}` call already executed earlier in this turn; "
+                                            "use the prior result above or pass a new line range/query."
+                                        ),
+                                    }
+                                ),
                             }
                         )
 
+                    if fresh_reads:
+                        if on_status:
+                            on_status(f"Executing {len(fresh_reads)} read tool(s)...")
+                        if len(fresh_reads) == 1:
+                            read_results = [
+                                (fresh_reads[0], execute_tool(fresh_reads[0]["name"], fresh_reads[0]["arguments"], ctx))
+                            ]
+                        else:
+                            with ThreadPoolExecutor(max_workers=min(4, len(fresh_reads))) as pool:
+                                outputs = list(
+                                    pool.map(lambda c: execute_tool(c["name"], c["arguments"], ctx), fresh_reads)
+                                )
+                            read_results = list(zip(fresh_reads, outputs))
+                        for call, exec_res in read_results:
+                            tool_trace.append(exec_res["trace"])
+                            if on_tool_finish:
+                                on_tool_finish(exec_res["trace"])
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call["id"],
+                                    "content": _serialize_tool_output(exec_res["output"]),
+                                }
+                            )
+
                 for call in write_calls:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise KeyboardInterrupt("Cancelled by user")
                     if not checkpoint_created and call["name"] in {"fs_write", "fs_patch", "git_commit"}:
                         self._ensure_turn_checkpoint(f"turn:{call['name']}")
                         checkpoint_created = True
                     if on_status:
                         on_status(f"Executing {call['name']}...")
                     exec_res = execute_tool(call["name"], call["arguments"], ctx)
+                    if call["name"] in {"fs_write", "fs_patch", "rollback_edits"}:
+                        # File state changed; allow subsequent reads of modified files.
+                        seen_reads.clear()
                     tool_trace.append(exec_res["trace"])
+                    if on_tool_finish:
+                        on_tool_finish(exec_res["trace"])
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call["id"],
-                            "content": json.dumps(exec_res["output"])[:6000],
+                            "content": _serialize_tool_output(exec_res["output"]),
                         }
                     )
         except KeyboardInterrupt:
@@ -413,28 +517,25 @@ class NinaKernel:
         if ctx.mutated_files and not ctx.verified:
             if on_status:
                 on_status("Running verification gate before turn close...")
+            gate_t0 = time.perf_counter()
             check_out = run_repo_checks(ctx.workdir, include_tests=True)
+            gate_ms = int((time.perf_counter() - gate_t0) * 1000)
             ctx.verified = bool(check_out.get("ok"))
             ctx.verification_note = (
                 f"Auto-gate passed ({check_out.get('stage')})"
                 if ctx.verified
                 else f"Auto-gate failed ({check_out.get('stage')})"
             )
-            tool_trace.append(
-                {
-                    "name": "run_checks (auto-gate)",
-                    "mode": "serial_write",
-                    "duration_ms": 0,
-                    "ok": ctx.verified,
-                }
-            )
-
-        if ctx.mutated_files and not ctx.verified:
-            rolled_back = ctx.rollback_edits()
-            if rolled_back:
-                final_content = (
-                    f"{final_content}\n\n[Safety Gate] Verification did not pass; automatically rolled back: {', '.join(rolled_back)}."
-                ).strip()
+            gate_trace = {
+                "name": "run_checks (auto-gate)",
+                "target": str(check_out.get("stage") or "checks"),
+                "mode": "serial_write",
+                "duration_ms": gate_ms,
+                "ok": ctx.verified,
+            }
+            tool_trace.append(gate_trace)
+            if on_tool_finish:
+                on_tool_finish(gate_trace)
 
         if not final_content:
             if tool_trace:
@@ -443,6 +544,13 @@ class NinaKernel:
                 final_content = synth_text
             if not final_content:
                 final_content = _synthesize_from_tools(tool_trace) if tool_trace else "No response text returned."
+
+        if ctx.mutated_files and not ctx.verified:
+            rolled_back = ctx.rollback_edits()
+            if rolled_back:
+                final_content = (
+                    f"{final_content}\n\n[Safety Gate] Verification did not pass; automatically rolled back: {', '.join(rolled_back)}."
+                ).strip()
 
         duration_ms = int((time.perf_counter() - started) * 1000)
         verified = (not ctx.mutated_files) or ctx.verified

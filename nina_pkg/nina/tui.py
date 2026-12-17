@@ -1,14 +1,16 @@
-"""Nina TUI — alternate-screen transcript, fixed composer, status line.
+"""Nina TUI — alternate-screen transcript, fixed composer, responsive live status.
 
-A Jarvis-style terminal interface for the autonomous agent. Verification is the
-hero: every turn shows its pass/fail status, duration, and files touched. The
-input stays pinned at the bottom; activity never floods the scrollback.
+A Jarvis-style terminal interface for the autonomous engineering agent.
+Verification is the hero: every turn shows its pass/fail status, duration, and files touched.
+Non-blocking worker threads ensure prompt submission is instant, tool calls stream in real-time,
+and the UI stays responsive throughout 1m+ reasoning/tool turns.
 
-Design system: docs/research/nina-design-system.md (Lingonberry green/blue on
-ink slate, no forced red, OKLCH-derived ramps, WCAG gates).
+Design system: docs/research/nina-design-system.md
+Theme support: Day (Light), Night (Dark ink slate), Warm (Sepia).
 """
 from __future__ import annotations
 
+import threading
 from datetime import datetime
 from typing import Any
 
@@ -21,202 +23,122 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import (
     HSplit,
     Layout,
+    VSplit,
     Window,
     WindowAlign,
 )
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
-from prompt_toolkit.styles import Style
+
+from .theme import cycle_theme, get_theme, normalize_theme_name
 
 
-# ---------------------------------------------------------------------------
-# Design tokens (design-system.md, R2 hard constraint)
-# ---------------------------------------------------------------------------
+# Lingonberry mark glyph (emerald green berry mark)
+MARK = "❍"
 
-INK_BG = "#0B1014"      # page background
-SURFACE = "#111921"     # panels / response boxes
-TEXT = "#E8EEF3"        # body
-MUTED = "#8FA3B4"       # labels / meta
-ACCENT = "#1FB684"      # lingonberry mark / verified / primary
-ACCENT_DIM = "#168A63"
-SECONDARY = "#3B8EDF"   # links / info / secondary
-OK = "#1FB684"          # verified pass
-WARN = "#D9A400"        # amber
-ERROR = "#C0504A"       # muted red — actual failures only
-BORDER = "#2A3642"      # subtle section borders
-INPUT_RULE = "#1FB684"  # composer rule line
-SPINNER = "#3B8EDF"     # activity
-
-# Lingonberry mark (minimalistic, no forced red, rendered as text glyphs in TUI).
-MARK = "❍"  # berry glyph; colour = ACCENT
-
-
-PACKAGED_STYLE = Style.from_dict({
-    "page": f"bg:{INK_BG} fg:{TEXT}",
-    "banner": f"bg:{SURFACE} fg:{TEXT} border:{ACCENT}",
-    "banner_text": f"fg:{TEXT}",
-    "banner_dim": f"fg:{MUTED}",
-    "banner_mark": f"bold fg:{ACCENT}",
-    "banner_secondary": f"fg:{SECONDARY}",
-    "transcript": f"bg:{INK_BG} fg:{TEXT}",
-    "turn_bar": f"fg:{ACCENT}",
-    "turn_user": f"fg:{TEXT}",
-    "tool_emoji": f"fg:{SECONDARY}",
-    "tool_tok": f"fg:{MUTED}",
-    "tool_dur": f"fg:{MUTED}",
-    "ok": f"bold fg:{OK}",
-    "ok_dim": f"fg:{OK}",
-    "error": f"bold fg:{ERROR}",
-    "error_dim": f"fg:{ERROR}",
-    "warn": f"bold fg:{WARN}",
-    "summary": f"bg:{SURFACE} fg:{MUTED}",
-    "status": f"bg:{SURFACE} fg:{TEXT} border:{BORDER}",
-    "status_dim": f"fg:{MUTED}",
-    "input": f"bg:{SURFACE} fg:{TEXT} border:{ACCENT}",
-    "input_text": f"fg:{TEXT}",
-    "prompt": f"bold fg:{ACCENT}",
-    "completion": f"bg:{ACCENT} fg:{INK_BG}",
-    "completion_meta": f"bg:{SURFACE} fg:{MUTED}",
-})
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def _now() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
-def _files_changed(res: Any) -> str:
-    tools = getattr(res, "tools", None) or []
-    writes = [
-        t
-        for t in tools
-        if t.get("mode") in {"serial_write", "write"}
-        or t.get("name") in {"fs_write", "fs_patch"}
-    ]
-    reads = [
-        t
-        for t in tools
-        if t.get("name") in {"fs_read", "fs_glob", "fs_grep", "fs_symbols"}
-    ]
-    parts = []
-    if writes:
-        parts.append(f"edited {len(writes)}")
-    if reads:
-        parts.append(f"read {len(reads)}")
-    return " · ".join(parts)
-
-
-def _tool_row_emoji(name: str) -> str:
-    emoji_map = {
-        "fs_read": "📖",
-        "fs_write": "✏️",
-        "fs_patch": "🪛",
-        "fs_glob": "🔍",
-        "fs_grep": "🔎",
-        "fs_symbols": "🧭",
-        "vault_query": "🗄️",
-        "vault_upsert_fact": "💾",
-        "run_command": "💻",
-        "run_checks": "✅",
-        "rollback_edits": "⏪",
-        "git_commit": "🌿",
-        "github_inspect": "🐙",
-        "github_ingest_issues": "📥",
-        "web_search": "🌐",
-        "web_fetch": "📄",
-        "delegate_org_tickets": "📋",
-        "propose_evolution": "🧬",
-        "external_call": "🔌",
-    }
-    return emoji_map.get(name, "⚙️")
-
-
-def _tool_output(t: dict[str, Any]) -> str:
-    """Extract a one-line summary of tool output for collapsible rendering."""
-    if not t.get("ok", False):
-        err = t.get("error") or t.get("stderr") or ""
-        return err.splitlines()[0][:80] if err else "failed"
-    out = t.get("stdout") or ""
-    if out.strip():
-        return out.strip().splitlines()[0][:80]
-    if t.get("content"):
-        return str(t["content"]).strip().splitlines()[0][:80]
-    return "ok"
-
-
-# ---------------------------------------------------------------------------
-# Turn rendering
-# ---------------------------------------------------------------------------
-
-def render_turn(res: Any, is_first: bool = False) -> list[tuple[str, str]]:
+def render_turn(
+    res: Any,
+    is_first: bool = False,
+    skip_tools: bool = False,
+) -> list[tuple[str, str]]:
     """Render one assistant turn as a list of (style, text) fragments."""
     from .presenter import format_status_footer, format_tool_line, reasoning_excerpt
 
     frags: list[tuple[str, str]] = []
 
     if not is_first:
-        frags.append(("fg:#2A3642", "\n" + "─" * 60 + "\n"))
+        frags.append(("class:turn_rule", "\n" + "─" * 68 + "\n"))
 
-    # Tool calls — crisp ✓ / ✗ duration lines
-    tools = getattr(res, "tools", None) or []
-    for t in tools:
-        ok = t.get("ok", False)
-        status_style = "fg:#1FB684 bold" if ok else "fg:#C0504A bold"
-        frags.append((status_style, f"  {format_tool_line(t)}\n"))
+    # Tool calls — crisp ✓ / ✗ duration lines (if not already streamed live)
+    if not skip_tools:
+        tools = getattr(res, "tools", None) or []
+        for t in tools:
+            ok = t.get("ok", False)
+            status_style = "class:tool_ok" if ok else "class:tool_error"
+            frags.append((status_style, f"  {format_tool_line(t)}\n"))
 
-    excerpt = reasoning_excerpt(getattr(res, "reasoning_content", "") or "", max_chars=200)
+    excerpt = reasoning_excerpt(getattr(res, "reasoning_content", "") or "", max_chars=220)
     if excerpt:
-        frags.append(("fg:#8FA3B4 italic", f"  Thought: {excerpt}\n"))
+        frags.append(("class:thought", f"  Thought: {excerpt}\n"))
 
     content = getattr(res, "content", "") or ""
     if content.strip():
-        frags.append(("fg:#E8EEF3", f"\n{content}\n\n"))
+        frags.append(("class:page", f"\n{content.strip()}\n\n"))
 
     footer = format_status_footer(res, include_voc=True)
     ok_turn = bool(getattr(res, "verified", True))
-    footer_style = "fg:#8FA3B4" if ok_turn else "fg:#C0504A"
+    footer_style = "class:status_dim" if ok_turn else "class:error"
     frags.append((footer_style, f"{footer}\n"))
 
     return frags
 
 
-# ---------------------------------------------------------------------------
-# TUI Application
-# ---------------------------------------------------------------------------
-
 class NinaTui:
-    """Interactive Nina TUI."""
+    """Interactive, responsive Nina TUI with non-blocking execution and Day/Night themes."""
 
-    def __init__(self, kernel: Any, vault: Any, session_id: str = "tui_main"):
+    def __init__(self, kernel: Any, vault: Any, session_id: str = "cli_main"):
         self.kernel = kernel
         self.vault = vault
         self.session_id = session_id
+        self.theme = get_theme(getattr(self.kernel.cfg, "theme", "night"))
+
         self.frags: list[tuple[str, str]] = []
         self.input_buffer = Buffer(multiline=True)
         self.completer = _SlashCompleter()
+
+        self.busy = False
+        self.active_status = ""
+        self.worker_thread: threading.Thread | None = None
+        self._cancel_event: threading.Event | None = None
+        self._interrupted = False
+
+        self._load_session_history()
         self._build_ui()
 
-    # -- layout -----------------------------------------------------------
+    def _load_session_history(self, limit: int = 10) -> None:
+        try:
+            msgs = self.vault.get_recent_messages(self.session_id, limit=limit)
+        except Exception:
+            msgs = []
+        if not msgs:
+            return
+        self.frags.append(("class:banner_dim", f"\n[Loaded {len(msgs)} recent message(s) from session '{self.session_id}']\n"))
+        for msg in msgs:
+            role = msg.get("role")
+            content = (msg.get("content") or "").strip()
+            if not content:
+                continue
+            if role == "user":
+                self._append_user(content)
+            elif role == "assistant":
+                self.frags.append(("class:page", f"{content}\n"))
 
     def _build_ui(self) -> None:
         kb = KeyBindings()
 
         @kb.add("c-c")
         def _(event):
-            event.app.exit()
+            if self.busy:
+                self._interrupt_turn()
+            elif not self.input_buffer.text:
+                event.app.exit()
+            else:
+                self.input_buffer.text = ""
 
         @kb.add("c-d")
         def _(event):
-            if not self.input_buffer.text:
+            if not self.input_buffer.text and not self.busy:
                 event.app.exit()
             else:
                 self.input_buffer.text = ""
 
         @kb.add("enter")
         def _(event):
-            # Multiline: shift+enter = newline, enter = submit
+            # Shift+Enter inserts newline; Enter submits
             if event.data and getattr(event.data, "shift", False):
                 self.input_buffer.insert_text("\n")
             else:
@@ -230,35 +152,82 @@ class NinaTui:
         def _(event):
             self._toggle_help()
 
+        @kb.add("f2")
+        def _(event):
+            self._cycle_theme_direct()
+
+        @kb.add("tab")
+        def _(event):
+            buf = event.current_buffer
+            txt = buf.text
+            if txt.startswith("/") and " " not in txt:
+                import os as _os
+                from .gateway import SLASH_SPECS
+
+                cmds = sorted({s["cmd"] for s in SLASH_SPECS} | {"/exit", "/theme"})
+                matches = [c for c in cmds if c.startswith(txt)]
+                if len(matches) == 1:
+                    buf.text = matches[0] + " "
+                    buf.cursor_position = len(buf.text)
+                elif len(matches) > 1:
+                    prefix = _os.path.commonprefix(matches)
+                    if len(prefix) > len(txt):
+                        buf.text = prefix
+                        buf.cursor_position = len(buf.text)
+                    else:
+                        self.frags.append(("class:banner_dim", "\n  " + "  ".join(matches) + "\n"))
+                        self._app.invalidate()
+
+        # Top Banner (compact 2-line, clean Lingonberry styling)
         banner = Window(
             FormattedTextControl(self._render_banner),
-            height=3,
-            style=f"bg:{SURFACE} fg:{TEXT} border:{ACCENT}",
+            height=2,
+            style="class:banner",
         )
+
+        # Main scrollable transcript
         transcript = Window(
             FormattedTextControl(self._render_transcript),
-            style=f"bg:{INK_BG} fg:{TEXT}",
+            style="class:transcript",
+            wrap_lines=True,
         )
-        status = Window(
-            FormattedTextControl(self._render_status),
+
+        # Thin rule separating transcript from composer
+        composer_rule = Window(
+            FormattedTextControl(lambda: FormattedText([("class:turn_rule", "─" * 80)])),
             height=1,
-            style=f"bg:{SURFACE} fg:{TEXT} border:{BORDER}",
-            align=WindowAlign.LEFT,
+            style="class:page",
+        )
+
+        # Composer row: Prompt glyph on left + multiline input buffer
+        prompt_glyph = Window(
+            FormattedTextControl(lambda: FormattedText([("class:prompt", "❯ ")])),
+            width=2,
+            style="class:input",
         )
         input_win = Window(
             BufferControl(buffer=self.input_buffer),
+            style="class:input_text",
             height=1,
-            style=f"bg:{SURFACE} fg:{TEXT} border:{ACCENT}",
+        )
+        composer_row = VSplit([prompt_glyph, input_win], height=1)
+
+        # Bottom statusline (fixed at the very bottom)
+        status = Window(
+            FormattedTextControl(self._render_status),
+            height=1,
+            style="class:status",
+            align=WindowAlign.LEFT,
         )
 
         self.layout = Layout(
-            HSplit([banner, transcript, status, input_win]),
+            HSplit([banner, transcript, composer_rule, composer_row, status]),
             focused_element=self.input_buffer,
         )
         self.key_bindings = kb
         self.show_help = False
 
-    # -- rendering ---------------------------------------------------------
+    # -- Rendering --------------------------------------------------------
 
     def _render_banner(self) -> FormattedText:
         from . import get_version_info
@@ -272,16 +241,23 @@ class NinaTui:
         except Exception:
             model = "auto"
             provider = "?"
+
+        theme_label = self.theme.name
         return FormattedText([
-            ("fg:#1FB684 bold", f"{MARK}  "),
-            ("fg:#E8EEF3", f"Nina v{ver}"),
-            ("fg:#8FA3B4", "  ·  standalone  ·  "),
-            ("fg:#3B8EDF", f"{provider}/{model}"),
-            ("fg:#8FA3B4", "   /help   /digest   /runway   /exit   F1 help"),
+            ("class:banner_mark", f"{MARK} "),
+            ("class:banner_text", f"Nina v{ver}"),
+            ("class:banner_dim", "  ·  standalone  ·  "),
+            ("class:banner_secondary", f"{provider}/{model}"),
+            ("class:banner_dim", f"  ·  session={self.session_id}  ·  theme={theme_label}\n"),
+            ("class:banner_dim", "   /help   /theme   /status   /digest   /runway   /exit   F1 help   F2 theme"),
         ])
 
     def _render_transcript(self) -> FormattedText:
-        return FormattedText(self.frags)
+        frags = list(self.frags)
+        if self.busy:
+            status_text = self.active_status or "Thinking..."
+            frags.append(("class:tool_emoji", f"\n  ◇ {status_text}...\n"))
+        return FormattedText(frags)
 
     def _render_status(self) -> FormattedText:
         from .config import load_config
@@ -294,18 +270,22 @@ class NinaTui:
         except Exception:
             model = "?"
             prov = "?"
+
         stats = self.vault.stats()
         cd_count = len(get_provider_cooldowns())
         msg_count = len(self.vault.get_recent_messages(self.session_id, limit=50))
+        mode_badge = ("class:status_badge", " BUSY ") if self.busy else ("class:status_badge", " READY ")
+
         return FormattedText([
+            mode_badge,
             (
-                "fg:#8FA3B4",
-                f"nina · {prov}/{model} · {self.session_id} · {msg_count} msgs · "
+                "class:status_dim",
+                f"  nina · {prov}/{model} · {self.session_id} · {msg_count} msgs · "
                 f"kb={stats.get('kb_chunks', 0)} · open={stats.get('open_backlog', 0)}"
                 + (f" · cooldowns={cd_count}" if cd_count else "")
-                + " · ",
+                + f" · theme:{self.theme.name} · ",
             ),
-            ("fg:#E8EEF3", f"{_now()}"),
+            ("class:status_text", f"{_now()}"),
         ])
 
     def _toggle_help(self) -> None:
@@ -313,105 +293,215 @@ class NinaTui:
         if self.show_help:
             from .gateway import SLASH_SPECS
 
-            cmds = "\n".join(f"  {s['usage']:<22} {s['description']}" for s in SLASH_SPECS)
+            cmds = "\n".join(f"  {s['usage']:<24} {s['description']}" for s in SLASH_SPECS)
             help_text = (
                 "\n"
-                + "─" * 60 + "\n"
-                "Nina TUI — key bindings\n"
-                "──────────────────────────\n"
-                "Enter        Submit message\n"
-                "Shift+Enter  New line (multiline input)\n"
-                "Esc+Enter    Submit message\n"
-                "Tab          Command palette (/slash autocomplete)\n"
-                "F1           Toggle this help\n"
-                "Ctrl+C / Ctrl+D   Exit\n"
-                f"\nSlash commands:\n{cmds}\n"
-                + "─" * 60 + "\n"
+                + "─" * 68 + "\n"
+                "Nina TUI — Keyboard shortcuts & Universal commands\n"
+                "───────────────────────────────────────────────────\n"
+                "Enter          Submit message / instruction\n"
+                "Shift+Enter    New line in composer (multiline)\n"
+                "Esc+Enter      Submit message\n"
+                "Tab            Slash command auto-completion\n"
+                "F1             Toggle this help\n"
+                "F2             Cycle Day / Night / Warm theme\n"
+                "Ctrl+C         Cancel running turn / clear input / exit\n"
+                "Ctrl+D         Exit when composer is empty\n"
+                f"\nCommands:\n{cmds}\n"
+                + "─" * 68 + "\n"
             )
-            self.frags.append(("banner_dim", help_text))
+            self.frags.append(("class:banner_dim", help_text))
         self._app.invalidate()
 
-    # -- input ------------------------------------------------------------
+    def _cycle_theme_direct(self) -> None:
+        from .config import load_config, save_config
+
+        next_name = cycle_theme(self.theme.name)
+        self.theme = get_theme(next_name)
+        cfg = load_config()
+        cfg.theme = next_name
+        save_config(cfg)
+        self.kernel.cfg.theme = next_name
+        self._app.style = self.theme.to_prompt_toolkit_style()
+        self.frags.append(("class:ok", f"\n[theme] Switched to {self.theme.display_name}.\n"))
+        self._app.invalidate()
+
+    # -- User Input & Execution -------------------------------------------
+
+    def _interrupt_turn(self) -> None:
+        if not self.busy:
+            return
+        self._interrupted = True
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self.busy = False
+        self.active_status = ""
+        self.frags.append(("class:warn", "\n[Interrupted turn via Ctrl+C — cancelling & rolling back unverified edits]\n"))
+        self._app.invalidate()
 
     def _submit(self) -> None:
-        from .config import load_config
-        from .gateway import dispatch_slash_command
-        from .kernel import NinaKernel
+        if self.busy:
+            return
 
         text = self.input_buffer.text.strip()
         self.input_buffer.text = ""
         if not text:
             return
+
         if text in {"/exit", "/quit", "exit", "quit"}:
             self._app.exit()
             return
+
         if text == "/clear":
             self.vault.clear_session(self.session_id)
             self.frags = []
             self._app.invalidate()
             return
 
+        # Handle slash commands
         if text.startswith("/"):
-            self._append_user(text)
-            cfg = load_config()
-            slash_res = dispatch_slash_command(
-                text,
-                cfg=cfg,
-                vault=self.vault,
-                surface="tui",
-                session_id=self.session_id,
-            )
-            if slash_res.handled:
-                if slash_res.session_id and slash_res.session_id != self.session_id:
-                    self.session_id = slash_res.session_id
-                    self.kernel = NinaKernel(cfg, vault=self.vault, session_id=self.session_id)
-                elif slash_res.cleared or text.startswith("/provider ") or text.startswith("/model "):
-                    self.kernel = NinaKernel(load_config(), vault=self.vault, session_id=self.session_id)
-                self.frags.append(("fg:#1FB684" if slash_res.ok else "fg:#C0504A", f"\n{slash_res.text}\n"))
-                self._app.invalidate()
-                return
+            self._handle_slash(text)
+            return
+
+        # Regular agent instruction
+        self._append_user(text)
+        self.busy = True
+        self.active_status = "Thinking"
+        self._interrupted = False
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
+        self._app.invalidate()
+
+        def worker():
+            streamed_tools: list[dict[str, Any]] = []
+
+            def on_status_cb(msg: str):
+                if self._interrupted or cancel_ev.is_set():
+                    return
+
+                def _apply():
+                    if self._interrupted or cancel_ev.is_set():
+                        return
+                    self.active_status = msg
+                    self._app.invalidate()
+
+                self._app.call_from_thread(_apply)
+
+            def on_tool_cb(trace: dict[str, Any]):
+                if self._interrupted or cancel_ev.is_set():
+                    return
+
+                def _apply():
+                    if self._interrupted or cancel_ev.is_set():
+                        return
+                    from .presenter import format_tool_line
+
+                    streamed_tools.append(trace)
+                    ok = trace.get("ok", False)
+                    status_style = "class:tool_ok" if ok else "class:tool_error"
+                    self.frags.append((status_style, f"  {format_tool_line(trace)}\n"))
+                    self._app.invalidate()
+
+                self._app.call_from_thread(_apply)
+
+            try:
+                res = self.kernel.run_turn(
+                    text,
+                    surface="tui",
+                    on_status=on_status_cb,
+                    on_tool_finish=on_tool_cb,
+                    cancel_event=cancel_ev,
+                )
+                if self._interrupted or cancel_ev.is_set():
+                    return
+
+                def _done():
+                    self.busy = False
+                    self.active_status = ""
+                    if self._cancel_event is cancel_ev:
+                        self._cancel_event = None
+                    # Render final turn; skip tools because they were already streamed in real-time
+                    self.frags.extend(render_turn(res, is_first=False, skip_tools=bool(streamed_tools)))
+                    self._app.invalidate()
+
+                self._app.call_from_thread(_done)
+            except KeyboardInterrupt:
+                def _aborted():
+                    already = self._interrupted
+                    self.busy = False
+                    self.active_status = ""
+                    if self._cancel_event is cancel_ev:
+                        self._cancel_event = None
+                    if not already:
+                        self.frags.append(("class:warn", "\nTurn interrupted (Ctrl+C).\n"))
+                    self._app.invalidate()
+
+                self._app.call_from_thread(_aborted)
+            except Exception as err:  # noqa: BLE001
+                def _err():
+                    self.busy = False
+                    self.active_status = ""
+                    if self._cancel_event is cancel_ev:
+                        self._cancel_event = None
+                    self.frags.append(("class:error", f"\nError: {err}\n"))
+                    self._app.invalidate()
+
+                self._app.call_from_thread(_err)
+
+        t = threading.Thread(target=worker, daemon=True)
+        self.worker_thread = t
+        t.start()
+
+    def _handle_slash(self, text: str) -> None:
+        from .config import load_config
+        from .gateway import dispatch_slash_command
+        from .kernel import NinaKernel
 
         self._append_user(text)
-        try:
-            res = self.kernel.run_turn(text, surface="tui")
-        except KeyboardInterrupt:
-            self._append_nina("Interrupted — unverified edits rolled back, session preserved.")
+        cfg = load_config()
+
+        slash_res = dispatch_slash_command(
+            text,
+            cfg=cfg,
+            vault=self.vault,
+            surface="tui",
+            session_id=self.session_id,
+        )
+
+        if slash_res.handled:
+            if slash_res.data.get("theme"):
+                new_theme_name = slash_res.data["theme"]
+                self.theme = get_theme(new_theme_name)
+                self.kernel.cfg.theme = new_theme_name
+                self._app.style = self.theme.to_prompt_toolkit_style()
+
+            if slash_res.session_id and slash_res.session_id != self.session_id:
+                self.session_id = slash_res.session_id
+                self.kernel = NinaKernel(cfg, vault=self.vault, session_id=self.session_id)
+                self.frags = []
+                self._load_session_history()
+            elif slash_res.cleared or text.startswith("/provider ") or text.startswith("/model "):
+                self.kernel = NinaKernel(load_config(), vault=self.vault, session_id=self.session_id)
+
+            style_tag = "class:ok" if slash_res.ok else "class:error"
+            self.frags.append((style_tag, f"\n{slash_res.text}\n"))
+            self._app.invalidate()
             return
-        except Exception as err:  # noqa: BLE001
-            self._append_nina(f"Error: {err}")
-            return
-        self._append_nina(res)
+
+        # If slash command was unhandled, explain concisely without invoking LLM
+        self.frags.append(("class:warn", f"\nUnknown command '{text}'. Type /help for available commands.\n"))
         self._app.invalidate()
 
     def _append_user(self, text: str) -> None:
-        self.frags.append(("fg:#2A3642", "\n" + "─" * 60 + "\n"))
-        self.frags.append(("fg:#E8EEF3", f"you  {text}\n"))
-
-    def _append_nina(self, res_or_text: Any) -> None:
-        if isinstance(res_or_text, str):
-            self.frags.append(("fg:#E8EEF3", f"nina  {_now()}\n"))
-            self.frags.append(("fg:#E8EEF3", f"\n{res_or_text}\n"))
-        else:
-            self.frags.extend(render_turn(res_or_text, is_first=len(self.frags) == 0))
-
-    def _run_doctor(self) -> None:
-        from .cli import cmd_doctor
-
-        import contextlib
-        import io
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            cmd_doctor(ping_chat=True)
-        out = buf.getvalue()
-        self.frags.append(("banner_text", f"\n{out}\n"))
-
-    # -- run --------------------------------------------------------------
+        self.frags.append(("class:turn_rule", "\n" + "─" * 68 + "\n"))
+        self.frags.append(("class:turn_user_label", "you  "))
+        self.frags.append(("class:turn_user", f"{text}\n\n"))
 
     def run(self) -> int:
         self._app = Application(
             layout=self.layout,
             key_bindings=self.key_bindings,
-            style=PACKAGED_STYLE,
+            style=self.theme.to_prompt_toolkit_style(),
             full_screen=True,
             editing_mode=EditingMode.EMACS,
             mouse_support=True,
@@ -430,7 +520,7 @@ class _SlashCompleter(Completer):
 
         text = document.text_before_cursor
         if text.startswith("/"):
-            cmds = [s["cmd"] for s in SLASH_SPECS] + ["/exit"]
-            for cmd in cmds:
+            cmds = [s["cmd"] for s in SLASH_SPECS] + ["/exit", "/theme"]
+            for cmd in sorted(set(cmds)):
                 if cmd.startswith(text):
                     yield Completion(cmd, start_position=-len(text))

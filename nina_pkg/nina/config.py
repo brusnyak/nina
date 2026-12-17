@@ -89,9 +89,10 @@ class NinaConfig:
     server_url: str = "http://localhost:3000"
     update_source: str = ""
     workdir: str = ""
+    theme: str = "night"
     org_default_budget: int = 12000
     evi_threshold: float = 0.45
-    max_steps: int = 10
+    max_steps: int = 16
     extra: dict[str, Any] = field(default_factory=dict)
 
     def resolved_workdir(self) -> Path:
@@ -254,9 +255,10 @@ def load_config(path: Path | None = None) -> NinaConfig:
             sync_block.get("update_source", data.get("update_source", os.environ.get("NINA_UPDATE_SOURCE", "")))
         ),
         workdir=_str(data.get("workdir", os.environ.get("NINA_WORKDIR", ""))),
+        theme=_str(data.get("theme", os.environ.get("NINA_THEME", "night")), "night"),
         org_default_budget=int(org_block.get("default_budget", 12000)),
         evi_threshold=float(data.get("evi_threshold", 0.45)),
-        max_steps=int(data.get("max_steps", 10)),
+        max_steps=int(data.get("max_steps", 16)),
         extra=data,
     )
 
@@ -295,6 +297,7 @@ def save_config(cfg: NinaConfig, path: Path | None = None) -> None:
         f'  server_url: "{cfg.server_url}"',
         f'  update_source: "{cfg.update_source}"',
         f'workdir: "{cfg.workdir}"',
+        f'theme: "{cfg.theme}"',
         f"evi_threshold: {cfg.evi_threshold}",
         f"max_steps: {cfg.max_steps}",
     ]

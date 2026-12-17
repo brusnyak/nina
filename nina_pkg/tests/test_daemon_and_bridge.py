@@ -349,6 +349,65 @@ class TestDaemonAndBridge(unittest.TestCase):
             self.assertIn("42 tok", tg_reply)
             self.assertEqual(emoji_r, "👍")
 
+    def test_bridge_turn_stream_emits_ndjson_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("NINA_HOME")
+            os.environ["NINA_HOME"] = tmp
+            try:
+                (Path(tmp) / "hello.txt").write_text("hi\n", encoding="utf-8")
+                step = 0
+
+                def fake_chat(_cfg, _msgs, **_kwargs):
+                    nonlocal step
+                    step += 1
+                    if step == 1:
+                        return {
+                            "provider": "nim",
+                            "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+                            "content": "",
+                            "reasoning_content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "c1",
+                                    "type": "function",
+                                    "name": "fs_glob",
+                                    "arguments": {"pattern": "*.txt"},
+                                }
+                            ],
+                            "usage": {"total_tokens": 10},
+                            "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
+                        }
+                    return {
+                        "provider": "nim",
+                        "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+                        "content": "Found hello.txt.",
+                        "reasoning_content": "",
+                        "tool_calls": [],
+                        "usage": {"total_tokens": 15},
+                        "raw_message": {"role": "assistant", "content": "Found hello.txt."},
+                    }
+
+                buf = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"NINA_WORKDIR": tmp}, clear=False),
+                    patch("nina.kernel.chat_completion", side_effect=fake_chat),
+                    redirect_stdout(buf),
+                ):
+                    rc = bridge_main(["turn", "--prompt", "find txt", "--stream"])
+
+                self.assertEqual(rc, 0)
+                events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+                types = [ev["type"] for ev in events]
+                self.assertIn("status", types)
+                self.assertIn("tool", types)
+                self.assertEqual(types[-1], "result")
+                self.assertEqual(events[-1]["data"]["content"], "Found hello.txt.")
+            finally:
+                if old_home is None:
+                    os.environ.pop("NINA_HOME", None)
+                else:
+                    os.environ["NINA_HOME"] = old_home
+
 
 if __name__ == "__main__":
     unittest.main()

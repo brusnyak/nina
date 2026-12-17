@@ -428,6 +428,210 @@ class TestToolsAndKernel(unittest.TestCase):
             self.assertIn("Stop hook blocked completion", seen_msgs[1][-1]["content"])
             self.assertEqual(res.content, "Verified final answer.")
 
+    def test_parse_tool_calls_malformed_json_and_kernel_recovery(self) -> None:
+        from nina.providers import _parse_tool_calls
+
+        raw_calls = [
+            {
+                "id": "bad_1",
+                "type": "function",
+                "function": {"name": "fs_read", "arguments": '{"path": "a.py"'},  # truncated JSON
+            }
+        ]
+        parsed = _parse_tool_calls(raw_calls)
+        self.assertEqual(len(parsed), 1)
+        self.assertIn("parse_error", parsed[0])
+        self.assertEqual(parsed[0]["name"], "fs_read")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text("VALUE = 42\n", encoding="utf-8")
+            vault = NinaVault(root / "vault.db")
+            cfg = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b", max_steps=4)
+            kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_parse_err")
+
+            seen_tool_msgs: list[str] = []
+
+            def fake_chat(_cfg, msgs, **_kwargs):
+                for m in msgs:
+                    if m.get("role") == "tool" and m.get("content") not in seen_tool_msgs:
+                        seen_tool_msgs.append(m["content"])
+                if len(seen_tool_msgs) == 0:
+                    return {
+                        "model": cfg.model,
+                        "content": "",
+                        "reasoning_content": "",
+                        "tool_calls": parsed,
+                        "usage": {"total_tokens": 10},
+                        "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
+                    }
+                return {
+                    "model": cfg.model,
+                    "content": "Recovered after re-emitting JSON.",
+                    "reasoning_content": "",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 12},
+                    "raw_message": {"role": "assistant", "content": "Recovered after re-emitting JSON."},
+                }
+
+            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+                res = kernel.run_turn("Read a.py")
+
+            self.assertEqual(res.content, "Recovered after re-emitting JSON.")
+            self.assertTrue(any("valid JSON arguments" in m for m in seen_tool_msgs))
+
+    def test_kernel_deduplicates_reads_and_resets_after_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "notes.txt").write_text("line 1\nline 2\n", encoding="utf-8")
+            vault = NinaVault(root / "vault.db")
+            cfg = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b", max_steps=6)
+            kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_dedup")
+
+            step_idx = 0
+            all_tool_msgs: list[str] = []
+
+            def fake_chat(_cfg, msgs, **_kwargs):
+                nonlocal step_idx
+                step_idx += 1
+                all_tool_msgs[:] = [m["content"] for m in msgs if m.get("role") == "tool"]
+                if step_idx == 1:
+                    return {
+                        "model": cfg.model,
+                        "content": "",
+                        "reasoning_content": "",
+                        "tool_calls": [
+                            {"id": "r1", "type": "function", "name": "fs_read", "arguments": {"path": "notes.txt"}}
+                        ],
+                        "usage": {"total_tokens": 10},
+                        "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
+                    }
+                if step_idx == 2:
+                    # Identical read should be deduplicated
+                    return {
+                        "model": cfg.model,
+                        "content": "",
+                        "reasoning_content": "",
+                        "tool_calls": [
+                            {"id": "r2", "type": "function", "name": "fs_read", "arguments": {"path": "notes.txt"}}
+                        ],
+                        "usage": {"total_tokens": 10},
+                        "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
+                    }
+                if step_idx == 3:
+                    # Mutation clears seen_reads
+                    return {
+                        "model": cfg.model,
+                        "content": "",
+                        "reasoning_content": "",
+                        "tool_calls": [
+                            {
+                                "id": "p1",
+                                "type": "function",
+                                "name": "fs_patch",
+                                "arguments": {"path": "notes.txt", "old_text": "line 2", "new_text": "line 2 edited"},
+                            }
+                        ],
+                        "usage": {"total_tokens": 10},
+                        "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
+                    }
+                if step_idx == 4:
+                    # Same read after mutation must execute fresh (not deduplicated)
+                    return {
+                        "model": cfg.model,
+                        "content": "",
+                        "reasoning_content": "",
+                        "tool_calls": [
+                            {"id": "r3", "type": "function", "name": "fs_read", "arguments": {"path": "notes.txt"}}
+                        ],
+                        "usage": {"total_tokens": 10},
+                        "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
+                    }
+                return {
+                    "model": cfg.model,
+                    "content": "Updated notes.txt.",
+                    "reasoning_content": "",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 10},
+                    "raw_message": {"role": "assistant", "content": "Updated notes.txt."},
+                }
+
+            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+                res = kernel.run_turn("Update notes.txt")
+
+            self.assertEqual(res.content, "Updated notes.txt.")
+            # r1 executed, r2 deduplicated, p1 executed, r3 executed -> 3 executed traces in tool_trace (plus auto-gate)
+            fs_read_traces = [t for t in res.tools if t["name"] == "fs_read"]
+            self.assertEqual(len(fs_read_traces), 2)
+            self.assertTrue(any('"deduplicated": true' in m for m in all_tool_msgs))
+            self.assertIn("line 2 edited", all_tool_msgs[-1])
+
+    def test_kernel_cancel_event_rolls_back_unverified_edits(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            target.write_text("X = 1\n", encoding="utf-8")
+            vault = NinaVault(root / "vault.db")
+            cfg = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b", max_steps=5)
+            kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_cancel_ev")
+            cancel_ev = threading.Event()
+
+            def fake_chat(_cfg, _msgs, **_kwargs):
+                if not cancel_ev.is_set():
+                    cancel_ev.set()
+                    return {
+                        "model": cfg.model,
+                        "content": "",
+                        "reasoning_content": "",
+                        "tool_calls": [
+                            {
+                                "id": "w1",
+                                "type": "function",
+                                "name": "fs_write",
+                                "arguments": {"path": "app.py", "content": "X = 2\n"},
+                            }
+                        ],
+                        "usage": {"total_tokens": 10},
+                        "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
+                    }
+                return {
+                    "model": cfg.model,
+                    "content": "Should not reach",
+                    "reasoning_content": "",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 10},
+                    "raw_message": {"role": "assistant", "content": "Should not reach"},
+                }
+
+            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+                with self.assertRaises(KeyboardInterrupt):
+                    kernel.run_turn("Edit app.py", cancel_event=cancel_ev)
+
+            self.assertEqual(target.read_text(encoding="utf-8"), "X = 1\n")
+
+    def test_fs_patch_line_hints_and_presenter_target(self) -> None:
+        from nina.presenter import format_tool_line
+        from nina.tools import tool_fs_patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "foo.py"
+            sample.write_text("alpha = 1\nbeta = 2\ndef compute_total(items):\n    return sum(items)\n", encoding="utf-8")
+            ctx = ToolContext(workdir=root, cfg=NinaConfig(), vault=NinaVault(root / "v.db"))
+
+            miss = tool_fs_patch(ctx, "foo.py", "def compute_total(values):\n    return 0", "def compute_total(values):\n    return 1")
+            self.assertIn("error", miss)
+            self.assertIn("line(s)", miss["error"])
+            self.assertIn("3", miss["error"])
+
+            read_exec = execute_tool("fs_read", {"path": "foo.py", "start_line": 1, "end_line": 3}, ctx)
+            self.assertEqual(read_exec["trace"]["target"], "foo.py:1-3")
+            self.assertTrue(read_exec["output"]["truncated"])
+            line = format_tool_line(read_exec["trace"])
+            self.assertIn("✓ fs_read foo.py:1-3", line)
+
 
 if __name__ == "__main__":
     unittest.main()

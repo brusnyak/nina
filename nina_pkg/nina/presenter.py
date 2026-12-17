@@ -84,11 +84,13 @@ def _extract_turn_fields(res: Any) -> dict[str, Any]:
 
 def format_tool_line(tool: dict[str, Any]) -> str:
     name = str(tool.get("name") or "?")
+    target = str(tool.get("target") or "").strip()
     ok = bool(tool.get("ok", False))
     dur = format_duration(int(tool.get("duration_ms") or 0))
     glyph = "✓" if ok else "✗"
     suffix = "" if ok else " (failed)"
-    return f"{glyph} {name} ({dur}){suffix}"
+    label = f"{name} {target}" if target else name
+    return f"{glyph} {label} ({dur}){suffix}"
 
 
 def format_status_footer(res: Any, *, clock: str | None = None, include_voc: bool = True) -> str:

@@ -533,6 +533,7 @@ def tool_fs_read(ctx: ToolContext, path: str, start_line: int | None = None, end
         "total_lines": len(lines),
         "start_line": s,
         "end_line": e,
+        "truncated": e < len(lines),
         "content": "\n".join(numbered),
     }
 
@@ -650,7 +651,21 @@ def tool_fs_patch(ctx: ToolContext, path: str, old_text: str, new_text: str) -> 
     current = full.read_text(encoding="utf-8")
     count = current.count(old_text)
     if count == 0:
-        return {"error": f"Target snippet not found in {path}. Read the exact lines first."}
+        hint = ""
+        lines = current.splitlines()
+        first_line = next((ln.strip() for ln in old_text.splitlines() if ln.strip()), "")
+        if first_line:
+            matches = [idx for idx, ln in enumerate(lines, 1) if first_line in ln]
+            if not matches:
+                import difflib
+
+                stripped = [ln.strip() for ln in lines]
+                close = difflib.get_close_matches(first_line, stripped, n=3, cutoff=0.55)
+                if close:
+                    matches = [idx for idx, ln in enumerate(stripped, 1) if ln in close]
+            if matches:
+                hint = f" Closest match near line(s) {matches[:5]}."
+        return {"error": f"Target snippet not found in {path}.{hint} Read the exact lines with fs_read first."}
     if count > 1:
         return {"error": f"Target snippet matched {count} locations in {path}; include more surrounding context so it is unique."}
     ctx.snapshot_before_write(full)
@@ -1635,12 +1650,43 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
         out = {"error": str(err)}
 
     duration_ms = int((time.perf_counter() - started) * 1000)
+    target = ""
+    if name in {"fs_read", "fs_write", "fs_patch", "fs_symbols"}:
+        p = str(args.get("path", "")).strip()
+        if p:
+            if name == "fs_read" and (args.get("start_line") or args.get("end_line")):
+                target = f"{p}:{args.get('start_line') or 1}-{args.get('end_line') or ''}"
+            else:
+                target = p
+    elif name == "fs_glob":
+        target = str(args.get("pattern") or "*").strip()
+    elif name in {"fs_grep", "vault_query", "kb_search", "web_search"}:
+        target = str(args.get("query") or "").strip()
+    elif name == "run_command":
+        target = str(args.get("command") or "").strip()
+    elif name == "web_fetch":
+        target = str(args.get("url") or "").strip()
+    elif name in {"github_inspect", "github_ingest_issues"}:
+        target = str(args.get("repo") or "").strip()
+    elif name == "skill_load":
+        target = str(args.get("name") or "").strip()
+    elif name == "external_call":
+        target = f"{args.get('target', '')}/{args.get('action', '')}".strip("/")
+    elif name == "git_commit":
+        target = str(args.get("branch_name") or "").strip()
+    if len(target) > 48:
+        target = target[:45] + "..."
+
+    trace: dict[str, Any] = {
+        "name": name,
+        "mode": "parallel_read" if name in PARALLEL_READ_TOOLS else "serial_write",
+        "duration_ms": duration_ms,
+        "ok": not (isinstance(out, dict) and "error" in out),
+    }
+    if target:
+        trace["target"] = target
+
     return {
         "output": out,
-        "trace": {
-            "name": name,
-            "mode": "parallel_read" if name in PARALLEL_READ_TOOLS else "serial_write",
-            "duration_ms": duration_ms,
-            "ok": not (isinstance(out, dict) and "error" in out),
-        },
+        "trace": trace,
     }

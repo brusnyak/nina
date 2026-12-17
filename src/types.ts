@@ -145,6 +145,8 @@ export interface NinaStateResponse {
   version?: string;
   provider: string;
   model: string;
+  theme?: string;
+  available_themes?: string[];
   workdir: string;
   evi_threshold: number;
   has_nvidia_key: boolean;
@@ -200,6 +202,7 @@ export interface SessionMessage {
 
 export interface ToolTraceItem {
   name: string;
+  target?: string;
   mode: string;
   duration_ms: number;
   ok: boolean;
