@@ -236,6 +236,119 @@ class TestDaemonAndBridge(unittest.TestCase):
             self.assertEqual(len(logs), 1)
             self.assertTrue(bool(logs[0]["dispatched"]))
 
+    def test_gateway_envelope_and_bridge_backup_backlog(self) -> None:
+        from nina.gateway import ChannelEnvelope, dispatch_envelope
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("NINA_HOME")
+            os.environ["NINA_HOME"] = tmp
+            try:
+                vault = NinaVault()
+                cfg = NinaConfig(workdir=tmp, provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b")
+                env = ChannelEnvelope(channel="sms", peer_id="+15550001111", text="Hello Nina")
+                self.assertEqual(env.resolved_session_id(), "sms:+15550001111")
+
+                fake_reply = {
+                    "provider": "nim",
+                    "model": cfg.model,
+                    "content": "Ready.",
+                    "reasoning_content": "",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 8},
+                    "raw_message": {"role": "assistant", "content": "Ready."},
+                }
+                with patch("nina.kernel.chat_completion", return_value=fake_reply):
+                    res = dispatch_envelope(env, cfg=cfg, vault=vault)
+                self.assertEqual(res.content, "Ready.")
+                msgs = vault.get_recent_messages("sms:+15550001111")
+                self.assertEqual(msgs[0]["surface"], "sms")
+
+                buf_backlog = io.StringIO()
+                with redirect_stdout(buf_backlog):
+                    self.assertEqual(bridge_main(["backlog"]), 0)
+                backlog_data = json.loads(buf_backlog.getvalue())
+                self.assertGreaterEqual(len(backlog_data["backlog"]), 3)
+
+                buf_backup = io.StringIO()
+                with redirect_stdout(buf_backup):
+                    self.assertEqual(bridge_main(["backup"]), 0)
+                backup_data = json.loads(buf_backup.getvalue())
+                self.assertTrue(backup_data["ok"])
+                self.assertTrue(Path(backup_data["path"]).exists())
+            finally:
+                if old_home is None:
+                    os.environ.pop("NINA_HOME", None)
+                else:
+                    os.environ["NINA_HOME"] = old_home
+
+    def test_universal_presenter_and_multi_surface_slash_commands(self) -> None:
+        from nina.cli import build_telegram_handlers
+        from nina.gateway import dispatch_slash_command
+        from nina.presenter import format_duration, format_status_footer, format_telegram_turn
+
+        self.assertEqual(format_duration(850), "850ms")
+        self.assertEqual(format_duration(3100), "3s")
+        self.assertEqual(format_duration(112_000), "1m52s")
+
+        turn_dict = {
+            "content": "Checked 2 files.",
+            "reasoning_content": "Inspecting module symbols first before replying.",
+            "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "provider_used": "gemini",
+            "fallback_from": "nim",
+            "verified": True,
+            "tools": [{"name": "fs_read", "duration_ms": 14, "ok": True}],
+            "tokens_used": 1240,
+            "duration_ms": 3000,
+            "voc": {"tier": "LOW"},
+        }
+        footer = format_status_footer(turn_dict, clock="22:41")
+        self.assertIn("◇ nvidia/nemotron-3.5-super-vl-120b-a12b via gemini (failover from nim) in 3s", footer)
+        self.assertIn("✓ verified", footer)
+        self.assertIn("1 tool", footer)
+        self.assertIn("1,240 tok", footer)
+        self.assertIn("22:41", footer)
+
+        tg_text = format_telegram_turn(turn_dict)
+        self.assertIn("✓ fs_read (14ms)", tg_text)
+        self.assertIn("Thought: Inspecting module symbols", tg_text)
+        self.assertIn("Checked 2 files.", tg_text)
+        self.assertIn("◇ nvidia/nemotron-3.5-super-vl-120b-a12b via gemini", tg_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = NinaVault(Path(tmp) / "vault.db")
+            cfg = NinaConfig(workdir=tmp, provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b")
+
+            for surf in ("cli", "tui", "telegram", "sms"):
+                r_vault = dispatch_slash_command("/vault", cfg=cfg, vault=vault, surface=surf, session_id=f"{surf}:1")
+                self.assertTrue(r_vault.handled)
+                self.assertIn("Facts:", r_vault.text)
+
+                r_backlog = dispatch_slash_command("/backlog", cfg=cfg, vault=vault, surface=surf, session_id=f"{surf}:1")
+                self.assertTrue(r_backlog.handled)
+                self.assertIn("Research & Integration Backlog", r_backlog.text)
+
+            handle_msg, _ = build_telegram_handlers(cfg, vault)
+            tg_backlog, emoji_b, _ = handle_msg(777, 1, "/backlog")
+            self.assertIn("Research & Integration Backlog", tg_backlog)
+            self.assertEqual(emoji_b, "👍")
+
+            fake_reply = {
+                "provider": "nim",
+                "model": cfg.model,
+                "content": "Done.",
+                "reasoning_content": "Quick check.",
+                "tool_calls": [],
+                "usage": {"total_tokens": 42},
+                "raw_message": {"role": "assistant", "content": "Done."},
+            }
+            with patch("nina.kernel.chat_completion", return_value=fake_reply):
+                tg_reply, emoji_r, _ = handle_msg(777, 2, "say hi")
+            self.assertIn("Done.", tg_reply)
+            self.assertIn("◇ nvidia/nemotron-3.5-lightning-30b-a3b via nvidia", tg_reply)
+            self.assertIn("42 tok", tg_reply)
+            self.assertEqual(emoji_r, "👍")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -152,50 +152,32 @@ def _tool_output(t: dict[str, Any]) -> str:
 
 def render_turn(res: Any, is_first: bool = False) -> list[tuple[str, str]]:
     """Render one assistant turn as a list of (style, text) fragments."""
+    from .presenter import format_status_footer, format_tool_line, reasoning_excerpt
+
     frags: list[tuple[str, str]] = []
 
     if not is_first:
-        frags.append(("fg:#1FB684", "\n" + "─" * 60 + "\n"))
+        frags.append(("fg:#2A3642", "\n" + "─" * 60 + "\n"))
 
-    # Header line: tier + model + tools + tokens + verified + duration
-    voc = getattr(res, "voc", None)
-    tier = voc.tier if voc else "?"
-    parts = [
-        f"[{tier}]",
-        f"{getattr(res, 'model', '?')}",
-        f"{len(getattr(res, 'tools', None) or [])} tools",
-        f"{getattr(res, 'tokens_used', 0)} tok",
-        ("✓ Verified" if getattr(res, "verified", False) else "✗ Unverified"),
-        f"{getattr(res, 'duration_ms', 0)}ms",
-    ]
-    frags.append(("fg:#E8EEF3", f"nina  {'  ·  '.join(parts)}  {_now()}\n"))
-
-    # Tool calls — each with collapsible output preview
+    # Tool calls — crisp ✓ / ✗ duration lines
     tools = getattr(res, "tools", None) or []
     for t in tools:
-        name = t.get("name", "?")
         ok = t.get("ok", False)
-        dur = t.get("duration_ms", 0)
-        emoji = _tool_row_emoji(name)
         status_style = "fg:#1FB684 bold" if ok else "fg:#C0504A bold"
-        status_glyph = "✓" if ok else "✗"
-        frags.append((status_style, f"  {emoji} {name}  {dur}ms  "))
-        frags.append((status_style, f"{status_glyph} {'ok' if ok else 'failed'}\n"))
-        out = _tool_output(t)
-        if out:
-            frags.append(("fg:#8FA3B4", f"      └─ {out}\n"))
+        frags.append((status_style, f"  {format_tool_line(t)}\n"))
 
-    # Verification / summary line
-    changed = _files_changed(res)
-    if changed:
-        frags.append(("fg:#8FA3B4", f"  ✓ Verified · {changed} · {getattr(res, 'duration_ms', 0)}ms · {_now()}\n"))
-    elif getattr(res, "verified", False):
-        frags.append(("fg:#8FA3B4", f"  ✓ Verified · {getattr(res, 'duration_ms', 0)}ms · {_now()}\n"))
+    excerpt = reasoning_excerpt(getattr(res, "reasoning_content", "") or "", max_chars=200)
+    if excerpt:
+        frags.append(("fg:#8FA3B4 italic", f"  Thought: {excerpt}\n"))
 
-    # Content
     content = getattr(res, "content", "") or ""
     if content.strip():
-        frags.append(("fg:#E8EEF3", f"\n{content}\n"))
+        frags.append(("fg:#E8EEF3", f"\n{content}\n\n"))
+
+    footer = format_status_footer(res, include_voc=True)
+    ok_turn = bool(getattr(res, "verified", True))
+    footer_style = "fg:#8FA3B4" if ok_turn else "fg:#C0504A"
+    frags.append((footer_style, f"{footer}\n"))
 
     return frags
 
@@ -305,27 +287,25 @@ class NinaTui:
         try:
             cfg = load_config()
             model = cfg.model or "auto"
+            prov = cfg.provider
         except Exception:
             model = "?"
-        # Live values: ctx from conversation length estimate, cost placeholder,
-        # YOLO flag from config if available.
-        yolo = "off"
-        try:
-            cfg = load_config()
-            yolo = "on" if getattr(cfg, "yolo", False) else "off"
-        except Exception:
-            pass
+            prov = "?"
+        msg_count = len(self.vault.get_recent_messages(self.session_id, limit=50))
         return FormattedText([
-            ("fg:#8FA3B4", f"model={model}   ctx 0%   cost $0.00   YOLO {yolo}   cwd=nina   "),
+            ("fg:#8FA3B4", f"nina · {prov}/{model} · {self.session_id} · {msg_count} msgs · "),
             ("fg:#E8EEF3", f"{_now()}"),
         ])
 
     def _toggle_help(self) -> None:
         self.show_help = not self.show_help
         if self.show_help:
+            from .gateway import SLASH_SPECS
+
+            cmds = "\n".join(f"  {s['usage']:<22} {s['description']}" for s in SLASH_SPECS)
             help_text = (
                 "\n"
-                "─" * 60 + "\n"
+                + "─" * 60 + "\n"
                 "Nina TUI — key bindings\n"
                 "──────────────────────────\n"
                 "Enter        Submit message\n"
@@ -334,11 +314,8 @@ class NinaTui:
                 "Tab          Command palette (/slash autocomplete)\n"
                 "F1           Toggle this help\n"
                 "Ctrl+C / Ctrl+D   Exit\n"
-                "\nSlash commands:\n"
-                "  /help   /doctor   /checks   /clear   /exit\n"
-                "  /sessions   /new   /resume   /restart   /vault\n"
-                "  /org   /pulse   /evolve   /model\n"
-                "─" * 60 + "\n"
+                f"\nSlash commands:\n{cmds}\n"
+                + "─" * 60 + "\n"
             )
             self.frags.append(("banner_dim", help_text))
         self._app.invalidate()
@@ -346,6 +323,10 @@ class NinaTui:
     # -- input ------------------------------------------------------------
 
     def _submit(self) -> None:
+        from .config import load_config
+        from .gateway import dispatch_slash_command
+        from .kernel import NinaKernel
+
         text = self.input_buffer.text.strip()
         self.input_buffer.text = ""
         if not text:
@@ -353,20 +334,31 @@ class NinaTui:
         if text in {"/exit", "/quit", "exit", "quit"}:
             self._app.exit()
             return
-        if text == "/help":
-            self._append_user(text)
-            self._append_nina(
-                "Commands: /help · /sessions · /new · /resume · /restart · /vault · /org · /pulse · /evolve · /checks · /doctor · /model · /clear · /exit"
-            )
-            return
         if text == "/clear":
+            self.vault.clear_session(self.session_id)
             self.frags = []
             self._app.invalidate()
             return
-        if text == "/doctor" or text == "/checks":
+
+        if text.startswith("/"):
             self._append_user(text)
-            self._run_doctor()
-            return
+            cfg = load_config()
+            slash_res = dispatch_slash_command(
+                text,
+                cfg=cfg,
+                vault=self.vault,
+                surface="tui",
+                session_id=self.session_id,
+            )
+            if slash_res.handled:
+                if slash_res.session_id and slash_res.session_id != self.session_id:
+                    self.session_id = slash_res.session_id
+                    self.kernel = NinaKernel(cfg, vault=self.vault, session_id=self.session_id)
+                elif slash_res.cleared or text.startswith("/provider ") or text.startswith("/model "):
+                    self.kernel = NinaKernel(load_config(), vault=self.vault, session_id=self.session_id)
+                self.frags.append(("fg:#1FB684" if slash_res.ok else "fg:#C0504A", f"\n{slash_res.text}\n"))
+                self._app.invalidate()
+                return
 
         self._append_user(text)
         try:
@@ -381,7 +373,7 @@ class NinaTui:
         self._app.invalidate()
 
     def _append_user(self, text: str) -> None:
-        self.frags.append(("fg:#1FB684", "\n" + "─" * 60 + "\n"))
+        self.frags.append(("fg:#2A3642", "\n" + "─" * 60 + "\n"))
         self.frags.append(("fg:#E8EEF3", f"you  {text}\n"))
 
     def _append_nina(self, res_or_text: Any) -> None:
@@ -422,15 +414,12 @@ class NinaTui:
 # ---------------------------------------------------------------------------
 
 class _SlashCompleter(Completer):
-    COMMANDS = [
-        "/help", "/sessions", "/new", "/resume", "/restart", "/vault",
-        "/org", "/pulse", "/evolve", "/checks", "/doctor", "/model",
-        "/clear", "/exit",
-    ]
-
     def get_completions(self, document, complete_event):
+        from .gateway import SLASH_SPECS
+
         text = document.text_before_cursor
         if text.startswith("/"):
-            for cmd in self.COMMANDS:
+            cmds = [s["cmd"] for s in SLASH_SPECS] + ["/exit"]
+            for cmd in cmds:
                 if cmd.startswith(text):
                     yield Completion(cmd, start_position=-len(text))

@@ -53,6 +53,24 @@ PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
         "models_url": "https://openrouter.ai/api/v1/models",
         "tier_models": {},
     },
+    "litellm": {
+        "env_key": "LITELLM_API_KEY",
+        "alt_env_keys": ("OPENAI_API_KEY",),
+        "base_url": "http://localhost:4000/v1",
+        "models_url": "http://localhost:4000/v1/models",
+        "tier_models": {},
+    },
+    "anthropic": {
+        "env_key": "ANTHROPIC_API_KEY",
+        "alt_env_keys": (),
+        "base_url": "https://api.anthropic.com/v1",
+        "models_url": "https://api.anthropic.com/v1/models",
+        "tier_models": {
+            "low": "anthropic/claude-haiku-4-5",
+            "high": "anthropic/claude-sonnet-4-5",
+            "xhigh": "anthropic/claude-opus-4-5",
+        },
+    },
     "openai_compatible": {
         "env_key": "OPENAI_API_KEY",
         "alt_env_keys": (),
@@ -305,6 +323,8 @@ SECRET_ENV_KEYS: frozenset[str] = frozenset(
         "GOOGLE_API_KEY_2",
         "OPENROUTER_API_KEY",
         "OPENAI_API_KEY",
+        "LITELLM_API_KEY",
+        "ANTHROPIC_API_KEY",
         "TELEGRAM_BOT_TOKEN",
         "GITHUB_TOKEN",
     }

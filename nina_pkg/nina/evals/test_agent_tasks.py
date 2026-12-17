@@ -23,14 +23,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 # Make the in-repo nina package importable when run as a script.
-REPO_ROOT = Path(__file__).resolve().parents[3]
-NINA_PKG = REPO_ROOT / "nina_pkg"
-if str(NINA_PKG) not in sys.path:
-    sys.path.insert(0, str(NINA_PKG))
-
-from nina.config import NinaConfig  # noqa: E402
-from nina.tools import ToolContext, execute_tool  # noqa: E402
-from nina.vault import NinaVault  # noqa: E402
+try:
+    from nina.config import NinaConfig
+    from nina.tools import ToolContext, execute_tool
+    from nina.vault import NinaVault
+except ImportError:
+    NINA_PKG = Path(__file__).resolve().parents[2]
+    if str(NINA_PKG) not in sys.path:
+        sys.path.insert(0, str(NINA_PKG))
+    from nina.config import NinaConfig  # noqa: E402
+    from nina.tools import ToolContext, execute_tool  # noqa: E402
+    from nina.vault import NinaVault  # noqa: E402
 
 
 # ---------------------------------------------------------------------------

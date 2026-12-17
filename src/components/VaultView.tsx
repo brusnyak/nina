@@ -1,263 +1,526 @@
-import { useEffect, useState } from "react";
-import { Check, Search, X } from "lucide-react";
-import type { VaultDetailsResponse } from "../types";
+import { useCallback, useEffect, useState } from "react";
+import { Download, RefreshCw, RotateCcw, Search, ShieldCheck } from "lucide-react";
+import type {
+  BackupResponse,
+  KbChunkItem,
+  NinaStateResponse,
+} from "../types";
 
 interface VaultViewProps {
-  onResolveProposal: (id: string, decision: "approved" | "rejected") => Promise<void>;
-  resolvingId: string | null;
-  refreshSignal: number;
+  state: NinaStateResponse | null;
+  onRefreshState: () => Promise<void>;
 }
 
-type VaultSection = "facts" | "rules" | "skills" | "episodes" | "org" | "proposals";
+function formatShortTime(iso?: string | null): string {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    return iso.slice(0, 16);
+  }
+}
 
-export function VaultView({ onResolveProposal, resolvingId, refreshSignal }: VaultViewProps) {
-  const [data, setData] = useState<VaultDetailsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [section, setSection] = useState<VaultSection>("facts");
-  const [query, setQuery] = useState("");
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+export function VaultView({ state, onRefreshState }: VaultViewProps) {
+  const [kbQuery, setKbQuery] = useState("");
+  const [kbResults, setKbResults] = useState<KbChunkItem[]>([]);
+  const [searchingKb, setSearchingKb] = useState(false);
+  const [kbError, setKbError] = useState<string | null>(null);
 
-  async function loadVault() {
-    setLoading(true);
-    setErrorMsg(null);
+  const [clearingCooldowns, setClearingCooldowns] = useState(false);
+  const [backingUp, setBackingUp] = useState(false);
+  const [restoringPath, setRestoringPath] = useState<string | null>(null);
+  const [resolvingProposalId, setResolvingProposalId] = useState<string | null>(null);
+  const [togglingWatcherId, setTogglingWatcherId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const runKbSearch = useCallback(async (query: string) => {
+    setSearchingKb(true);
+    setKbError(null);
     try {
-      const res = await fetch("/api/vault");
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Failed to load vault");
-      setData(json as VaultDetailsResponse);
+      const res = await fetch(`/api/kb/search?q=${encodeURIComponent(query)}&limit=8`);
+      const data = (await res.json()) as { chunks?: KbChunkItem[]; error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || "Knowledge search failed");
+      }
+      setKbResults(data.chunks || []);
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      setKbError((err as Error).message);
     } finally {
-      setLoading(false);
+      setSearchingKb(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void runKbSearch("");
+  }, [runKbSearch]);
+
+  async function handleClearCooldowns() {
+    setClearingCooldowns(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/providers/cooldowns/clear", { method: "POST" });
+      if (!res.ok) throw new Error("Could not clear provider cooldowns");
+      setNotice({ ok: true, text: "Cleared all persisted provider cooldowns." });
+      await onRefreshState();
+    } catch (err) {
+      setNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setClearingCooldowns(false);
     }
   }
 
-  useEffect(() => {
-    void loadVault();
-  }, [refreshSignal]);
+  async function handleBackup() {
+    setBackingUp(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/backup", { method: "POST" });
+      const data = (await res.json()) as BackupResponse & { error?: string };
+      if (!res.ok) throw new Error(data.error || "Backup export failed");
+      setNotice({ ok: true, text: `Exported portable snapshot to ${data.path}` });
+      await onRefreshState();
+    } catch (err) {
+      setNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setBackingUp(false);
+    }
+  }
 
-  const q = query.trim().toLowerCase();
+  async function handleRestore(snapshotPath: string) {
+    if (restoringPath) return;
+    setRestoringPath(snapshotPath);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ snapshot: snapshotPath }),
+      });
+      const data = (await res.json()) as { ok?: boolean; restored?: Record<string, number>; error?: string };
+      if (!res.ok) throw new Error(data.error || "Restore failed");
+      const summary = Object.entries(data.restored || {})
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ");
+      setNotice({ ok: true, text: `Restored snapshot rows (${summary || "up to date"}).` });
+      await onRefreshState();
+    } catch (err) {
+      setNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setRestoringPath(null);
+    }
+  }
 
-  const tabs: Array<{ id: VaultSection; label: string; count: number }> = [
-    { id: "facts", label: "Facts", count: data?.facts.length ?? 0 },
-    { id: "rules", label: "Rules", count: data?.rules.length ?? 0 },
-    { id: "skills", label: "Skills", count: data?.skills.length ?? 0 },
-    { id: "episodes", label: "Episodes", count: data?.episodes.length ?? 0 },
-    { id: "org", label: "Org Runs", count: data?.org_runs.length ?? 0 },
-    { id: "proposals", label: "Proposals", count: data?.proposals.length ?? 0 },
+  async function handleResolveProposal(id: string, decision: "approved" | "rejected") {
+    setResolvingProposalId(id);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/proposals/${encodeURIComponent(id)}/resolve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(data.error || "Failed to resolve proposal");
+      setNotice({ ok: true, text: `Proposal ${id} marked ${decision}.` });
+      await onRefreshState();
+    } catch (err) {
+      setNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setResolvingProposalId(null);
+    }
+  }
+
+  async function handleToggleWatcher(id: string) {
+    setTogglingWatcherId(id);
+    try {
+      const res = await fetch(`/api/watchers/${encodeURIComponent(id)}/toggle`, { method: "POST" });
+      if (!res.ok) throw new Error("Failed to toggle watcher");
+      await onRefreshState();
+    } catch (err) {
+      setNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setTogglingWatcherId(null);
+    }
+  }
+
+  const cooldownEntries = Object.entries(state?.provider_cooldowns ?? {});
+  const pendingProposals = (state?.proposals ?? []).filter((p) => p.status === "pending");
+  const checkpoints = state?.checkpoints ?? [];
+  const watchers = state?.watchers ?? [];
+
+  const providerKeys = [
+    { name: "NVIDIA NIM", active: Boolean(state?.has_nvidia_key) },
+    { name: "Gemini", active: Boolean(state?.has_gemini_key) },
+    { name: "OpenRouter", active: Boolean(state?.has_openrouter_key) },
+    { name: "LiteLLM", active: Boolean(state?.has_litellm_key) },
+    { name: "Anthropic", active: Boolean(state?.has_anthropic_key) },
+    { name: "Telegram", active: Boolean(state?.has_telegram_token) },
   ];
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 overflow-x-auto">
-          {tabs.map((tab) => (
+    <div className="flex-1 overflow-y-auto font-sans">
+      <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 space-y-6">
+        {/* Header & Vault Counts */}
+        <div className="flex flex-wrap items-end justify-between gap-4 pb-5 border-b" style={{ borderColor: "var(--term-rule)" }}>
+          <div>
+            <h1 className="font-display text-2xl font-semibold tracking-tight" style={{ textWrap: "balance" }}>
+              Knowledge Vault &amp; Provider Failover
+            </h1>
+            <p className="mt-1 text-sm" style={{ color: "var(--term-muted)" }}>
+              Search hybrid FTS5 + vector memory, inspect persisted provider cooldowns, and restore portable snapshots.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-5 font-mono text-xs tabular-nums">
+            <span>Facts {state?.stats?.active_facts ?? 0}</span>
+            <span>Rules {state?.stats?.rules ?? 0}</span>
+            <span>Skills {state?.stats?.skills ?? 0}</span>
+            <span>Episodes {state?.stats?.episodes ?? 0}</span>
             <button
-              key={tab.id}
               type="button"
-              onClick={() => setSection(tab.id)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                section === tab.id
-                  ? "bg-white text-slate-900 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
+              disabled={backingUp}
+              onClick={() => void handleBackup()}
+              className="inline-flex items-center gap-1.5 border px-3.5 py-2 font-sans text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-45"
+              style={{
+                backgroundColor: "var(--term-surface)",
+                borderColor: "var(--term-rule)",
+                color: "var(--term-fg)",
+              }}
             >
-              {tab.label} ({tab.count})
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              {backingUp ? "Exporting..." : "Export Backup"}
             </button>
-          ))}
-        </div>
-
-        <div className="relative w-full sm:w-64">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter vault entries..."
-            className="w-full rounded-md border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
-          />
-        </div>
-      </div>
-
-      {errorMsg && (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
-          {errorMsg}
-        </div>
-      )}
-
-      <div className="rounded-lg border border-slate-200 bg-white">
-        {loading && !data ? (
-          <div className="p-8 text-center text-sm text-slate-500">Loading SQLite FTS5 vault...</div>
-        ) : !data ? (
-          <div className="p-8 text-center text-sm text-slate-500">No vault data available.</div>
-        ) : section === "facts" ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
-                <tr>
-                  <th className="px-5 py-2.5">Subject</th>
-                  <th className="px-4 py-2.5">Predicate</th>
-                  <th className="px-4 py-2.5">Object</th>
-                  <th className="px-5 py-2.5 text-right">Confidence</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200">
-                {data.facts
-                  .filter(
-                    (f) =>
-                      !q ||
-                      f.subject.toLowerCase().includes(q) ||
-                      f.predicate.toLowerCase().includes(q) ||
-                      f.object.toLowerCase().includes(q)
-                  )
-                  .map((f) => (
-                    <tr key={f.id} className="hover:bg-slate-50/70">
-                      <td className="px-5 py-3 font-mono text-xs text-slate-900 whitespace-nowrap">{f.subject}</td>
-                      <td className="px-4 py-3 font-mono text-xs text-slate-600 whitespace-nowrap">{f.predicate}</td>
-                      <td className="px-4 py-3 text-slate-700">{f.object}</td>
-                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-600">
-                        {f.confidence.toFixed(2)}
-                      </td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
           </div>
-        ) : section === "rules" ? (
-          <div className="divide-y divide-slate-200">
-            {data.rules
-              .filter((r) => !q || r.title.toLowerCase().includes(q) || r.content.toLowerCase().includes(q))
-              .map((r) => (
-                <div key={r.id} className="px-5 py-3.5">
-                  <div className="flex items-center justify-between gap-4">
-                    <p className="text-sm font-medium text-slate-900">{r.title}</p>
-                    <p className="font-mono text-xs text-slate-500 whitespace-nowrap">
-                      scope={r.scope} · v{r.version}
-                    </p>
-                  </div>
-                  <p className="mt-1 text-xs text-slate-600">{r.content}</p>
+        </div>
+
+        {notice && (
+          <div
+            className="border px-4 py-3 text-xs"
+            style={{
+              backgroundColor: "var(--term-surface)",
+              borderColor: notice.ok ? "var(--term-ok)" : "var(--term-err)",
+              color: notice.ok ? "var(--term-ok)" : "var(--term-err)",
+            }}
+          >
+            {notice.text}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+          {/* Left Column: Hybrid KB Search + Proposals */}
+          <div className="lg:col-span-7 space-y-6">
+            <section
+              className="border p-5 space-y-4"
+              style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-base font-semibold">Hybrid Knowledge Base</h2>
+                  <p className="text-xs" style={{ color: "var(--term-muted)" }}>
+                    SQLite WAL + FTS5 BM25 retrieval ready for vector RRF and Postgres/LanceDB scaling.
+                  </p>
                 </div>
-              ))}
-          </div>
-        ) : section === "skills" ? (
-          <div className="divide-y divide-slate-200">
-            {data.skills
-              .filter((s) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
-              .map((s) => (
-                <div key={s.id} className="px-5 py-3.5">
-                  <div className="flex items-center justify-between gap-4">
-                    <p className="font-mono text-xs font-semibold text-slate-900">{s.name}</p>
-                    <p className="font-mono text-xs tabular-nums text-slate-500">{s.usage_count} uses</p>
-                  </div>
-                  <p className="mt-1 text-xs text-slate-700">{s.description}</p>
-                  <p className="mt-1 font-mono text-xs text-slate-500">Assert: {s.verification_assertion}</p>
+                <span className="font-mono text-xs tabular-nums" style={{ color: "var(--term-muted)" }}>
+                  {state?.stats?.kb_chunks ?? 0} chunks
+                </span>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runKbSearch(kbQuery);
+                }}
+                className="flex items-center gap-2"
+              >
+                <div className="relative flex-1">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2"
+                    style={{ color: "var(--term-muted)" }}
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={kbQuery}
+                    onChange={(e) => setKbQuery(e.target.value)}
+                    placeholder="Query ingested digests, architecture docs, or facts..."
+                    aria-label="Search Knowledge Base"
+                    className="w-full border pl-9 pr-3 py-2 text-xs focus:outline-none"
+                    style={{
+                      backgroundColor: "var(--term-bg)",
+                      borderColor: "var(--term-rule)",
+                      color: "var(--term-fg)",
+                    }}
+                  />
                 </div>
-              ))}
-          </div>
-        ) : section === "episodes" ? (
-          data.episodes.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">No episodes logged yet.</div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
-                  <tr>
-                    <th className="px-5 py-2.5">Goal</th>
-                    <th className="px-4 py-2.5">Tier</th>
-                    <th className="px-4 py-2.5">Verified</th>
-                    <th className="px-5 py-2.5 text-right">Tokens</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {data.episodes
-                    .filter((ep) => !q || ep.goal.toLowerCase().includes(q) || ep.summary.toLowerCase().includes(q))
-                    .map((ep) => (
-                      <tr key={ep.id} className="hover:bg-slate-50/70">
-                        <td className="px-5 py-3 text-slate-900">{ep.goal}</td>
-                        <td className="px-4 py-3 font-mono text-xs text-slate-600 whitespace-nowrap">{ep.voc_tier}</td>
-                        <td className="px-4 py-3 font-mono text-xs whitespace-nowrap">
-                          <span className={ep.verified ? "text-emerald-700" : "text-red-700"}>
-                            {ep.verified ? "Verified" : "Unverified"}
-                          </span>
-                        </td>
-                        <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-600">
-                          {ep.tokens_used}
-                        </td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-          )
-        ) : section === "org" ? (
-          data.org_runs.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">
-              No Elastic Budgeted Org runs recorded yet.
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-200">
-              {data.org_runs.map((run) => (
-                <div key={run.id} className="px-5 py-4">
-                  <div className="flex items-center justify-between gap-4">
-                    <p className="text-sm font-medium text-slate-900">{run.goal}</p>
-                    <p className="font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
-                      {run.status} · {run.tokens_used}/{run.total_budget} tok
-                    </p>
-                  </div>
-                  <div className="mt-2 space-y-1.5">
-                    {run.tickets.map((t) => (
-                      <div key={t.id} className="flex items-center justify-between text-xs text-slate-600">
-                        <span>
-                          <span className="font-mono font-medium text-slate-800">[{t.role_name}]</span> {t.title}
+                <button
+                  type="submit"
+                  disabled={searchingKb}
+                  className="border px-4 py-2 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-45"
+                  style={{
+                    backgroundColor: "var(--term-bg)",
+                    borderColor: "var(--term-fg)",
+                    color: "var(--term-fg)",
+                  }}
+                >
+                  {searchingKb ? "Searching..." : "Search KB"}
+                </button>
+              </form>
+
+              {kbError ? (
+                <p className="text-xs" style={{ color: "var(--term-err)" }}>
+                  {kbError}
+                </p>
+              ) : kbResults.length === 0 ? (
+                <p className="py-4 text-xs" style={{ color: "var(--term-muted)" }}>
+                  No indexed chunks match yet. Parse a daily digest in Digest &amp; Runway to populate semantic chunks.
+                </p>
+              ) : (
+                <div className="divide-y" style={{ borderColor: "var(--term-rule)" }}>
+                  {kbResults.map((chunk) => (
+                    <div key={chunk.id} className="py-3 first:pt-1 last:pb-0 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium">{chunk.title}</span>
+                        <span className="font-mono text-[11px] tabular-nums" style={{ color: "var(--term-muted)" }}>
+                          {chunk.match_mode} · {chunk.score} · {chunk.source}
                         </span>
-                        <span className="font-mono tabular-nums text-slate-500">
-                          {t.status} · {t.tokens_used}/{t.token_budget}
+                      </div>
+                      <p className="text-xs leading-relaxed whitespace-pre-wrap" style={{ color: "var(--term-muted)" }}>
+                        {chunk.content}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Evolution Proposals */}
+            <section
+              className="border p-5 space-y-3"
+              style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+            >
+              <div className="flex items-center justify-between pb-2 border-b" style={{ borderColor: "var(--term-rule)" }}>
+                <h2 className="font-display text-base font-semibold">Pending Evolution Proposals</h2>
+                <span className="font-mono text-xs tabular-nums" style={{ color: "var(--term-muted)" }}>
+                  {pendingProposals.length} pending
+                </span>
+              </div>
+              {pendingProposals.length === 0 ? (
+                <p className="text-xs" style={{ color: "var(--term-muted)" }}>
+                  No pending self-evolution proposals awaiting human sign-off.
+                </p>
+              ) : (
+                <div className="divide-y" style={{ borderColor: "var(--term-rule)" }}>
+                  {pendingProposals.map((p) => (
+                    <div key={p.id} className="py-3 first:pt-1 last:pb-0 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs">
+                          <span className="font-medium">{p.title}</span>
+                          <span className="ml-2 font-mono" style={{ color: "var(--term-muted)" }}>
+                            {p.target_type} · {p.expected_delta}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={resolvingProposalId === p.id}
+                            onClick={() => void handleResolveProposal(p.id, "approved")}
+                            className="border px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-45"
+                            style={{ borderColor: "var(--term-ok)", color: "var(--term-ok)" }}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={resolvingProposalId === p.id}
+                            onClick={() => void handleResolveProposal(p.id, "rejected")}
+                            className="border px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-45"
+                            style={{ borderColor: "var(--term-err)", color: "var(--term-err)" }}
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-xs" style={{ color: "var(--term-muted)" }}>
+                        {p.rationale}
+                      </p>
+                      <p className="font-mono text-[11px]" style={{ color: "var(--term-fg)" }}>
+                        + {p.proposed_value}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Right Column: Provider Failover, Checkpoints, Watchers */}
+          <div className="lg:col-span-5 space-y-6">
+            <section
+              className="border p-5 space-y-4"
+              style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4" style={{ color: "var(--term-accent)" }} aria-hidden="true" />
+                  <h2 className="font-display text-base font-semibold">Provider Failover &amp; Cooldowns</h2>
+                </div>
+                <button
+                  type="button"
+                  disabled={clearingCooldowns || cooldownEntries.length === 0}
+                  onClick={() => void handleClearCooldowns()}
+                  className="inline-flex items-center gap-1 border px-2.5 py-1 text-xs whitespace-nowrap shrink-0 disabled:opacity-45"
+                  style={{
+                    backgroundColor: "var(--term-bg)",
+                    borderColor: "var(--term-rule)",
+                    color: "var(--term-fg)",
+                  }}
+                >
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                  Reset Cooldowns
+                </button>
+              </div>
+
+              <div className="space-y-1.5 text-xs">
+                <div>
+                  <span style={{ color: "var(--term-muted)" }}>Primary: </span>
+                  <span className="font-mono font-medium">
+                    {state?.provider || "nim"} / {state?.model || "auto"}
+                  </span>
+                </div>
+                <div>
+                  <span style={{ color: "var(--term-muted)" }}>Chain: </span>
+                  <span className="font-mono">
+                    {state?.fallback_chain?.length ? state.fallback_chain.join(" → ") : state?.provider || "nim"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 pt-2 border-t text-xs" style={{ borderColor: "var(--term-rule)" }}>
+                {providerKeys.map((pk) => (
+                  <div key={pk.name} className="flex items-center justify-between">
+                    <span>{pk.name}</span>
+                    <span
+                      className="font-mono text-[11px]"
+                      style={{ color: pk.active ? "var(--term-ok)" : "var(--term-muted)" }}
+                    >
+                      {pk.active ? "✓ ready" : "unset"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-2 border-t space-y-1.5" style={{ borderColor: "var(--term-rule)" }}>
+                <div className="text-xs font-medium">Active SQLite Cooldowns</div>
+                {cooldownEntries.length === 0 ? (
+                  <p className="text-xs" style={{ color: "var(--term-muted)" }}>
+                    All configured providers are healthy with zero active cooldowns.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {cooldownEntries.map(([prov, info]) => (
+                      <div key={prov} className="flex items-center justify-between gap-2 font-mono text-xs tabular-nums">
+                        <span style={{ color: "var(--term-warn)" }}>
+                          {prov} · {info.remaining_s}s left
+                        </span>
+                        <span className="truncate text-[11px]" style={{ color: "var(--term-muted)" }}>
+                          {info.reason}
                         </span>
                       </div>
                     ))}
                   </div>
-                </div>
-              ))}
-            </div>
-          )
-        ) : data.proposals.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500">No evolution proposals recorded.</div>
-        ) : (
-          <div className="divide-y divide-slate-200">
-            {data.proposals.map((p) => (
-              <div key={p.id} className="flex items-start justify-between gap-4 px-5 py-4">
-                <div>
-                  <p className="text-sm font-medium text-slate-900">{p.title}</p>
-                  <p className="mt-0.5 font-mono text-xs text-slate-500">
-                    {p.target_type} · {p.status} · {p.expected_delta}
-                  </p>
-                  <p className="mt-1.5 text-xs text-slate-700">{p.proposed_value}</p>
-                </div>
-                {p.status === "pending" && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={resolvingId === p.id}
-                      onClick={() => onResolveProposal(p.id, "approved")}
-                      className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                      <span>Approve</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={resolvingId === p.id}
-                      onClick={() => onResolveProposal(p.id, "rejected")}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                      <span>Reject</span>
-                    </button>
-                  </div>
                 )}
               </div>
-            ))}
+            </section>
+
+            {/* Checkpoints */}
+            <section
+              className="border p-5 space-y-3"
+              style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+            >
+              <div className="flex items-center justify-between pb-2 border-b" style={{ borderColor: "var(--term-rule)" }}>
+                <h2 className="font-display text-base font-semibold">Run Checkpoints</h2>
+                <span className="font-mono text-xs tabular-nums" style={{ color: "var(--term-muted)" }}>
+                  {checkpoints.length} saved
+                </span>
+              </div>
+              {checkpoints.length === 0 ? (
+                <p className="text-xs" style={{ color: "var(--term-muted)" }}>
+                  Automatic JSON snapshots are recorded before file-mutating turns and digest ticket runs.
+                </p>
+              ) : (
+                <div className="divide-y" style={{ borderColor: "var(--term-rule)" }}>
+                  {checkpoints.map((chk) => (
+                    <div key={chk.id} className="py-2.5 first:pt-1 last:pb-0 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium truncate">{chk.label}</div>
+                        <div className="font-mono text-[11px] tabular-nums truncate" style={{ color: "var(--term-muted)" }}>
+                          {formatShortTime(chk.created_at)}
+                          {chk.git_branch ? ` · ${chk.git_branch}` : ""}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(restoringPath)}
+                        onClick={() => void handleRestore(chk.snapshot_path)}
+                        className="inline-flex items-center gap-1 border px-2.5 py-1 text-xs whitespace-nowrap shrink-0 disabled:opacity-45"
+                        style={{
+                          backgroundColor: "var(--term-bg)",
+                          borderColor: "var(--term-rule)",
+                          color: "var(--term-fg)",
+                        }}
+                      >
+                        <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                        {restoringPath === chk.snapshot_path ? "Restoring..." : "Restore"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Watchers */}
+            <section
+              className="border p-5 space-y-3"
+              style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+            >
+              <div className="flex items-center justify-between pb-2 border-b" style={{ borderColor: "var(--term-rule)" }}>
+                <h2 className="font-display text-base font-semibold">Proactive Watchers</h2>
+                <span className="font-mono text-xs tabular-nums" style={{ color: "var(--term-muted)" }}>
+                  EVI ≥ {state?.evi_threshold ?? 0.68}
+                </span>
+              </div>
+              <div className="divide-y" style={{ borderColor: "var(--term-rule)" }}>
+                {watchers.map((w) => (
+                  <div key={w.id} className="py-2.5 first:pt-1 last:pb-0 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium truncate">{w.label}</div>
+                      <div className="font-mono text-[11px] truncate" style={{ color: "var(--term-muted)" }}>
+                        {w.kind} · {w.target}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={togglingWatcherId === w.id}
+                      onClick={() => void handleToggleWatcher(w.id)}
+                      className="border px-2.5 py-1 font-mono text-[11px] whitespace-nowrap shrink-0 disabled:opacity-45"
+                      style={{
+                        backgroundColor: "var(--term-bg)",
+                        borderColor: "var(--term-rule)",
+                        color: w.enabled ? "var(--term-ok)" : "var(--term-muted)",
+                      }}
+                    >
+                      {w.enabled ? "enabled" : "paused"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
           </div>
-        )}
+        </div>
       </div>
     </div>
   );

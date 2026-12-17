@@ -30,6 +30,13 @@ def _fetch_watcher_snapshot(watcher: dict[str, Any], workdir: Path) -> tuple[str
         err_snip = (res.get("stderr") or res.get("stdout") or "check failed").strip()[:260]
         return (f"LOCAL_FAIL:{stage}:{err_snip}", None, True)
 
+    if kind == "daily_checkin":
+        vault = NinaVault()
+        open_items = [t for t in vault.list_backlog() if t.get("status") in {"queued", "in_progress"}]
+        top = ", ".join(t["title"][:48] for t in open_items[:3]) or "no queued items"
+        digest = f"Open Runway items ({len(open_items)}): {top}. Reply with today's wins or run /digest to queue next."
+        return (digest[:280], None, False)
+
     if kind == "ai_topic" and target.strip():
         search_res = tool_web_search(target, max_results=3)
         items = search_res.get("results") or []

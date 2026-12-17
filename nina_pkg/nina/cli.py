@@ -24,7 +24,9 @@ from .config import (
     save_env_key,
 )
 from .daemon import run_daemon_loop, run_pulse_sweep
+from .gateway import SLASH_SPECS, dispatch_slash_command
 from .kernel import AgentTurnResult, NinaKernel
+from .presenter import format_status_footer, format_telegram_turn, format_tool_line, reasoning_excerpt
 from .providers import chat_completion, discover_models, resolve_model
 from .telegram_bridge import TelegramBotBridge
 from .tools import run_repo_checks
@@ -51,38 +53,18 @@ def _print_banner(mode_label: str, cfg: NinaConfig, vault: NinaVault) -> None:
         f"provider={cfg.provider} · model={resolved_model} · "
         f"facts={stats['active_facts']} · rules={stats['rules']} · /help"
     )
-    try:
-        from rich.console import Console
-        from rich.panel import Panel
-
-        Console().print(
-            Panel.fit(
-                f"[bold white]Nina[/bold white] [dim]· {mode_label}[/dim]\n[dim]{subtitle}[/dim]",
-                border_style="bright_black",
-            )
-        )
-        return
-    except ImportError:
-        pass
-
     print(f"\n{BOLD}Nina{RESET} {DIM}· {mode_label}{RESET}")
     print(f"{SLATE}{subtitle}{RESET}")
     print(f"{SLATE}{'─' * 68}{RESET}")
 
 
 def _render_turn(res: AgentTurnResult, is_first: bool = True) -> None:
-    sep = f"\n{SLATE}{'─' * 60}{RESET}" if not is_first else ""
-    print(sep)
-    parts = [
-        res.voc.tier,
-        f"VOC {res.voc.voc_score}",
-        res.model,
-        f"{len(res.tools)} tools",
-        f"{res.tokens_used} tok" if res.tokens_used else "tok n/a",
-        "Verified" if res.verified else "Unverified",
-        f"{res.duration_ms}ms",
-    ]
-    print(f"{SLATE}nina  {' · '.join(parts)}{RESET}")
+    if not is_first:
+        print()
+
+    for t in res.tools:
+        color = GREEN if t.get("ok") else RED
+        print(f"  {color}{format_tool_line(t)}{RESET}")
 
     if res.org_run and res.org_run.get("tickets"):
         for t in res.org_run["tickets"]:
@@ -90,6 +72,10 @@ def _render_turn(res: AgentTurnResult, is_first: bool = True) -> None:
                 f"{SLATE}  ├─ [{t.get('role_name')}] {t.get('title')} "
                 f"({t.get('status')}, {t.get('tokens_used', 0)}/{t.get('token_budget', 0)} tok){RESET}"
             )
+
+    excerpt = reasoning_excerpt(res.reasoning_content, max_chars=220)
+    if excerpt:
+        print(f"{DIM}{SLATE}  Thought: {excerpt}{RESET}")
 
     if res.rolled_back:
         print(f"{RED}  [rolled back] {', '.join(res.rolled_back)}{RESET}")
@@ -101,6 +87,11 @@ def _render_turn(res: AgentTurnResult, is_first: bool = True) -> None:
         Console().print(Markdown(res.content))
     except ImportError:
         print(f"\n{res.content}\n")
+
+    footer = format_status_footer(res, include_voc=True)
+    rule_len = max(6, 76 - len(footer))
+    color = SLATE if res.verified else RED
+    print(f"{color}{footer} {'─' * rule_len}{RESET}\n")
 
 
 def _prompt_pending_proposals(vault: NinaVault) -> None:
@@ -475,74 +466,18 @@ def build_telegram_handlers(cfg: NinaConfig, vault: NinaVault):
     def handle_msg(chat_id: int | str, _msg_id: int, text: str):
         vault.set_setting("telegram_owner_chat_id", str(chat_id))
         clean = text.strip()
-        cmd = clean.split()[0].lower() if clean.startswith("/") else ""
         session_id = f"tg:{chat_id}"
 
-        if cmd in {"/start", "/help"}:
-            help_text = (
-                "Nina Telegram Commands:\n"
-                "/status - provider, model, workdir, and vault stats\n"
-                "/doctor - run repo compile/tests and provider key check\n"
-                "/pulse - run proactive EVI watcher sweep\n"
-                "/sessions - list recent saved sessions\n"
-                "/evolve - review pending evolution proposals\n"
-                "/new or /clear - reset this Telegram chat session"
+        if clean.startswith("/"):
+            slash_res = dispatch_slash_command(
+                clean,
+                cfg=cfg,
+                vault=vault,
+                surface="telegram",
+                session_id=session_id,
             )
-            return help_text, "👍", None
-
-        if cmd == "/status":
-            st = vault.stats()
-            resolved = cfg.model or "auto"
-            body = (
-                f"Provider: {cfg.provider} ({resolved})\n"
-                f"Workdir: {cfg.resolved_workdir()}\n"
-                f"Vault: {st['active_facts']} facts, {st['rules']} rules, {st['skills']} skills, "
-                f"{st['watchers']} watchers, {st['pending_proposals']} pending proposals"
-            )
-            return body, "👍", None
-
-        if cmd == "/doctor":
-            pkg_root = Path(__file__).resolve().parent.parent
-            checks = run_repo_checks(pkg_root, include_tests=True)
-            has_key = bool(get_api_key_for_provider(cfg.provider))
-            ok = bool(checks.get("ok")) and has_key
-            body = (
-                f"Provider key ({cfg.provider}): {'ok' if has_key else 'missing'}\n"
-                f"Self-checks ({checks.get('stage')}): {'ok' if checks.get('ok') else 'failed'}"
-            )
-            return body, ("👍" if ok else "❌"), None
-
-        if cmd == "/pulse":
-            logs = run_pulse_sweep(cfg, vault, force=True, notify_telegram=False)
-            lines = [f"Checked {len(logs)} watcher(s):"]
-            for log in logs:
-                flag = "DISPATCHED" if log.get("dispatched") else "ok"
-                lines.append(f"- {log['watcher_label']}: EVI={log['evi_score']} ({flag}) - {log['summary'][:120]}")
-            return "\n".join(lines), "👍", None
-
-        if cmd == "/sessions":
-            sessions = vault.list_sessions(limit=6)
-            if not sessions:
-                return f"No saved sessions yet (active: {session_id}).", "👍", None
-            lines = [f"Sessions (active: {session_id}):"]
-            for s in sessions:
-                lines.append(f"- {s['session_id']}: {s['message_count']} msgs")
-            return "\n".join(lines), "👍", None
-
-        if cmd in {"/new", "/clear"}:
-            vault.clear_session(session_id)
-            return f"Session {session_id} cleared.", "👍", None
-
-        if cmd == "/evolve":
-            pending = vault.list_proposals(status="pending")
-            if not pending:
-                return "No pending evolution proposals.", "👍", None
-            p = pending[0]
-            kb = [[
-                {"text": "Approve", "callback_data": f"evolve:approved:{p['id']}"},
-                {"text": "Reject", "callback_data": f"evolve:rejected:{p['id']}"},
-            ]]
-            return f"Proposal: {p['title']}\nDelta: {p['expected_delta']}\n+ {p['proposed_value']}", "👍", kb
+            if slash_res.handled:
+                return slash_res.text, slash_res.emoji, slash_res.keyboard
 
         kernel = NinaKernel(cfg, vault=vault, session_id=session_id)
         res = kernel.run_turn(text, surface="telegram")
@@ -554,7 +489,7 @@ def build_telegram_handlers(cfg: NinaConfig, vault: NinaVault):
                 {"text": "Reject", "callback_data": f"evolve:rejected:{pid}"},
             ]]
         emoji = "🔥" if (res.verified and len(res.tools) >= 2) else ("👍" if res.verified else "❌")
-        return res.content, emoji, kb
+        return format_telegram_turn(res), emoji, kb
 
     def handle_cb(data: str) -> str:
         parts = data.split(":")
@@ -592,26 +527,9 @@ def _get_prompt_fn():
         from prompt_toolkit import PromptSession
         from prompt_toolkit.completion import WordCompleter
 
+        words = sorted({s["cmd"] for s in SLASH_SPECS} | {"/exit"})
         session = PromptSession(
-            completer=WordCompleter(
-                [
-                    "/help",
-                    "/sessions",
-                    "/new",
-                    "/resume",
-                    "/restart",
-                    "/vault",
-                    "/org",
-                    "/pulse",
-                    "/evolve",
-                    "/checks",
-                    "/doctor",
-                    "/model",
-                    "/clear",
-                    "/exit",
-                ],
-                ignore_case=True,
-            )
+            completer=WordCompleter(words, ignore_case=True)
         )
         return lambda: session.prompt("❯ ")
     except ImportError:
@@ -639,95 +557,39 @@ def run_repl(session_id: str = "cli_main") -> int:
             continue
         if line in {"/exit", "/quit", "exit", "quit"}:
             break
-        if line == "/help":
-            print(
-                "\nCommands:\n"
-                "  /sessions         List saved conversation sessions\n"
-                "  /new [name]       Start a fresh conversation session\n"
-                "  /resume <id>      Switch to an existing session\n"
-                "  /restart          Clear current session and reset kernel state\n"
-                "  /vault            Show active facts, rules, skills, and episodes\n"
-                "  /org              Show recent Elastic Budgeted Org runs & tickets\n"
-                "  /pulse            Run proactive EVI watcher sweep\n"
-                "  /evolve           Review and resolve pending evolution proposals\n"
-                "  /checks           Run compileall + pytest/unittest verification gate\n"
-                "  /doctor           Run provider, live chat, self-check, and GitHub diagnostics\n"
-                "  /model            Select live chat model from active BYOK provider\n"
-                "  /clear            Clear current CLI conversation session\n"
-                "  /exit             Quit (Ctrl+C interrupts an active turn without losing session)\n"
-            )
-            continue
-        if line == "/sessions":
-            sessions = vault.list_sessions()
-            if not sessions:
-                print(f"\n{SLATE}No saved sessions yet (active: {current_session}).{RESET}\n")
-            else:
-                print(f"\nSaved sessions (active: {current_session}):")
-                for s in sessions:
-                    mark = "*" if s["session_id"] == current_session else " "
-                    print(f"  {mark} {s['session_id']} ({s['message_count']} msgs, last={s['last_timestamp']})")
-                print()
-            continue
-        if line == "/new" or line.startswith("/new "):
-            arg = line[4:].strip()
-            current_session = arg or f"cli_{int(os.getpid())}_{len(vault.list_sessions()) + 1}"
-            kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
-            print(f"{GREEN}Switched to fresh session: {current_session}{RESET}")
-            continue
-        if line.startswith("/resume "):
-            target = line[8:].strip()
-            if target:
-                current_session = target
-                kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
-                recent = vault.get_recent_messages(current_session, limit=2)
-                print(f"{GREEN}Resumed session: {current_session} ({len(recent)} recent msg shown){RESET}")
-                for m in recent:
-                    print(f"  {SLATE}[{m['role']}] {m['content'][:120]}{RESET}")
-            continue
-        if line == "/restart":
-            vault.clear_session(current_session)
-            cfg = load_config()
-            kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
-            print(f"{GREEN}Session {current_session} restarted cleanly.{RESET}")
-            continue
         if line == "/doctor":
             cmd_doctor()
             continue
         if line == "/pulse":
             cmd_pulse(force=True)
             continue
-        if line == "/checks":
-            cmd_test(live=False)
-            continue
         if line == "/model":
             cmd_model()
             cfg = load_config()
             kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
             continue
-        if line == "/clear":
-            vault.clear_session(current_session)
-            print(f"{SLATE}Session history cleared.{RESET}")
-            continue
-        if line == "/vault":
-            st = vault.stats()
-            print(f"\nVault stats: {st}")
-            for f in vault.query_active("", limit=8):
-                print(f"  - {f['subject']} · {f['predicate']}: {f['object']}")
-            print()
-            continue
-        if line == "/org":
-            runs = vault.list_org_runs(limit=5)
-            if not runs:
-                print(f"\n{SLATE}No Elastic Org runs recorded yet.{RESET}\n")
-            for run in runs:
-                print(f"\nRun {run['id']}: {run['goal']} ({run['status']}, {run['tokens_used']}/{run['total_budget']} tok)")
-                for t in run.get("tickets", []):
-                    print(f"  ├─ [{t['role_name']}] {t['title']} ({t['status']}, {t['tokens_used']}/{t['token_budget']} tok)")
-            print()
-            continue
         if line == "/evolve":
             _prompt_pending_proposals(vault)
             continue
+
+        if line.startswith("/"):
+            slash_res = dispatch_slash_command(
+                line,
+                cfg=cfg,
+                vault=vault,
+                surface="cli",
+                session_id=current_session,
+            )
+            if slash_res.handled:
+                if slash_res.session_id and slash_res.session_id != current_session:
+                    current_session = slash_res.session_id
+                    kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
+                elif slash_res.cleared or line.startswith("/provider ") or line.startswith("/model "):
+                    cfg = load_config()
+                    kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
+                color = GREEN if slash_res.ok else RED
+                print(f"\n{color}{slash_res.text}{RESET}\n")
+                continue
 
         try:
             print(f"{AMBER}you  {RESET}{line}\n")
@@ -765,6 +627,17 @@ def main(argv: list[str] | None = None) -> int:
     merge_p.add_argument("branch", help="Feature branch name to merge (e.g. feature/nina-fix)")
     merge_p.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt")
     sub.add_parser("update", help="Sync Nina core via git or configured archive")
+    sub.add_parser("backup", help="Export vault snapshot to JSON for backup or Postgres migration")
+    restore_p = sub.add_parser("restore", help="Restore vault rows from a JSON snapshot file")
+    restore_p.add_argument("snapshot", help="Path to vault_snapshot_*.json")
+    digest_p = sub.add_parser("digest", help="Parse raw thoughts into backlog tickets or run next ticket end-to-end")
+    digest_sub = digest_p.add_subparsers(dest="digest_action", required=True)
+    dp_parse = digest_sub.add_parser("parse", help="Parse raw text or markdown file into Runway backlog tickets")
+    dp_parse.add_argument("source", help="File path (e.g. thoughts.md) or raw text string")
+    dp_parse.add_argument("--title", default="Daily Digest")
+    dp_parse.add_argument("--no-llm", action="store_true")
+    dp_run = digest_sub.add_parser("run", help="Work the next (or specified) backlog ticket to verified completion")
+    dp_run.add_argument("--id", default="", help="Optional specific backlog ticket ID")
     chat_p = sub.add_parser("chat", help="Launch interactive Nina CLI (TUI by default)")
     chat_p.add_argument("--repl", action="store_true", help="Launch the plain REPL instead of the TUI")
 
@@ -791,6 +664,34 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_approve_merge(args.branch, yes=bool(args.yes))
         if args.command == "update":
             return cmd_update()
+        if args.command == "backup":
+            snap = NinaVault().export_snapshot()
+            print(f"{GREEN}Vault snapshot saved:{RESET} {snap['path']}")
+            return 0
+        if args.command == "restore":
+            counts = NinaVault().import_snapshot(Path(args.snapshot).expanduser().resolve())
+            print(f"{GREEN}Vault snapshot restored:{RESET} {counts}")
+            return 0
+        if args.command == "digest":
+            from .digest import parse_daily_digest, run_digest_ticket
+
+            cfg = load_config()
+            vault = NinaVault()
+            if args.digest_action == "parse":
+                src_path = Path(args.source).expanduser()
+                raw = src_path.read_text(encoding="utf-8", errors="replace") if src_path.exists() and src_path.is_file() else args.source
+                res = parse_daily_digest(raw, vault, cfg=cfg, title=args.title, use_llm=not bool(args.no_llm))
+                print(f"{GREEN}Digest [{res['digest']['id']}] ({res['mode']}):{RESET} {res['digest']['summary']}")
+                for t in res["tickets"]:
+                    print(f"  - [{t['id']}] ({t['pillar']} · p{t['priority']}) {t['title']}")
+                return 0
+            out = run_digest_ticket(cfg, vault, ticket_id=args.id.strip() or None)
+            if not out.get("ok"):
+                print(f"{RED}Digest run blocked:{RESET} {out.get('error') or out.get('verification_note')}")
+                return 1
+            print(f"{GREEN}Verified [{out['ticket']['id']}]:{RESET} {out['ticket']['title']}")
+            print(out.get("content", ""))
+            return 0
 
         if args.command == "chat":
             cfg = load_config()

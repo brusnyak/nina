@@ -87,6 +87,32 @@ class TestVault(unittest.TestCase):
             vault.set_setting("telegram_owner_chat_id", "123456789")
             self.assertEqual(vault.get_setting("telegram_owner_chat_id"), "123456789")
 
+    def test_vault_protocol_backlog_and_snapshot_roundtrip(self) -> None:
+        from nina.vault import VaultStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v1 = NinaVault(root / "v1.db")
+            self.assertIsInstance(v1, VaultStore)
+
+            backlog = v1.list_backlog()
+            ids = {item["id"] for item in backlog}
+            self.assertIn("ticket_runway_litellm_proxy", ids)
+            self.assertIn("ticket_hybrid_vector_kb", ids)
+
+            v1.upsert_fact("lingonberry", "accent", "#A81C30")
+            v1.add_message(session_id="snap_s1", role="user", surface="terminal", content="snapshot test")
+            snap_path = root / "backup.json"
+            snap = v1.export_snapshot(snap_path)
+            self.assertTrue(snap_path.exists())
+            self.assertGreaterEqual(snap["counts"]["facts"], 2)
+
+            v2 = NinaVault(root / "v2.db")
+            restored = v2.import_snapshot(snap_path)
+            self.assertGreaterEqual(restored["messages"], 1)
+            msgs = v2.get_recent_messages("snap_s1")
+            self.assertEqual([m["content"] for m in msgs], ["snapshot test"])
+
 
 if __name__ == "__main__":
     unittest.main()

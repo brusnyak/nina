@@ -1,6 +1,7 @@
 import express from "express";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { createServer as createViteServer } from "vite";
@@ -10,8 +11,15 @@ const execFileAsync = promisify(execFile);
 const PORT = 3000;
 const ROOT_DIR = process.cwd();
 const NINA_PKG_DIR = path.resolve(ROOT_DIR, "nina_pkg");
-const ALLOWED_PROVIDERS = new Set(["", "nim", "gemini", "openrouter", "openai_compatible"]);
+const ALLOWED_PROVIDERS = new Set(["", "nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"]);
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,64}$/;
+
+function resolveBackupsDir(): string {
+  const ninaHome = process.env.NINA_HOME
+    ? path.resolve(process.env.NINA_HOME)
+    : path.join(os.homedir(), ".nina");
+  return path.resolve(ninaHome, "backups");
+}
 
 function redactSecrets(text: string): string {
   const keys = [
@@ -20,6 +28,8 @@ function redactSecrets(text: string): string {
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
+    "LITELLM_API_KEY",
+    "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "TELEGRAM_BOT_TOKEN",
     "GITHUB_TOKEN",
@@ -217,6 +227,221 @@ async function startServer() {
     try {
       const data = await runBridge(["toggle-watcher", "--id", id], 15_000);
       res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/backup", async (_req, res) => {
+    try {
+      const data = await runBridge(["backup"], 20_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/restore", async (req, res) => {
+    const rawSnapshot = typeof req.body?.snapshot === "string" ? req.body.snapshot.trim() : "";
+    if (!rawSnapshot) {
+      res.status(400).json({ error: "Snapshot filename or path is required." });
+      return;
+    }
+    const backupsDir = resolveBackupsDir();
+    const candidate = path.isAbsolute(rawSnapshot)
+      ? path.resolve(rawSnapshot)
+      : path.resolve(backupsDir, path.basename(rawSnapshot));
+    if (!candidate.startsWith(backupsDir + path.sep) || !candidate.endsWith(".json")) {
+      res.status(400).json({ error: "Snapshot path must reference a .json backup inside Nina's backups directory." });
+      return;
+    }
+    try {
+      const data = await runBridge(["restore", "--snapshot", candidate], 20_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/providers/cooldowns/clear", async (_req, res) => {
+    try {
+      const data = await runBridge(["clear-cooldowns"], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get("/api/backlog", async (_req, res) => {
+    try {
+      const data = await runBridge(["backlog"], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/backlog/:id", async (req, res) => {
+    const id = String(req.params.id || "").trim();
+    const status = typeof req.body?.status === "string" ? req.body.status.trim() : "";
+    const evidence = typeof req.body?.evidence === "string" ? req.body.evidence.trim().slice(0, 400) : "";
+    if (!SAFE_ID_RE.test(id)) {
+      res.status(400).json({ error: "Invalid backlog ticket identifier." });
+      return;
+    }
+    if (!["queued", "in_progress", "done", "blocked"].includes(status)) {
+      res.status(400).json({ error: "Status must be queued, in_progress, done, or blocked." });
+      return;
+    }
+    try {
+      const args = ["backlog-update", "--id", id, "--status", status];
+      if (evidence) args.push("--evidence", evidence);
+      const data = await runBridge(args, 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/digest/parse", async (req, res) => {
+    const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    const title = typeof req.body?.title === "string" && req.body.title.trim()
+      ? req.body.title.trim().slice(0, 140)
+      : "Daily Digest";
+    const noLlm = Boolean(req.body?.no_llm);
+    if (!text || text.length > 40000) {
+      res.status(400).json({ error: "Digest text must be between 1 and 40000 characters." });
+      return;
+    }
+    try {
+      const args = ["digest-parse", "--text", text, "--title", title];
+      if (noLlm) args.push("--no-llm");
+      const data = await runBridge(args, 60_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/digest/run", async (req, res) => {
+    const id = typeof req.body?.id === "string" ? req.body.id.trim() : "";
+    const provider = typeof req.body?.provider === "string" ? req.body.provider.trim() : "";
+    if (id && !SAFE_ID_RE.test(id)) {
+      res.status(400).json({ error: "Invalid ticket identifier." });
+      return;
+    }
+    if (!ALLOWED_PROVIDERS.has(provider)) {
+      res.status(400).json({ error: "Unsupported provider selection." });
+      return;
+    }
+    try {
+      const args = ["digest-run"];
+      if (id) args.push("--id", id);
+      if (provider) args.push("--provider", provider);
+      const data = await runBridge(args, 120_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get("/api/kb/search", async (req, res) => {
+    const q = typeof req.query?.q === "string" ? req.query.q.trim() : "";
+    const rawLimit = Number(req.query?.limit ?? 8);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(20, Math.round(rawLimit))) : 8;
+    try {
+      const data = await runBridge(["kb-search", "--query", q, "--limit", String(limit)], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get("/api/models", async (req, res) => {
+    const provider = typeof req.query?.provider === "string" ? req.query.provider.trim() : "";
+    if (!ALLOWED_PROVIDERS.has(provider)) {
+      res.status(400).json({ error: "Unsupported provider selection." });
+      return;
+    }
+    try {
+      const args = provider ? ["models", "--provider", provider] : ["models"];
+      const data = await runBridge(args, 20_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/slash", async (req, res) => {
+    const command = typeof req.body?.command === "string" ? req.body.command.trim() : "";
+    const provider = typeof req.body?.provider === "string" ? req.body.provider.trim() : "";
+    const session = typeof req.body?.session === "string" ? req.body.session.trim() : "studio_main";
+    if (!command.startsWith("/") || command.length > 2000) {
+      res.status(400).json({ error: "Slash command must start with '/' and be under 2000 characters." });
+      return;
+    }
+    if (!ALLOWED_PROVIDERS.has(provider)) {
+      res.status(400).json({ error: "Unsupported provider selection." });
+      return;
+    }
+    if (!SAFE_ID_RE.test(session)) {
+      res.status(400).json({ error: "Invalid session identifier." });
+      return;
+    }
+    try {
+      const args = ["slash", "--command", command, "--surface", "terminal", "--session", session];
+      if (provider) args.push("--provider", provider);
+      const data = await runBridge(args, 60_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/api/webhook/:channel", async (req, res) => {
+    const channel = String(req.params.channel || "").trim().toLowerCase();
+    const allowedChannels = new Set(["telegram", "viber", "whatsapp", "sms", "web", "webhook", "slack", "discord"]);
+    if (!allowedChannels.has(channel)) {
+      res.status(400).json({ error: "Unsupported channel surface." });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    let rawPeer = "default";
+    let text = "";
+
+    if (channel === "viber") {
+      const sender = (body.sender && typeof body.sender === "object" ? body.sender : {}) as Record<string, unknown>;
+      const msg = (body.message && typeof body.message === "object" ? body.message : {}) as Record<string, unknown>;
+      rawPeer = String(sender.id ?? body.user_id ?? body.peer_id ?? "default").trim();
+      text = String(msg.text ?? body.text ?? "").trim();
+    } else if (channel === "whatsapp" || channel === "sms") {
+      rawPeer = String(body.From ?? body.from ?? body.peer_id ?? "default").trim();
+      text = String(body.Body ?? body.body ?? body.text ?? "").trim();
+    } else {
+      rawPeer = String(body.peer_id ?? body.user_id ?? "default").trim();
+      text = String(body.text ?? "").trim();
+    }
+
+    const safePeer = rawPeer.replace(/[^a-zA-Z0-9_.+:-]/g, "").slice(0, 48) || "default";
+    const provider = typeof body.provider === "string" ? body.provider.trim() : "";
+    if (!text || text.length > 8000) {
+      res.status(400).json({ error: "Message text must be between 1 and 8000 characters." });
+      return;
+    }
+    if (!ALLOWED_PROVIDERS.has(provider)) {
+      res.status(400).json({ error: "Unsupported provider selection." });
+      return;
+    }
+    const session = `${channel}:${safePeer}`.slice(0, 64);
+    try {
+      const isSlash = text.startsWith("/");
+      const args = isSlash
+        ? ["slash", "--command", text, "--surface", channel, "--session", session]
+        : ["turn", "--prompt", text, "--surface", channel, "--session", session];
+      if (provider) args.push("--provider", provider);
+      const data = await runBridge(args, 120_000);
+      res.json({ channel, session, ...(typeof data === "object" && data ? data : {}) });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

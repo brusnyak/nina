@@ -1,3 +1,7 @@
+export type ThemeMode = "system" | "light" | "dark";
+export type TerminalSkin = "lingonberry" | "warm" | "mono";
+export type WorkspaceTab = "terminal" | "runway" | "vault";
+
 export interface VaultStats {
   active_facts: number;
   rules: number;
@@ -5,6 +9,8 @@ export interface VaultStats {
   episodes: number;
   pending_proposals: number;
   watchers: number;
+  kb_chunks?: number;
+  open_backlog?: number;
 }
 
 export interface WatcherItem {
@@ -52,6 +58,86 @@ export interface SessionSummary {
   last_timestamp: string;
 }
 
+export interface BacklogItem {
+  id: string;
+  title: string;
+  category: string;
+  rationale: string;
+  status: string;
+  priority?: number;
+  pillar?: string;
+  acceptance_criteria?: string;
+  source_digest_id?: string | null;
+  branch_name?: string | null;
+  verification_evidence?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface DigestItem {
+  id: string;
+  title: string;
+  summary: string;
+  items_count: number;
+  created_at: string;
+}
+
+export interface CheckpointItem {
+  id: string;
+  label: string;
+  snapshot_path: string;
+  git_branch?: string;
+  git_head?: string;
+  created_at: string;
+}
+
+export interface KbChunkItem {
+  id: string;
+  doc_id: string;
+  source: string;
+  title: string;
+  content: string;
+  created_at: string;
+  score: number;
+  match_mode: string;
+}
+
+export interface DigestParseResponse {
+  ok: boolean;
+  mode: string;
+  digest: DigestItem;
+  kb: { doc_id: string; chunks_added: number };
+  tickets: BacklogItem[];
+}
+
+export interface DigestRunResponse {
+  ok: boolean;
+  error?: string;
+  ticket_id?: string;
+  ticket?: BacklogItem;
+  content?: string;
+  verified?: boolean;
+  verification_note?: string;
+  rolled_back?: string[];
+  model?: string;
+  provider_used?: string;
+  tokens_used?: number;
+  duration_ms?: number;
+}
+
+export interface ProviderCooldownInfo {
+  remaining_s: number;
+  reason: string;
+  model?: string;
+  consecutive_failures?: number;
+}
+
+export interface SlashCommandMeta {
+  cmd: string;
+  usage: string;
+  description: string;
+}
+
 export interface NinaStateResponse {
   provider: string;
   model: string;
@@ -60,12 +146,20 @@ export interface NinaStateResponse {
   has_nvidia_key: boolean;
   has_gemini_key: boolean;
   has_openrouter_key: boolean;
+  has_litellm_key?: boolean;
+  has_anthropic_key?: boolean;
   has_telegram_token: boolean;
+  fallback_chain?: string[];
+  provider_cooldowns?: Record<string, ProviderCooldownInfo>;
+  slash_commands?: SlashCommandMeta[];
   stats: VaultStats;
   watchers: WatcherItem[];
   evi_logs: EviLogItem[];
   proposals: ProposalItem[];
   sessions: SessionSummary[];
+  backlog?: BacklogItem[];
+  digests?: DigestItem[];
+  checkpoints?: CheckpointItem[];
 }
 
 export interface TelegramStatusResponse {
@@ -104,7 +198,10 @@ export interface OrgTicketItem {
 
 export interface TurnResponse {
   content: string;
+  reasoning_content?: string;
   model: string;
+  provider_used?: string;
+  fallback_from?: string;
   verified: boolean;
   verification_note: string;
   rolled_back: string[];
@@ -120,6 +217,11 @@ export interface TurnResponse {
   } | null;
   tokens_used: number;
   duration_ms: number;
+  duration_human?: string;
+  clock?: string;
+  status_footer?: string;
+  reasoning_excerpt?: string;
+  tool_lines?: string[];
   tools: ToolTraceItem[];
   voc: {
     tier: string;
@@ -133,6 +235,16 @@ export interface TurnResponse {
     matched_skill_name: string | null;
     rationale: string;
   };
+}
+
+export interface SlashResponse {
+  handled: boolean;
+  ok: boolean;
+  title: string;
+  text: string;
+  session_id: string;
+  cleared?: boolean;
+  data?: Record<string, unknown>;
 }
 
 export interface DoctorResponse {
@@ -154,23 +266,18 @@ export interface DoctorResponse {
   vault_stats: VaultStats;
 }
 
-export interface TestResponse {
+export interface BackupResponse {
+  ok: boolean;
+  path: string;
+  exported_at: string;
+  counts: Record<string, number>;
+}
+
+export interface ModelsResponse {
+  ok: boolean;
   provider: string;
-  checks: {
-    ok: boolean;
-    stage: string;
-    stdout?: string;
-    stderr?: string;
-    returncode?: number;
-  };
-  live?: {
-    model: string;
-    content: string;
-    tools: ToolTraceItem[];
-    verified: boolean;
-    tokens_used: number;
-    duration_ms: number;
-  };
+  models: string[];
+  error?: string;
 }
 
 export interface VaultDetailsResponse {
@@ -225,4 +332,5 @@ export interface VaultDetailsResponse {
     tickets: OrgTicketItem[];
   }>;
   proposals: ProposalItem[];
+  backlog?: BacklogItem[];
 }

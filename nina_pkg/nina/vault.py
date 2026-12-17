@@ -8,9 +8,26 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from .config import ensure_nina_home, get_nina_home
+
+
+@runtime_checkable
+class VaultStore(Protocol):
+    """Backend-agnostic persistence contract (SQLite WAL locally, PostgreSQL for multi-host scale)."""
+
+    def upsert_fact(
+        self, subject: str, predicate: str, obj: str, confidence: float = 0.9, source_surface: str = "cli"
+    ) -> dict[str, Any]: ...
+    def query_active(self, query: str, limit: int = 8, include_history: bool = False) -> list[dict[str, Any]]: ...
+    def get_active_rules(self, surface: str | None = None) -> list[dict[str, Any]]: ...
+    def add_message(
+        self, *, session_id: str, role: str, surface: str, content: str, tools: list[dict[str, Any]] | None = None
+    ) -> str: ...
+    def get_recent_messages(self, session_id: str, limit: int = 12) -> list[dict[str, Any]]: ...
+    def list_sessions(self, limit: int = 12) -> list[dict[str, Any]]: ...
+    def stats(self) -> dict[str, int]: ...
 
 
 def _now_iso() -> str:
@@ -205,12 +222,100 @@ class NinaVault:
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS backlog_tickets (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    rationale TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    priority INTEGER NOT NULL DEFAULT 2,
+                    pillar TEXT NOT NULL DEFAULT 'harness',
+                    acceptance_criteria TEXT NOT NULL DEFAULT '',
+                    source_digest_id TEXT,
+                    branch_name TEXT,
+                    verification_evidence TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS digests (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    items_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS provider_cooldowns (
+                    provider TEXT PRIMARY KEY,
+                    model TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL,
+                    cooldown_until REAL NOT NULL,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS kb_chunks (
+                    id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    embedding_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
+                    title, source, content,
+                    content=kb_chunks, content_rowid=rowid
+                );
+
+                CREATE TRIGGER IF NOT EXISTS kb_chunks_ai AFTER INSERT ON kb_chunks BEGIN
+                    INSERT INTO kb_chunks_fts(rowid, title, source, content)
+                    VALUES (new.rowid, new.title, new.source, new.content);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS kb_chunks_ad AFTER DELETE ON kb_chunks BEGIN
+                    INSERT INTO kb_chunks_fts(kb_chunks_fts, rowid, title, source, content)
+                    VALUES ('delete', old.rowid, old.title, old.source, old.content);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS kb_chunks_au AFTER UPDATE ON kb_chunks BEGIN
+                    INSERT INTO kb_chunks_fts(kb_chunks_fts, rowid, title, source, content)
+                    VALUES ('delete', old.rowid, old.title, old.source, old.content);
+                    INSERT INTO kb_chunks_fts(rowid, title, source, content)
+                    VALUES (new.rowid, new.title, new.source, new.content);
+                END;
+
+                CREATE TABLE IF NOT EXISTS run_checkpoints (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    snapshot_path TEXT NOT NULL,
+                    git_branch TEXT NOT NULL DEFAULT '',
+                    git_head TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # Migrate older org_tickets schemas lacking reviewer_verdict
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(org_tickets)").fetchall()}
             if "reviewer_verdict" not in cols:
                 conn.execute("ALTER TABLE org_tickets ADD COLUMN reviewer_verdict TEXT")
+            # Migrate older backlog_tickets schemas lacking runway fields
+            bcols = {row["name"] for row in conn.execute("PRAGMA table_info(backlog_tickets)").fetchall()}
+            for col_name, col_def in (
+                ("priority", "INTEGER NOT NULL DEFAULT 2"),
+                ("pillar", "TEXT NOT NULL DEFAULT 'harness'"),
+                ("acceptance_criteria", "TEXT NOT NULL DEFAULT ''"),
+                ("source_digest_id", "TEXT"),
+                ("branch_name", "TEXT"),
+                ("verification_evidence", "TEXT"),
+                ("updated_at", "TEXT"),
+            ):
+                if col_name not in bcols:
+                    conn.execute(f"ALTER TABLE backlog_tickets ADD COLUMN {col_name} {col_def}")
             conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -321,6 +426,7 @@ class NinaVault:
             if watcher_count == 0:
                 default_watchers = [
                     ("watch_local_checks", "Nina Self-Checks", "local_checks", "nina_pkg"),
+                    ("watch_daily_checkin", "Evening Digest & Runway Check-In", "daily_checkin", "pillars:harness,research,personal"),
                     ("watch_hermes", "NousResearch/hermes-agent", "github_repo", "NousResearch/hermes-agent"),
                     ("watch_claude_code", "anthropics/claude-code", "github_repo", "anthropics/claude-code"),
                 ]
@@ -328,6 +434,56 @@ class NinaVault:
                     conn.execute(
                         "INSERT INTO watchers (id, label, kind, target, enabled) VALUES (?, ?, ?, ?, 1)",
                         (wid, label, kind, target),
+                    )
+
+            backlog_count = conn.execute("SELECT COUNT(*) AS cnt FROM backlog_tickets").fetchone()["cnt"]
+            if backlog_count == 0:
+                default_backlog = [
+                    (
+                        "ticket_runway_litellm_proxy",
+                        "Benchmark LiteLLM / Bifrost / Claude Code Router failover",
+                        "routing",
+                        "harness",
+                        1,
+                        "Compare latency and 429 rollover across NIM, Gemini, OpenRouter, and Claude Code Router.",
+                        "Document benchmark matrix and verify automatic fallback on simulated 429.",
+                    ),
+                    (
+                        "ticket_hybrid_vector_kb",
+                        "Scale Knowledge Base with sqlite-vec / LanceDB adapter",
+                        "memory",
+                        "memory",
+                        2,
+                        "Add embedding sync and evaluate LanceDB once kb_chunks grows past 50k entries.",
+                        "Hybrid RRF search returns relevant chunks with latency < 50ms.",
+                    ),
+                    (
+                        "ticket_channel_adapters",
+                        "Wire live Viber, WhatsApp, and Twilio SMS webhook verifiers",
+                        "integration",
+                        "channels",
+                        2,
+                        "Extend ChannelEnvelope adapters with signature validation for mobile messaging apps.",
+                        "Inbound webhook payloads normalize to ChannelEnvelope and return verified responses.",
+                    ),
+                    (
+                        "ticket_mcp_ecosystem",
+                        "Configure curated MCP stdio presets (GitHub, Calendar, Local Tools)",
+                        "integration",
+                        "ecosystem",
+                        3,
+                        "Provide ready-to-enable MCP templates via external_call instead of bespoke scrapers.",
+                        "nina doctor / external_call list validates configured MCP targets.",
+                    ),
+                ]
+                for tid, title, cat, pillar, prio, rationale, criteria in default_backlog:
+                    conn.execute(
+                        """
+                        INSERT INTO backlog_tickets
+                        (id, title, category, rationale, status, priority, pillar, acceptance_criteria, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                        """,
+                        (tid, title, cat, rationale, prio, pillar, criteria, now, now),
                     )
             conn.commit()
 
@@ -905,6 +1061,398 @@ class NinaVault:
             rows = conn.execute("SELECT * FROM evi_logs ORDER BY timestamp DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
+    def list_backlog(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM backlog_tickets WHERE status = ? ORDER BY priority ASC, created_at DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM backlog_tickets ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'queued' THEN 1 WHEN 'blocked' THEN 2 ELSE 3 END, priority ASC, created_at DESC"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_backlog_ticket(
+        self,
+        *,
+        title: str,
+        category: str = "task",
+        rationale: str = "",
+        priority: int = 2,
+        pillar: str = "harness",
+        acceptance_criteria: str = "",
+        source_digest_id: str | None = None,
+        status: str = "queued",
+    ) -> dict[str, Any]:
+        clean_title = title.strip()[:140]
+        now = _now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM backlog_tickets WHERE lower(title) = lower(?) AND status != 'done' LIMIT 1",
+                (clean_title,),
+            ).fetchone()
+            if existing:
+                return dict(existing)
+            tid = _uid("tkt")
+            conn.execute(
+                """
+                INSERT INTO backlog_tickets
+                (id, title, category, rationale, status, priority, pillar, acceptance_criteria, source_digest_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    clean_title,
+                    category.strip()[:40] or "task",
+                    rationale.strip()[:500],
+                    status,
+                    max(1, min(5, int(priority))),
+                    pillar.strip()[:40] or "harness",
+                    acceptance_criteria.strip()[:400],
+                    source_digest_id,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM backlog_tickets WHERE id = ?", (tid,)).fetchone()
+        return dict(row)
+
+    def update_backlog_ticket(
+        self,
+        ticket_id: str,
+        *,
+        status: str | None = None,
+        verification_evidence: str | None = None,
+        branch_name: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM backlog_tickets WHERE id = ?", (ticket_id,)).fetchone()
+            if not row:
+                return None
+            new_status = status if status is not None else row["status"]
+            new_ev = verification_evidence if verification_evidence is not None else row["verification_evidence"]
+            new_br = branch_name if branch_name is not None else row["branch_name"]
+            conn.execute(
+                """
+                UPDATE backlog_tickets
+                SET status = ?, verification_evidence = ?, branch_name = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_status, new_ev, new_br, now, ticket_id),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM backlog_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        return dict(updated)
+
+    def get_next_backlog_ticket(self, pillar: str | None = None) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            if pillar:
+                row = conn.execute(
+                    "SELECT * FROM backlog_tickets WHERE status IN ('queued', 'in_progress') AND lower(pillar) = lower(?) ORDER BY priority ASC, created_at ASC LIMIT 1",
+                    (pillar,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM backlog_tickets WHERE status IN ('queued', 'in_progress') ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END, priority ASC, created_at ASC LIMIT 1"
+                ).fetchone()
+        return dict(row) if row else None
+
+    def create_digest(self, title: str, raw_text: str, summary: str, items_count: int) -> dict[str, Any]:
+        did = _uid("dig")
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO digests (id, title, raw_text, summary, items_count, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (did, title.strip()[:140], raw_text[:40000], summary.strip()[:1200], int(items_count), now),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM digests WHERE id = ?", (did,)).fetchone()
+        return dict(row)
+
+    def list_digests(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, title, summary, items_count, created_at FROM digests ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_provider_cooldown(self, provider: str, reason: str, seconds: float = 60.0, model: str = "") -> None:
+        import time
+
+        now_epoch = time.time()
+        until = now_epoch + max(1.0, float(seconds))
+        now_iso = _now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT consecutive_failures FROM provider_cooldowns WHERE provider = ?",
+                (provider,),
+            ).fetchone()
+            failures = int(existing["consecutive_failures"]) + 1 if existing else 1
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO provider_cooldowns
+                (provider, model, reason, cooldown_until, consecutive_failures, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (provider.strip(), model.strip(), reason[:200], until, failures, now_iso),
+            )
+            conn.commit()
+
+    def get_active_cooldowns(self) -> dict[str, dict[str, Any]]:
+        import time
+
+        now_epoch = time.time()
+        active: dict[str, dict[str, Any]] = {}
+        with self._connect() as conn:
+            conn.execute("DELETE FROM provider_cooldowns WHERE cooldown_until <= ?", (now_epoch,))
+            rows = conn.execute("SELECT * FROM provider_cooldowns").fetchall()
+            conn.commit()
+        for row in rows:
+            active[row["provider"]] = {
+                "remaining_s": round(max(0.0, float(row["cooldown_until"]) - now_epoch), 1),
+                "reason": row["reason"],
+                "model": row["model"],
+                "consecutive_failures": row["consecutive_failures"],
+            }
+        return active
+
+    def clear_provider_cooldown(self, provider: str | None = None) -> None:
+        with self._connect() as conn:
+            if provider:
+                conn.execute("DELETE FROM provider_cooldowns WHERE provider = ?", (provider.strip(),))
+            else:
+                conn.execute("DELETE FROM provider_cooldowns")
+            conn.commit()
+
+    def ingest_document(
+        self,
+        *,
+        source: str,
+        title: str,
+        text: str,
+        chunk_size: int = 900,
+        overlap: int = 120,
+        embed_fn: Any = None,
+    ) -> dict[str, Any]:
+        doc_id = _uid("doc")
+        clean = (text or "").strip()
+        if not clean:
+            return {"doc_id": doc_id, "chunks_added": 0}
+        step = max(200, chunk_size - overlap)
+        slices: list[str] = []
+        pos = 0
+        while pos < len(clean):
+            part = clean[pos : pos + chunk_size].strip()
+            if part:
+                slices.append(part)
+            pos += step
+        now = _now_iso()
+        added = 0
+        with self._connect() as conn:
+            for idx, chunk in enumerate(slices[:80]):
+                emb_json = None
+                if callable(embed_fn):
+                    try:
+                        vec = embed_fn(chunk)
+                        if isinstance(vec, list) and vec:
+                            emb_json = json.dumps(vec)
+                    except Exception:
+                        emb_json = None
+                conn.execute(
+                    """
+                    INSERT INTO kb_chunks (id, doc_id, source, title, content, embedding_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (f"{doc_id}_{idx}", doc_id, source[:160], title[:160], chunk, emb_json, now),
+                )
+                added += 1
+            conn.commit()
+        return {"doc_id": doc_id, "chunks_added": added}
+
+    def search_kb(
+        self,
+        query: str,
+        *,
+        limit: int = 6,
+        query_embedding: list[float] | None = None,
+    ) -> list[dict[str, Any]]:
+        fts_expr = sanitize_fts_query(query)
+        fts_ranks: dict[str, int] = {}
+        chunks_by_id: dict[str, dict[str, Any]] = {}
+
+        with self._connect() as conn:
+            if fts_expr:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT k.id, k.doc_id, k.source, k.title, k.content, k.embedding_json, k.created_at,
+                               bm25(kb_chunks_fts) AS bm25_rank
+                        FROM kb_chunks_fts
+                        JOIN kb_chunks k ON kb_chunks_fts.rowid = k.rowid
+                        WHERE kb_chunks_fts MATCH ?
+                        ORDER BY bm25_rank LIMIT ?
+                        """,
+                        (fts_expr, max(10, limit * 3)),
+                    ).fetchall()
+                    for idx, r in enumerate(rows):
+                        item = dict(r)
+                        fts_ranks[item["id"]] = idx + 1
+                        chunks_by_id[item["id"]] = item
+                except sqlite3.OperationalError:
+                    pass
+
+            vec_ranks: dict[str, int] = {}
+            if query_embedding:
+                q_norm = math.sqrt(sum(x * x for x in query_embedding)) or 1.0
+                vec_rows = conn.execute(
+                    "SELECT id, doc_id, source, title, content, embedding_json, created_at FROM kb_chunks WHERE embedding_json IS NOT NULL ORDER BY created_at DESC LIMIT 400"
+                ).fetchall()
+                sims: list[tuple[float, dict[str, Any]]] = []
+                for r in vec_rows:
+                    try:
+                        vec = json.loads(r["embedding_json"])
+                        if len(vec) != len(query_embedding):
+                            continue
+                        v_norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+                        dot = sum(a * b for a, b in zip(query_embedding, vec))
+                        sim = dot / (q_norm * v_norm)
+                        item = dict(r)
+                        sims.append((sim, item))
+                        chunks_by_id.setdefault(item["id"], item)
+                    except Exception:
+                        continue
+                sims.sort(key=lambda pair: pair[0], reverse=True)
+                for idx, (_, item) in enumerate(sims[: max(10, limit * 3)]):
+                    vec_ranks[item["id"]] = idx + 1
+
+            if not chunks_by_id and not query.strip():
+                rows = conn.execute(
+                    "SELECT id, doc_id, source, title, content, created_at FROM kb_chunks ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [{**dict(r), "score": 1.0, "match_mode": "recent"} for r in rows]
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        mode = "hybrid_rrf" if (fts_ranks and vec_ranks) else ("vector" if vec_ranks else "fts5_bm25")
+        for cid, item in chunks_by_id.items():
+            rrf = 0.0
+            if cid in fts_ranks:
+                rrf += 1.0 / (60.0 + fts_ranks[cid])
+            if cid in vec_ranks:
+                rrf += 1.0 / (60.0 + vec_ranks[cid])
+            clean_item = {
+                "id": item["id"],
+                "doc_id": item["doc_id"],
+                "source": item["source"],
+                "title": item["title"],
+                "content": item["content"],
+                "created_at": item["created_at"],
+                "score": round(rrf, 5),
+                "match_mode": mode,
+            }
+            scored.append((rrf, clean_item))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in scored[:limit]]
+
+    def record_checkpoint(
+        self,
+        label: str,
+        snapshot_path: str,
+        git_branch: str = "",
+        git_head: str = "",
+    ) -> dict[str, Any]:
+        cid = _uid("chk")
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO run_checkpoints (id, label, snapshot_path, git_branch, git_head, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (cid, label[:120], snapshot_path, git_branch[:80], git_head[:64], now),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM run_checkpoints WHERE id = ?", (cid,)).fetchone()
+        return dict(row)
+
+    def list_checkpoints(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM run_checkpoints ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def export_snapshot(self, output_path: Path | None = None) -> dict[str, Any]:
+        """Export full vault state to a portable JSON snapshot (backup & Postgres migration seed)."""
+        tables = (
+            "facts",
+            "rules",
+            "skills",
+            "episodes",
+            "proposals",
+            "messages",
+            "org_runs",
+            "org_tickets",
+            "watchers",
+            "evi_logs",
+            "settings",
+            "backlog_tickets",
+            "digests",
+            "kb_chunks",
+            "run_checkpoints",
+            "provider_cooldowns",
+        )
+        payload: dict[str, Any] = {"exported_at": _now_iso(), "schema_version": 2, "tables": {}}
+        with self._connect() as conn:
+            for tbl in tables:
+                rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+                payload["tables"][tbl] = [dict(r) for r in rows]
+        if output_path is None:
+            backup_dir = self.db_path.parent / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            output_path = backup_dir / f"vault_snapshot_{stamp}.json"
+        else:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        counts = {k: len(v) for k, v in payload["tables"].items()}
+        return {"path": str(output_path), "exported_at": payload["exported_at"], "counts": counts}
+
+    def import_snapshot(self, input_path: Path) -> dict[str, int]:
+        """Restore vault rows from a JSON snapshot without losing schema integrity."""
+        data = json.loads(input_path.read_text(encoding="utf-8"))
+        tables = data.get("tables") or {}
+        restored: dict[str, int] = {}
+        allowed_tables = {
+            "facts", "rules", "skills", "episodes", "proposals",
+            "messages", "org_runs", "org_tickets", "watchers",
+            "evi_logs", "settings", "backlog_tickets",
+            "digests", "kb_chunks", "run_checkpoints", "provider_cooldowns",
+        }
+        with self._connect() as conn:
+            for tbl, rows in tables.items():
+                if not isinstance(rows, list) or not rows:
+                    continue
+                if tbl not in allowed_tables:
+                    continue
+                valid_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                cols = [c for c in rows[0].keys() if c in valid_cols]
+                if not cols:
+                    continue
+                placeholders = ", ".join("?" for _ in cols)
+                col_list = ", ".join(cols)
+                for row in rows:
+                    conn.execute(
+                        f"INSERT OR IGNORE INTO {tbl} ({col_list}) VALUES ({placeholders})",
+                        tuple(row.get(c) for c in cols),
+                    )
+                restored[tbl] = len(rows)
+            conn.commit()
+        return restored
+
     def stats(self) -> dict[str, int]:
         with self._connect() as conn:
             return {
@@ -914,4 +1462,6 @@ class NinaVault:
                 "episodes": conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0],
                 "pending_proposals": conn.execute("SELECT COUNT(*) FROM proposals WHERE status = 'pending'").fetchone()[0],
                 "watchers": conn.execute("SELECT COUNT(*) FROM watchers WHERE enabled = 1").fetchone()[0],
+                "kb_chunks": conn.execute("SELECT COUNT(*) FROM kb_chunks").fetchone()[0],
+                "open_backlog": conn.execute("SELECT COUNT(*) FROM backlog_tickets WHERE status != 'done'").fetchone()[0],
             }

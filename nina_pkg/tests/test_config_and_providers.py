@@ -148,7 +148,58 @@ class TestConfigAndProviders(unittest.TestCase):
             patch("nina.providers._http_json", return_value={"choices": []}),
         ):
             with self.assertRaises(RuntimeError):
-                chat_completion(cfg, [{"role": "user", "content": "hi"}])
+                chat_completion(cfg, [{"role": "user", "content": "hi"}], allow_failover=False)
+
+    def tearDown(self) -> None:
+        from nina.providers import clear_provider_cooldowns
+
+        clear_provider_cooldowns()
+
+    def test_provider_failover_and_cooldown_circuit_breaker(self) -> None:
+        from nina.providers import (
+            chat_completion,
+            clear_provider_cooldowns,
+            is_provider_in_cooldown,
+        )
+
+        clear_provider_cooldowns()
+        cfg = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b")
+        called_providers: list[str] = []
+
+        def fake_key(prov: str) -> str | None:
+            if prov in {"nim", "gemini"}:
+                return f"key-{prov}"
+            return None
+
+        def fake_single(cand_cfg, _msgs, **_kwargs):
+            called_providers.append(cand_cfg.provider)
+            if cand_cfg.provider == "nim":
+                raise RuntimeError("HTTP 429 rate limit")
+            return {
+                "provider": cand_cfg.provider,
+                "model": "gemini-2.5-flash",
+                "content": "Recovered via Gemini.",
+                "reasoning_content": "",
+                "tool_calls": [],
+                "usage": {"total_tokens": 12},
+                "raw_message": {"role": "assistant", "content": "Recovered via Gemini."},
+            }
+
+        with (
+            patch("nina.providers.get_api_key_for_provider", side_effect=fake_key),
+            patch("nina.providers._chat_completion_single", side_effect=fake_single),
+        ):
+            res1 = chat_completion(cfg, [{"role": "user", "content": "ping"}], cooldown_seconds=30.0)
+            self.assertEqual(res1["provider"], "gemini")
+            self.assertEqual(res1.get("fallback_from"), "nim")
+            self.assertTrue(is_provider_in_cooldown("nim"))
+            self.assertEqual(called_providers, ["nim", "gemini"])
+
+            called_providers.clear()
+            res2 = chat_completion(cfg, [{"role": "user", "content": "ping2"}], cooldown_seconds=30.0)
+            self.assertEqual(res2["provider"], "gemini")
+            # NIM must be skipped while in cooldown
+            self.assertEqual(called_providers, ["gemini"])
 
 
 if __name__ == "__main__":

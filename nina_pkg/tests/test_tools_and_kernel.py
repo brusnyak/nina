@@ -361,6 +361,73 @@ class TestToolsAndKernel(unittest.TestCase):
             self.assertEqual(run["tickets"][0]["status"], "failed")
             self.assertIn("API 503", run["tickets"][0]["output_brief"])
 
+    def test_skill_load_progressive_disclosure_and_stop_hook_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = NinaVault(root / "vault.db")
+            ctx = ToolContext(workdir=root, cfg=NinaConfig(), vault=vault)
+
+            listed = execute_tool("skill_load", {"name": "list"}, ctx)["output"]
+            self.assertIn("security_audit", listed["skills"])
+            self.assertIn("ai-session-audit", listed["skills"])
+
+            loaded = execute_tool("skill_load", {"name": "ai_session_audit"}, ctx)["output"]
+            self.assertEqual(loaded["name"], "ai-session-audit")
+            self.assertIn("review_session_log.py", loaded["scripts"])
+            self.assertTrue(len(loaded["content"]) > 40)
+
+            hook_script = root / "stop_hook.py"
+            state_file = root / "hook_runs.txt"
+            hook_script.write_text(
+                "import pathlib, sys\n"
+                f"p = pathlib.Path({str(state_file)!r})\n"
+                "count = int(p.read_text()) if p.exists() else 0\n"
+                "count += 1\n"
+                "p.write_text(str(count))\n"
+                "if count == 1:\n"
+                "    sys.stderr.write('Missing verification summary')\n"
+                "    sys.exit(2)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            cfg = NinaConfig(
+                provider="nim",
+                model="nvidia/nemotron-3.5-lightning-30b-a3b",
+                max_steps=4,
+                extra={"hooks": {"stop": [f"{sys.executable} {hook_script}"]}},
+            )
+            kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_stop_hook")
+            seen_msgs: list[list[dict]] = []
+
+            def fake_chat(_cfg, msgs, **_kwargs):
+                seen_msgs.append(list(msgs))
+                if len(seen_msgs) == 1:
+                    return {
+                        "provider": "nim",
+                        "model": cfg.model,
+                        "content": "Initial draft.",
+                        "reasoning_content": "",
+                        "tool_calls": [],
+                        "usage": {"total_tokens": 10},
+                        "raw_message": {"role": "assistant", "content": "Initial draft."},
+                    }
+                return {
+                    "provider": "nim",
+                    "model": cfg.model,
+                    "content": "Verified final answer.",
+                    "reasoning_content": "",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 10},
+                    "raw_message": {"role": "assistant", "content": "Verified final answer."},
+                }
+
+            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+                res = kernel.run_turn("Check work")
+
+            self.assertEqual(len(seen_msgs), 2)
+            self.assertIn("Stop hook blocked completion", seen_msgs[1][-1]["content"])
+            self.assertEqual(res.content, "Verified final answer.")
+
 
 if __name__ == "__main__":
     unittest.main()

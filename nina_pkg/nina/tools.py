@@ -43,6 +43,8 @@ PARALLEL_READ_TOOLS = {
     "fs_grep",
     "fs_symbols",
     "vault_query",
+    "kb_search",
+    "skill_load",
     "github_inspect",
     "github_ingest_issues",
     "web_search",
@@ -193,12 +195,13 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fs_write",
-            "description": "Create or overwrite a file (automatically snapshots prior content for rollback).",
+            "description": "Create or overwrite a file (automatically snapshots prior content for rollback). Guards against accidental truncation of large existing files.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Relative file path."},
                     "content": {"type": "string", "description": "Complete file content."},
+                    "allow_truncate": {"type": "boolean", "description": "Set true only when intentionally shrinking an existing >60-line file by >65%."},
                 },
                 "required": ["path", "content"],
             },
@@ -425,6 +428,68 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "skill_load",
+            "description": "Progressive disclosure: load full SKILL.md instructions and bundled scripts for a skill by name, or list available skills.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Skill name (or 'list' to list available skills)."}
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "kb_search",
+            "description": "Search Nina's chunked Knowledge Base (FTS5 BM25 + optional vector RRF) for ingested docs, digests, and research.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "limit": {"type": "integer", "description": "Max chunks to return (default 6)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "kb_ingest",
+            "description": "Ingest a markdown/text document or notes into Nina's chunked Knowledge Base for durable retrieval.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Source label or relative path."},
+                    "title": {"type": "string", "description": "Document title."},
+                    "text": {"type": "string", "description": "Document text to chunk and index."},
+                },
+                "required": ["source", "title", "text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "backlog_update",
+            "description": "Update a Runway/Digest backlog ticket status and verification evidence.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ticket_id": {"type": "string", "description": "Backlog ticket ID."},
+                    "status": {"type": "string", "description": "queued | in_progress | done | blocked"},
+                    "verification_evidence": {"type": "string", "description": "Summary of checks/tests or output verifying completion."},
+                    "branch_name": {"type": "string", "description": "Optional feature branch name."},
+                },
+                "required": ["ticket_id", "status"],
+            },
+        },
+    },
 ]
 
 
@@ -553,8 +618,19 @@ def _check_py_syntax(full: Path) -> dict[str, Any]:
         return {"syntax_ok": False, "syntax_error": str(err)[:400]}
 
 
-def tool_fs_write(ctx: ToolContext, path: str, content: str) -> dict[str, Any]:
+def tool_fs_write(ctx: ToolContext, path: str, content: str, allow_truncate: bool = False) -> dict[str, Any]:
     full = resolve_safe_path(ctx.workdir, path)
+    if full.exists() and full.is_file() and not allow_truncate:
+        existing_lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
+        new_lines = content.splitlines()
+        if len(existing_lines) > 60 and len(new_lines) < int(len(existing_lines) * 0.35):
+            return {
+                "error": (
+                    f"Truncation guard blocked overwrite of {path} "
+                    f"({len(existing_lines)} lines -> {len(new_lines)} lines). "
+                    "Use fs_patch for targeted edits or set allow_truncate=true if intentional."
+                )
+            }
     ctx.snapshot_before_write(full)
     full.parent.mkdir(parents=True, exist_ok=True)
     full.write_text(content, encoding="utf-8")
@@ -689,6 +765,42 @@ def _command_argv_is_safe(argv: list[str]) -> str | None:
     return None
 
 
+def _wrap_os_sandbox(argv: list[str], workdir: Path, enabled: bool) -> tuple[list[str], str]:
+    """Wrap command in OS sandbox (bwrap on Linux, sandbox-exec on macOS) when enabled and available."""
+    import shutil
+
+    if not enabled:
+        return argv, "process"
+    wd = str(workdir.resolve())
+    bwrap = shutil.which("bwrap")
+    if bwrap and sys.platform.startswith("linux"):
+        return (
+            [
+                bwrap,
+                "--ro-bind", "/usr", "/usr",
+                "--ro-bind", "/bin", "/bin",
+                "--ro-bind", "/lib", "/lib",
+                "--bind", wd, wd,
+                "--tmpfs", "/tmp",
+                "--proc", "/proc",
+                "--dev", "/dev",
+                "--unshare-net" if os.environ.get("NINA_NO_NET") == "1" else "--share-net",
+                "--die-with-parent",
+                "--",
+                *argv,
+            ],
+            "bwrap",
+        )
+    sbox = shutil.which("sandbox-exec")
+    if sbox and sys.platform == "darwin":
+        profile = (
+            "(version 1) (allow default) "
+            f'(deny file-write* (subpath "/")) (allow file-write* (subpath "{wd}")) (allow file-write* (subpath "/tmp"))'
+        )
+        return ([sbox, "-p", profile, *argv], "sandbox-exec")
+    return argv, "process"
+
+
 def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
     try:
         argv = shlex.split(command)
@@ -712,9 +824,14 @@ def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
     if exe in {"python", "python3"}:
         argv[0] = sys.executable
 
+    sandbox_on = os.environ.get("NINA_OS_SANDBOX") == "1" or (
+        isinstance(ctx.cfg.extra, dict) and bool(ctx.cfg.extra.get("os_sandbox"))
+    )
+    run_argv, sandbox_mode = _wrap_os_sandbox(argv, ctx.workdir, sandbox_on)
+
     try:
         proc = subprocess.run(
-            argv,
+            run_argv,
             cwd=str(ctx.workdir.resolve()),
             env=_sanitized_subprocess_env(),
             capture_output=True,
@@ -727,6 +844,7 @@ def tool_run_command(ctx: ToolContext, command: str) -> dict[str, Any]:
         return {"error": f"Command `{exe}` timed out after 25s."}
     return {
         "returncode": proc.returncode,
+        "sandbox": sandbox_mode,
         "stdout": proc.stdout[-2500:],
         "stderr": proc.stderr[-2000:],
     }
@@ -1318,7 +1436,12 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
         elif name == "fs_symbols":
             out = tool_fs_symbols(ctx, str(args.get("path", "")))
         elif name == "fs_write":
-            out = tool_fs_write(ctx, str(args.get("path", "")), str(args.get("content", "")))
+            out = tool_fs_write(
+                ctx,
+                str(args.get("path", "")),
+                str(args.get("content", "")),
+                allow_truncate=bool(args.get("allow_truncate", False)),
+            )
         elif name == "fs_patch":
             out = tool_fs_patch(ctx, str(args.get("path", "")), str(args.get("old_text", "")), str(args.get("new_text", "")))
         elif name == "run_checks":
@@ -1439,6 +1562,54 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str,
                 action=str(args.get("action", "")),
                 args=args.get("args") if isinstance(args.get("args"), dict) else {},
             )
+        elif name == "skill_load":
+            skills_root = Path(__file__).resolve().parent / "skills"
+            req_name = str(args.get("name", "")).strip()
+            available: list[dict[str, str]] = []
+            if skills_root.exists():
+                for smd in sorted(skills_root.glob("*/SKILL.md")):
+                    available.append({"name": smd.parent.name, "path": str(smd)})
+            if req_name in {"", "list"}:
+                out = {"skills": [a["name"] for a in available]}
+            else:
+                norm = req_name.lower().replace("_", "-")
+                match = next(
+                    (a for a in available if a["name"].lower().replace("_", "-") == norm),
+                    None,
+                )
+                if match:
+                    smd_path = Path(match["path"])
+                    scripts = [
+                        p.name for p in sorted(smd_path.parent.glob("scripts/*.py"))
+                    ] if (smd_path.parent / "scripts").exists() else []
+                    out = {
+                        "name": match["name"],
+                        "content": smd_path.read_text(encoding="utf-8", errors="replace")[:8000],
+                        "scripts": scripts,
+                    }
+                else:
+                    vault_skill = ctx.vault.get_skill_by_name(req_name)
+                    if vault_skill:
+                        out = vault_skill
+                    else:
+                        out = {"error": f"Skill '{req_name}' not found.", "available": [a["name"] for a in available]}
+        elif name == "kb_search":
+            chunks = ctx.vault.search_kb(str(args.get("query", "")), limit=int(args.get("limit", 6) or 6))
+            out = {"chunks": chunks, "count": len(chunks)}
+        elif name == "kb_ingest":
+            out = ctx.vault.ingest_document(
+                source=str(args.get("source", "note")),
+                title=str(args.get("title", "Untitled")),
+                text=str(args.get("text", "")),
+            )
+        elif name == "backlog_update":
+            updated = ctx.vault.update_backlog_ticket(
+                str(args.get("ticket_id", "")),
+                status=str(args.get("status", "")),
+                verification_evidence=args.get("verification_evidence"),
+                branch_name=args.get("branch_name"),
+            )
+            out = updated if updated else {"error": f"Ticket '{args.get('ticket_id')}' not found."}
         else:
             out = {"error": f"Unknown tool: {name}"}
     except Exception as err:

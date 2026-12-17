@@ -3,12 +3,95 @@ from __future__ import annotations
 
 import http.client
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 
 from .config import PROVIDER_DEFAULTS, NinaConfig, get_api_key_for_provider
+from .vault import NinaVault
+
+DEFAULT_FALLBACK_ORDER: tuple[str, ...] = ("nim", "gemini", "openrouter", "litellm", "openai_compatible")
+_COOLDOWN_LOCK = threading.Lock()
+_PROVIDER_COOLDOWNS: dict[str, tuple[float, str]] = {}
+
+
+def _vault_cooldown_store() -> NinaVault | None:
+    try:
+        return NinaVault()
+    except Exception:
+        return None
+
+
+def clear_provider_cooldowns(provider: str | None = None) -> None:
+    with _COOLDOWN_LOCK:
+        if provider:
+            _PROVIDER_COOLDOWNS.pop(provider, None)
+        else:
+            _PROVIDER_COOLDOWNS.clear()
+    vault = _vault_cooldown_store()
+    if vault is not None:
+        try:
+            vault.clear_provider_cooldown(provider)
+        except Exception:
+            pass
+
+
+def mark_provider_cooldown(provider: str, reason: str, seconds: float = 60.0, model: str = "") -> None:
+    with _COOLDOWN_LOCK:
+        _PROVIDER_COOLDOWNS[provider] = (time.monotonic() + max(1.0, seconds), reason[:160])
+    vault = _vault_cooldown_store()
+    if vault is not None:
+        try:
+            vault.set_provider_cooldown(provider, reason, seconds=seconds, model=model)
+        except Exception:
+            pass
+
+
+def get_provider_cooldowns() -> dict[str, dict[str, Any]]:
+    now = time.monotonic()
+    active: dict[str, dict[str, Any]] = {}
+    vault = _vault_cooldown_store()
+    if vault is not None:
+        try:
+            active.update(vault.get_active_cooldowns())
+        except Exception:
+            pass
+    with _COOLDOWN_LOCK:
+        expired = [p for p, (until, _) in _PROVIDER_COOLDOWNS.items() if until <= now]
+        for p in expired:
+            _PROVIDER_COOLDOWNS.pop(p, None)
+        for p, (until, reason) in _PROVIDER_COOLDOWNS.items():
+            active.setdefault(p, {"remaining_s": round(max(0.0, until - now), 1), "reason": reason})
+    return active
+
+
+def is_provider_in_cooldown(provider: str) -> bool:
+    return provider in get_provider_cooldowns()
+
+
+def configured_fallback_chain(cfg: NinaConfig) -> list[str]:
+    custom = cfg.extra.get("fallback_order") if isinstance(cfg.extra, dict) else None
+    raw_order = [str(p).strip() for p in custom] if isinstance(custom, list) and custom else list(DEFAULT_FALLBACK_ORDER)
+    chain: list[str] = []
+    if cfg.provider and cfg.provider not in chain:
+        chain.append(cfg.provider)
+    for cand in raw_order:
+        if cand not in PROVIDER_DEFAULTS or cand in chain:
+            continue
+        if cand in {"openai_compatible", "litellm"}:
+            has_local = bool(
+                get_api_key_for_provider(cand)
+                or (isinstance(cfg.extra, dict) and cfg.extra.get("allow_local_fallback"))
+                or (cand == "litellm" and isinstance(cfg.extra, dict) and cfg.extra.get("litellm_proxy_url"))
+            )
+            if has_local:
+                chain.append(cand)
+        elif get_api_key_for_provider(cand):
+            chain.append(cand)
+    return chain
+
 
 NON_CHAT_PATTERNS = (
     "embed",
@@ -203,7 +286,7 @@ def _parse_tool_calls(raw_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return parsed
 
 
-def chat_completion(
+def _chat_completion_litellm(
     cfg: NinaConfig,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
@@ -213,14 +296,115 @@ def chat_completion(
     max_tokens: int = 2048,
     timeout: float = 90.0,
 ) -> dict[str, Any]:
-    """Unified chat + function-calling call across NIM, Gemini, OpenRouter, and OpenAI-compatible endpoints."""
+    """Optional OSS LiteLLM SDK backend (supports 100+ providers when `litellm` is installed)."""
+    import litellm  # type: ignore
+
+    model = resolve_model(cfg, thinking_level=thinking_level, model_override=model_override)
+    if "/" not in model and cfg.provider in {"gemini", "anthropic", "openrouter"}:
+        model = f"{cfg.provider}/{model}"
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "timeout": timeout,
+    }
+    api_key = get_api_key_for_provider(cfg.provider)
+    if api_key:
+        kwargs["api_key"] = api_key
+    if cfg.base_url:
+        kwargs["api_base"] = cfg.base_url
+    if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = "auto"
+
+    resp = litellm.completion(**kwargs)
+    choice = resp.choices[0]
+    msg = choice.message
+    content = getattr(msg, "content", None) or ""
+    reasoning_content = getattr(msg, "reasoning_content", None) or ""
+    raw_calls = getattr(msg, "tool_calls", None) or []
+    dict_calls = []
+    for tc in raw_calls:
+        fn = getattr(tc, "function", None)
+        dict_calls.append(
+            {
+                "id": getattr(tc, "id", None),
+                "function": {
+                    "name": getattr(fn, "name", "") if fn else "",
+                    "arguments": getattr(fn, "arguments", "{}") if fn else "{}",
+                },
+            }
+        )
+    tool_calls = _parse_tool_calls(dict_calls)
+    usage = dict(getattr(resp, "usage", None) or {})
+    return {
+        "provider": cfg.provider,
+        "model": getattr(resp, "model", model) or model,
+        "content": content,
+        "reasoning_content": reasoning_content,
+        "tool_calls": tool_calls,
+        "usage": usage,
+        "raw_message": {
+            "role": "assistant",
+            "content": content,
+            **(
+                {
+                    "tool_calls": [
+                        {"id": tc["id"], "type": "function", "function": tc["function"]}
+                        for tc in tool_calls
+                    ]
+                }
+                if tool_calls
+                else {}
+            ),
+        },
+    }
+
+
+def _chat_completion_single(
+    cfg: NinaConfig,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    model_override: str | None = None,
+    thinking_level: str = "low",
+    temperature: float = 0.25,
+    max_tokens: int = 2048,
+    timeout: float = 90.0,
+) -> dict[str, Any]:
     provider = cfg.provider
+    use_litellm = (
+        isinstance(cfg.extra, dict) and str(cfg.extra.get("router", "")).lower() == "litellm"
+    ) or provider == "anthropic"
+    if use_litellm:
+        try:
+            return _chat_completion_litellm(
+                cfg,
+                messages,
+                tools=tools,
+                model_override=model_override,
+                thinking_level=thinking_level,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+        except ImportError:
+            if provider == "anthropic":
+                raise RuntimeError(
+                    "Anthropic direct routing requires `pip install litellm` or routing via OpenRouter/LiteLLM proxy."
+                )
+
     meta = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai_compatible"])
     api_key = get_api_key_for_provider(provider)
-    if not api_key and provider != "openai_compatible":
+    if not api_key and provider not in {"openai_compatible", "litellm"}:
         raise RuntimeError(f"Missing {meta['env_key']}. Run `nina setup` or configure ~/.nina/.env.")
 
-    base = (cfg.base_url or str(meta["base_url"])).rstrip("/")
+    proxy_override = (
+        str(cfg.extra.get("litellm_proxy_url")).strip()
+        if provider == "litellm" and isinstance(cfg.extra, dict) and cfg.extra.get("litellm_proxy_url")
+        else ""
+    )
+    base = (proxy_override or cfg.base_url or str(meta["base_url"])).rstrip("/")
     model = resolve_model(cfg, thinking_level=thinking_level, model_override=model_override)
 
     headers: dict[str, str] = {}
@@ -257,6 +441,7 @@ def chat_completion(
     tool_calls = _parse_tool_calls(msg.get("tool_calls") or [])
 
     return {
+        "provider": provider,
         "model": res.get("model", model),
         "content": msg.get("content") or "",
         "reasoning_content": msg.get("reasoning_content") or "",
@@ -281,3 +466,90 @@ def chat_completion(
             ),
         },
     }
+
+
+def _should_failover(err: Exception) -> bool:
+    msg = str(err).lower()
+    markers = (
+        "429",
+        "529",
+        "rate limit",
+        "rate_limit",
+        "usage limit",
+        "quota",
+        "insufficient_quota",
+        "credit balance",
+        "overloaded",
+        "http 5",
+        "network error",
+        "timed out",
+        "no completion choices",
+        "malformed json",
+        "missing ",
+        "provider error",
+    )
+    return any(m in msg for m in markers)
+
+
+def chat_completion(
+    cfg: NinaConfig,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    model_override: str | None = None,
+    thinking_level: str = "low",
+    temperature: float = 0.25,
+    max_tokens: int = 2048,
+    timeout: float = 90.0,
+    allow_failover: bool = True,
+    cooldown_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """Unified chat + function-calling call with LiteLLM-style fallback & cooldown circuit breaker."""
+    failover_enabled = allow_failover and bool(
+        cfg.extra.get("failover", True) if isinstance(cfg.extra, dict) else True
+    )
+    candidates = configured_fallback_chain(cfg) if failover_enabled else [cfg.provider]
+    if not candidates:
+        candidates = [cfg.provider]
+
+    active_cooldowns = get_provider_cooldowns()
+    ordered = [p for p in candidates if p not in active_cooldowns]
+    if not ordered:
+        ordered = candidates
+
+    errors: list[str] = []
+    for idx, prov in enumerate(ordered):
+        is_primary = prov == cfg.provider
+        cand_cfg = (
+            cfg
+            if is_primary
+            else NinaConfig(
+                provider=prov,
+                model="",
+                base_url=str(PROVIDER_DEFAULTS.get(prov, {}).get("base_url", "")),
+                workdir=cfg.workdir,
+                extra=cfg.extra,
+            )
+        )
+        cand_model = model_override if is_primary else None
+        try:
+            out = _chat_completion_single(
+                cand_cfg,
+                messages,
+                tools=tools,
+                model_override=cand_model,
+                thinking_level=thinking_level,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+            if errors:
+                out["fallback_from"] = cfg.provider
+                out["fallback_trace"] = errors
+            return out
+        except Exception as err:
+            errors.append(f"{prov}: {err}")
+            if not failover_enabled or idx == len(ordered) - 1 or not _should_failover(err):
+                raise
+            mark_provider_cooldown(prov, str(err), seconds=cooldown_seconds)
+
+    raise RuntimeError(" ; ".join(errors) if errors else "No providers available.")
