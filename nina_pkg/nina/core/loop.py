@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .context import compact
 from .llm import LLMError, ToolCall
 from .registry import Registry
 from .session import Session
@@ -14,6 +15,7 @@ from .types import Event, ToolCtx
 
 MAX_RESULT_CHARS = 12000
 MAX_NUDGES = 2
+COMPACT_BUDGET = 60000  # chars of history sent per step; older tool results become stubs
 NUDGE = ("You said what you would do next but made no tool call. "
          "Make the tool call now, or if the task is complete, give the final report.")
 
@@ -66,7 +68,7 @@ def _execute(call: ToolCall, registry: Registry, ctx: ToolCtx, before_tool: Befo
 
 
 def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx: ToolCtx, system: str,
-             max_steps: int = 16, before_tool: BeforeTool | None = None, parallel_reads: bool = True) -> Turn:
+             max_steps: int = 40, before_tool: BeforeTool | None = None, parallel_reads: bool = True) -> Turn:
     history = session.messages()
     user = {"role": "user", "content": prompt}
     session.append(user)
@@ -80,7 +82,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     for step in range(1, max_steps + 1):
         sys_msg = {"role": "system", "content": f"{system}\n[budget] steps_left={max_steps - step + 1}"}
         try:
-            reply = llm.chat([sys_msg] + msgs, registry.declarations(ctx.loaded),
+            reply = llm.chat([sys_msg] + compact(msgs, COMPACT_BUDGET), registry.declarations(ctx.loaded),
                              on_text=lambda t: emit("text_delta", text=t))
         except LLMError as err:
             emit("turn_end", stop="error")

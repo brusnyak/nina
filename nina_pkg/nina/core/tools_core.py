@@ -22,9 +22,20 @@ def _err(msg: str) -> dict[str, Any]:
     return {"ok": False, "error": msg}
 
 
+def _rel(ctx: ToolCtx, path: str) -> str:
+    """Models often pass absolute paths. Accept them when they point inside the working directory."""
+    p = str(path).strip()
+    if p.startswith("/"):
+        try:
+            return str(Path(p).resolve().relative_to(ctx.workdir.resolve()))
+        except ValueError:
+            return p  # outside: resolve_safe_path will deny it
+    return p
+
+
 def _safe(ctx: ToolCtx, path: str) -> Path | dict[str, Any]:
     try:
-        return resolve_safe_path(ctx.workdir, str(path))
+        return resolve_safe_path(ctx.workdir, _rel(ctx, path))
     except ValueError as e:
         return _err(str(e))
 

@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--home", default=str(Path.home() / ".nina"))
     ap.add_argument("--model")
     ap.add_argument("--session", default="main")
-    ap.add_argument("--max-steps", type=int, default=16)
+    ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--json", action="store_true", help="JSONL events on stdout (machine interface)")
     a = ap.parse_args(argv)
     workdir, home = Path(a.workdir).resolve(), Path(a.home)

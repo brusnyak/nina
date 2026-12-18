@@ -56,6 +56,12 @@ class TestCoreTools(Base):
         self.assertFalse(self.run_tool("fs_read", path="nope.py")["ok"])
         self.assertFalse(self.run_tool("fs_read", path="../outside.txt")["ok"])
 
+    def test_absolute_path_inside_workdir_is_accepted_outside_is_denied(self) -> None:
+        self.w("a.py", "x = 1\n")
+        inside = self.run_tool("fs_read", path=str((self.root / "a.py").resolve()))
+        self.assertTrue(inside["ok"])
+        self.assertFalse(self.run_tool("fs_read", path="/etc/hosts")["ok"])
+
     def test_patch_unique_ambiguous_missing(self) -> None:
         self.w("a.py", "x = 1\ny = 1\n")
         self.assertTrue(self.run_tool("fs_patch", path="a.py", old="x = 1", new="x = 2")["ok"])
