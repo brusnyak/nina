@@ -789,7 +789,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workdir", help="Override working directory for file & check tools")
     parser.add_argument("--session", default="cli_main", help="Session ID for conversation memory")
     parser.add_argument("--approve", choices=["auto", "prompt", "plan"], default="", help="Override tool approval mode (auto, prompt, or read-only plan)")
-    parser.add_argument("--repl", action="store_true", help="Launch plain REPL instead of interactive TUI")
+    parser.add_argument("--repl", action="store_true", help="Inline REPL (default; kept for compatibility)")
+    parser.add_argument("--tui", action="store_true", help="Full-screen TUI (no native terminal scrollback)")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("setup", help="Configure BYOK keys (~/.nina/.env) and provider (~/.nina/config.yaml)")
     sub.add_parser("model", help="Discover and select a live chat model from your provider")
@@ -849,7 +850,8 @@ def main(argv: list[str] | None = None) -> int:
     svc_sub.add_parser("status", help="Show background daemon service status")
     sub.add_parser("channels", help="Show inbound verification and outbound delivery readiness per channel")
     chat_p = sub.add_parser("chat", help="Launch interactive Nina CLI (TUI by default)")
-    chat_p.add_argument("--repl", action="store_true", help="Launch the plain REPL instead of the TUI")
+    chat_p.add_argument("--repl", action="store_true", help="Inline REPL (default; kept for compatibility)")
+    chat_p.add_argument("--tui", action="store_true", help="Full-screen TUI (no native terminal scrollback)")
     theme_p = sub.add_parser("theme", help="Inspect or switch terminal palette theme (night, day, warm)")
     theme_p.add_argument("theme_name", nargs="?", default="", help="night, day, or warm")
 
@@ -1010,7 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = load_config()
             vault = NinaVault()
             kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
-            if args.repl:
+            if not args.tui:
                 return run_repl(session_id=args.session)
             from .tui import NinaTui  # noqa: PLC0415
             tui = NinaTui(kernel, vault, session_id=args.session)
@@ -1027,7 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{RED}Error: {err}{RESET}")
                 return 1
 
-        if not args.repl and sys.stdin.isatty() and sys.stdout.isatty():
+        if args.tui and sys.stdin.isatty() and sys.stdout.isatty():
             try:
                 import prompt_toolkit  # noqa: F401
                 from .tui import NinaTui  # noqa: PLC0415
