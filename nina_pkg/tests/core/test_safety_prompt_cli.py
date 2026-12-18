@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from nina.core.__main__ import main
+from nina.core.context import compact
+from nina.core.llm import Reply
+from nina.core.prompt import build_system
+from nina.core.safety import default_before_tool
+
+
+def git(root: Path, *a: str) -> None:
+    subprocess.run(["git", *a], cwd=root, check=True, capture_output=True)
+
+
+class TestSafety(unittest.TestCase):
+    def test_writes_denied_on_main_allowed_on_agent_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            git(root, "init", "-q", "-b", "main")
+            hook = default_before_tool(root)
+            ok, why = hook("fs_write", {"path": "a.txt", "content": "x"})
+            self.assertFalse(ok)
+            self.assertIn("main", why)
+            self.assertTrue(hook("fs_read", {"path": "a.txt"})[0])
+            git(root, "switch", "-q", "-c", "agent/x")
+            self.assertTrue(hook("fs_write", {"path": "a.txt", "content": "x"})[0])
+
+    def test_non_git_dir_allows_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            self.assertTrue(default_before_tool(Path(d))("fs_write", {"path": "a"})[0])
+
+    def test_secret_paths_denied_for_every_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            hook = default_before_tool(Path(d))
+            for tool in ("fs_read", "fs_write", "fs_patch"):
+                self.assertFalse(hook(tool, {"path": ".env"})[0])
+            self.assertTrue(hook("fs_read", {"path": ".env.example"})[0])
+
+
+class TestPromptAndContext(unittest.TestCase):
+    def test_system_prompt_is_small_and_has_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            s = build_system(Path(d))
+            self.assertLess(len(s), 2400)  # about 600 tokens
+            self.assertIn(str(Path(d).resolve()), s)
+
+    def test_project_instructions_are_included_but_capped(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "AGENTS.md").write_text("RULE-X " + "y" * 9000)
+            s = build_system(Path(d))
+            self.assertIn("RULE-X", s)
+            self.assertLess(len(s), 4500)
+
+    def test_compact_stubs_old_tool_results_keeps_recent_and_pairing(self) -> None:
+        msgs = [{"role": "user", "content": "go"}]
+        for i in range(6):
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "fs_read", "arguments": "{}"}}]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "x" * 5000})
+        out = compact(msgs, budget_chars=8000)
+        self.assertEqual(len(out), len(msgs))
+        self.assertLess(sum(len(str(m.get("content") or "")) for m in out), 12000)
+        self.assertEqual(out[-1]["content"], "x" * 5000)
+        self.assertIn("compacted", out[2]["content"])
+        self.assertEqual(out[2]["tool_call_id"], "c0")
+
+
+class FakeLLM:
+    def chat(self, messages, tools, on_text=None):
+        if on_text:
+            on_text("pong")
+        return Reply(text="pong", raw={"role": "assistant", "content": "pong"}, usage={"total_tokens": 7})
+
+
+class TestCli(unittest.TestCase):
+    def test_prompt_mode_prints_answer_and_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            buf = io.StringIO()
+            with patch("nina.core.__main__.llm_from_env", return_value=FakeLLM()), redirect_stdout(buf):
+                rc = main(["-p", "ping", "--workdir", d, "--home", home])
+            self.assertEqual(rc, 0)
+            self.assertIn("pong", buf.getvalue())
+
+    def test_json_mode_emits_parseable_events(self) -> None:
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            buf = io.StringIO()
+            with patch("nina.core.__main__.llm_from_env", return_value=FakeLLM()), redirect_stdout(buf):
+                main(["-p", "ping", "--workdir", d, "--home", home, "--json"])
+            kinds = [json.loads(l)["kind"] for l in buf.getvalue().splitlines() if l.strip()]
+            self.assertIn("turn_end", kinds)
+
+    def test_missing_key_is_a_clear_error_not_a_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            buf = io.StringIO()
+            with patch.dict("os.environ", {}, clear=True), redirect_stdout(buf):
+                rc = main(["-p", "ping", "--workdir", d, "--home", home])
+            self.assertEqual(rc, 2)
+            self.assertIn("NVIDIA_API_KEY", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
