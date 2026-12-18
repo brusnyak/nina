@@ -5,6 +5,7 @@ import json
 import shlex
 import subprocess
 import threading
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -230,6 +231,22 @@ def _tool_target_label(name: str, arguments: dict[str, Any]) -> str:
     if name == "backlog_update":
         return f"{arguments.get('ticket_id', '')}:{arguments.get('status', '')}".strip(":")
     return name
+
+
+_INTENT_RE = re.compile(
+    r"\b(let me|let's|i'll|i will|i need to|i should|i'm going to|i am going to|now i|next,? i|going to)\b", re.IGNORECASE
+)
+_REPORT_RE = re.compile(r"\b(done|completed|passed|fixed|added|created|result|found|there (?:are|is))\b", re.IGNORECASE)
+
+
+def _announces_unfinished_action(text: str) -> bool:
+    """True when a reply with no tool call only says what it is about to do (it is not a final report)."""
+    last = (text or "").strip().split("\n\n")[-1].strip()
+    if not last or len(last) > 400:
+        return False
+    if _REPORT_RE.search(last):
+        return False
+    return bool(_INTENT_RE.search(last)) or last.endswith(":")
 
 
 def _evaluate_turn_quality(
@@ -515,6 +532,7 @@ class NinaKernel:
         fallback_from = ""
         rolled_back: list[str] = []
         repair_attempts = 0
+        nudges = 0
         checkpoint_created = False
         max_steps = max(2, int(self.cfg.max_steps))
         seen_reads: set[str] = set()
@@ -583,6 +601,16 @@ class NinaKernel:
                 messages.append(res["raw_message"])
 
                 if not calls:
+                    if nudges < 2 and _announces_unfinished_action(res.get("content") or ""):
+                        nudges += 1
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "You said what you would do next but made no tool call. "
+                                "Make the tool call now, or if the task is complete give the final report.",
+                            }
+                        )
+                        continue
                     if ctx.mutated_files and not ctx.verified:
                         if on_status:
                             on_status("Running mandatory verification gate...")
