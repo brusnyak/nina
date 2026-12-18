@@ -1,0 +1,20 @@
+[Unit]
+Description=Nina voice server (WebRTC, cross-device)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Developer/nina-voice
+Environment=NINA_MODE=webrtc
+Environment=NINA_PORT=8765
+Environment=NINA_HOST=0.0.0.0
+# NIM_1 (and any ICE servers) come from /home/ubuntu/.config/nina/env (chmod 600).
+EnvironmentFile=-/home/ubuntu/.config/nina/env
+ExecStart=/home/ubuntu/.local/bin/uv run --project /home/ubuntu/Developer/nina-voice python /home/ubuntu/Developer/nina-voice/nina_voice/server.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -35,3 +35,46 @@ Every surface (`cli`, `tui`, `terminal`, `telegram`, `viber`, `whatsapp`, `slack
 3. **Stage 2 — Hybrid Knowledge Base:** Automated embedding generation + `sqlite-vec` / LanceDB backend behind `VaultStore`.
 4. **Stage 3 — Ecosystem & MCP Connectors:** Curated MCP stdio servers (`external_call`) for GitHub, Calendar/Tasks, browser automation, and personal data feeds without bespoke brittle scrapers.
 5. **Stage 4 — Personal Pillar Specialists:** Scoped Elastic Org tickets & skills for research synthesis, trading/finance analysis sandboxes, health/habit logs, and daily summaries—each developed on a `feature/` branch and gated by `nina approve-merge`.
+
+---
+
+## 5. Development process (applies to every stage, every agent, every harness) — added 2026-12-18
+
+This file is the single roadmap. A new session amends it; it does not start another spec. A spec file may exist only if it links back here.
+
+Every work item passes these steps in order. Skipping one needs the owner's word.
+1. **Idea:** one line, with the owner's words.
+2. **Research:** what already exists (repo, vault, installed tool, maintained project). Primary sources, cited. Verdict: adopt / adopt partly / skip.
+3. **Spec:** problem, user, evidence, scope, and an **acceptance command written by someone other than the builder**.
+4. **Reasoning review:** a second agent (different model family if possible) challenges the spec. Open questions are listed, not buried.
+5. **Plan:** steps, each with its own gate.
+6. **Build:** failing test first.
+7. **Verify:** deterministic gates first (tests, lint, diff scope, secrets), then an independent reviewer. The builder's "done" is not evidence.
+8. **Record:** ticket logged, the one owning page updated, result reported with the command that proves it.
+
+Why this exists (evidence):
+- A Google Cloud study of 1,300+ graded agent runs found that builds passing their own tests failed a hidden answer key in nearly 3 of 4 cases, and that "double-check" prompting produced 8x more over-claims. Source: cloud.google.com/blog/topics/developers-practitioners/designing-better-loops-how-to-build-reliable-guardrails-for-multi-agent-coding. Self-checks are not gates.
+- Advisory hooks do not enforce anything. On 2026-12-18 the intent router (`~/.agents/hooks/intent_router.py`) only injected `additionalContext`; no `/plan` or `/feature` ran in the session, and `permissions.defaultMode` is `auto`. Enforcement must be a check that fails: a script run by CI and by any agent that refuses build work without an acceptance command. **To build (stage 0).**
+- GitHub Spec Kit (github/spec-kit, MIT, ~156k stars, weekly releases; read by a research agent 2026-12-18): **skip.** "Adopt partly" was wrong: nothing would call it. Its gates are prompts the builder checks itself, its generated files differ per agent, and jcode and Nina need a custom adapter that we would then own. Our caller is the dispatcher in section 8 (`lbx run --gate` with jcode workers). Revisit only for a project driven natively by Claude Code or Codex, where `specify init` needs no adapter.
+- Course to read before more Nina work: Kaggle "5-Day AI Agents Intensive with Google" (kaggle.com/learn-guide/5-day-agents), Day 1 (Agent Ops) and Day 4 (Agent Quality: observability, logging, tracing, metrics). Only the syllabus has been read; the whitepapers have not. Also a separate "AI Evaluation Intensive".
+
+## 6. Overseer
+
+Moved out: the overseer is a separate project above Nina, Orca and every agent (`~/Developer/overseer`, see its README and ROADMAP). Nina is one of the things it watches, so it does not live in this repo.
+
+## 7. Adaptive core
+
+- The digest, the daily tasks and the intake mapping are **skills stored as data**. Nina may rewrite them through her own safety path (branch, tests, reviewer, owner approval), per `docs/self-dev/safety.md`.
+- **Timers stay fixed and dumb.** A learned schedule is how things silently stop.
+- Intake maps each item to existing work: attach to X, new task, or reference only. The digest shows the match so the owner can correct it.
+
+## 8. Surfaces and fallbacks
+
+- One brain (Nina kernel and vault), many surfaces: CLI, Telegram, voice (Mac, own process, same kernel), Berry's visual body. Berry has no brain or intake of its own. Its intake job is paused in Hermes (2026-12-18).
+- Every critical path has two tested routes. Orchestration: Orca, and direct headless jcode (verified 2026-12-18: read probe 6.4 s, edit task with gate 11.8 s, gate re-run by the coordinator). Models: NVIDIA NIM keys NIM_1..NIM_6 on the Mac, NIM_1..NIM_5 on Oracle. The "10 keys x 40 rpm" plan is **unverified**: key quotas may be per account. Test whether the limit follows the key before relying on it.
+- Orca is a viewer and build-time orchestrator, not a runtime dependency.
+
+## 9. Open facts (2026-12-18)
+
+- YouTube blocks yt-dlp on Oracle for the `default`, `tv`, `web_safari` and `android_vr` clients ("Sign in to confirm you're not a bot"). Oracle can read the title and author through oEmbed. Transcripts are fetched on the Mac, then synced.
+- `ovp_system_loop.py` could not find `ovp2` or `lingonberry-core` from a bare PATH (what a timer has). Fixed with a test (`scripts/test_ovp_system_loop.py` in ai-context).
