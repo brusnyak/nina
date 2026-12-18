@@ -137,11 +137,11 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fs_glob",
-            "description": "List files inside Nina's working repository, optionally filtered by substring.",
+            "description": "List files inside Nina's working repository. Pattern is a glob ('*.py' any depth, 'nina_pkg/nina/*.py' one directory, 'nina_pkg/**/*.py' recursive) or a plain substring. Returns the exact total.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "Optional substring/extension filter, e.g. '.py' or 'nina_pkg'."}
+                    "pattern": {"type": "string", "description": "Optional glob or substring, e.g. 'nina_pkg/nina/*.py' or 'readme'."}
                 },
             },
         },
@@ -514,10 +514,41 @@ def _iter_repo_files(workdir: Path) -> list[str]:
 
 def tool_fs_glob(ctx: ToolContext, pattern: str | None = None) -> dict[str, Any]:
     files = _iter_repo_files(ctx.workdir)
-    if pattern:
-        pat = pattern.strip().lower().replace("*", "")
-        files = [f for f in files if pat in f.lower()]
+    pat = (pattern or "").strip()
+    if pat and any(ch in pat for ch in "*?["):
+        rx = _glob_to_regex(pat)
+        files = [f for f in files if rx.match(f)]
+    elif pat:
+        files = [f for f in files if pat.lower() in f.lower()]
     return {"files": files[:200], "total": len(files)}
+
+
+def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
+    """Real glob semantics: `*` stays inside one path segment, `**` crosses directories.
+
+    A pattern without `/` matches the file name at any depth (like .gitignore).
+    """
+    pat = pattern.lstrip("./")
+    prefix = "" if "/" in pat else "(?:.*/)?"
+    out: list[str] = []
+    i = 0
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pat.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pat[i]))
+            i += 1
+    return re.compile(prefix + "".join(out) + r"\Z")
 
 
 def tool_fs_read(ctx: ToolContext, path: str, start_line: int | None = None, end_line: int | None = None) -> dict[str, Any]:
