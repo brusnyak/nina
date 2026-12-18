@@ -89,6 +89,11 @@ class TestCoreTools(Base):
         self.assertFalse(self.run_tool("run_command", cmd="ls | cat")["ok"])
         self.assertFalse(self.run_tool("run_command", cmd="curl http://example.invalid")["ok"])
 
+    def test_run_command_cd_gets_a_corrective_hint(self) -> None:
+        r = self.run_tool("run_command", cmd="cd /tmp")
+        self.assertFalse(r["ok"])
+        self.assertIn("working directory", r["error"])
+
     def test_run_command_timeout(self) -> None:
         self.w("slow.py", "import time\ntime.sleep(5)\n")
         r = self.t["run_command"].run(self.ctx, {"cmd": "python3 slow.py", "timeout": 1})

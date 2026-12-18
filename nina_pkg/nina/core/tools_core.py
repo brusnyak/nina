@@ -150,6 +150,8 @@ def run_command(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
         return _err("cmd is required")
     if any(c in str(a.get("cmd")) for c in "|;&><`$"):
         return _err("shell operators are not supported; run one command at a time")
+    if argv[0] in ("cd", "pushd", "popd"):
+        return _err("no cd needed: commands already run in the working directory; pass a relative path instead")
     if argv[0] not in ALLOWED_COMMANDS:
         return _err(f"command '{argv[0]}' is not allowed. Allowed: {', '.join(sorted(ALLOWED_COMMANDS))}")
     if any(t in FORBIDDEN_ARG_TOKENS for t in argv[1:]):

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import time
 from pathlib import Path
 
+from . import models
 from .llm import LLMError, llm_from_env
 from .loop import run_turn
 from .prompt import build_system
@@ -26,33 +29,55 @@ def build(workdir: Path, home: Path, as_json: bool):
     return reg, ctx
 
 
+def resolve_model(requested: str | None, prompt: str, home: Path) -> str:
+    req = (requested or "").strip()
+    if req and req.lower() != "auto":
+        return req
+    if not req and os.environ.get("NINA_MODEL"):
+        return os.environ["NINA_MODEL"]
+    return models.choose_model(prompt=prompt, home=home, requested="auto")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="nina.core")
     ap.add_argument("-p", "--prompt")
     ap.add_argument("--workdir", default=".")
     ap.add_argument("--home", default=str(Path.home() / ".nina"))
-    ap.add_argument("--model")
+    ap.add_argument("--model", help="model id, or 'auto' to route by task class from measured results")
     ap.add_argument("--session", default="main")
     ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--json", action="store_true", help="JSONL events on stdout (machine interface)")
+    ap.add_argument("--list-models", action="store_true", help="print the model catalog and measured stats")
     a = ap.parse_args(argv)
     workdir, home = Path(a.workdir).resolve(), Path(a.home)
-    try:
-        llm = llm_from_env(a.model)
-    except LLMError as e:
-        print(f"error: {e}")
-        return 2
+    if a.list_models:
+        print(models.describe(home))
+        return 0
     reg, ctx = build(workdir, home, a.json)
     session = Session(home / "sessions" / f"{a.session}.jsonl")
     system, hook = build_system(workdir), default_before_tool(workdir)
 
     def one(prompt: str) -> int:
+        model = resolve_model(a.model, prompt, home)
+        try:
+            llm = llm_from_env(model)
+        except LLMError as e:
+            print(f"error: {e}")
+            return 2
+        t0 = time.perf_counter()
         t = run_turn(prompt, llm=llm, registry=reg, session=session, ctx=ctx, system=system,
                      max_steps=a.max_steps, before_tool=hook)
+        secs = time.perf_counter() - t0
         if not a.json:
             print(t.text)
             v = "verified" if t.verified else ("unverified" if t.verified is False else "no edits")
-            print(f"\n◇ {getattr(llm, 'model', '?')} · {t.steps} steps · {t.tokens} tok · {v}", file=sys.stderr)
+            print(f"\n◇ {model} · {t.steps} steps · {t.tokens} tok · {v}", file=sys.stderr)
+        if t.stop != "error":
+            ok = t.stop == "final" and t.verified is not False
+            try:
+                models.record(home, model, models.classify_task(prompt), ok=ok, tokens=t.tokens, secs=secs)
+            except (OSError, ValueError, TypeError):
+                pass  # a stats write must never break the answer
         return 0 if t.stop == "final" else 1
 
     if a.prompt:

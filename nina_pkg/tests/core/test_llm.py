@@ -9,16 +9,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from nina.core.llm import LLM, LLMError
+from unittest.mock import patch
+
+from nina.core.llm import LLM, LLMError, llm_from_env
 
 
-def serve(responses: list[tuple[int, dict]]):
+def serve(responses: list[tuple[int, dict]], auths: list[str] | None = None):
     seen: list[dict] = []
 
     class H(BaseHTTPRequestHandler):
         def do_POST(self):  # noqa: N802
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append(body)
+            if auths is not None:
+                auths.append(self.headers.get("Authorization", ""))
             code, payload = responses[min(len(seen) - 1, len(responses) - 1)]
             raw = json.dumps(payload).encode()
             self.send_response(code)
@@ -84,6 +88,55 @@ class TestLLM(unittest.TestCase):
         with self.assertRaises(LLMError) as cm:
             LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", "SECRETKEY123", sleep=lambda s: None).chat([], tools=None)
         self.assertNotIn("SECRETKEY123", str(cm.exception))
+
+    def test_429_rotates_to_the_next_key_immediately(self) -> None:
+        auths: list[str] = []
+        srv, seen = serve([(429, {"error": "slow"}), ok("hi")], auths)
+        sleeps: list[float] = []
+        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], sleep=sleeps.append)
+        r = llm.chat([{"role": "user", "content": "x"}], tools=None)
+        self.assertEqual((r.text, len(seen)), ("hi", 2))
+        self.assertEqual(auths, ["Bearer k1", "Bearer k2"])
+        self.assertEqual(sleeps, [])
+
+    def test_429_keeps_key_in_cooldown_across_calls(self) -> None:
+        auths: list[str] = []
+        srv, _ = serve([(429, {"error": "slow"}), ok("a"), ok("b"), ok("c")], auths)
+        now = [0.0]
+        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], cooldown_s=30,
+                  clock=lambda: now[0], sleep=lambda s: None)
+        llm.chat([{"role": "user", "content": "x"}], tools=None)  # k1 429 -> k2
+        llm.chat([{"role": "user", "content": "x"}], tools=None)  # k1 still cooling -> k2
+        now[0] = 31.0
+        llm.chat([{"role": "user", "content": "x"}], tools=None)  # k1 cooled down -> k1
+        self.assertEqual(auths, ["Bearer k1", "Bearer k2", "Bearer k2", "Bearer k1"])
+
+    def test_all_keys_cooling_waits_once_then_recovers(self) -> None:
+        auths: list[str] = []
+        srv, seen = serve([(429, {"error": "slow"}), (429, {"error": "slow"}), ok("back")], auths)
+        sleeps: list[float] = []
+        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], retries=2,
+                  sleep=sleeps.append)
+        r = llm.chat([{"role": "user", "content": "x"}], tools=None)
+        self.assertEqual((r.text, len(seen)), ("back", 3))
+        self.assertEqual(auths, ["Bearer k1", "Bearer k2", "Bearer k1"])
+        self.assertEqual(sleeps, [2])
+
+    def test_llm_from_env_collects_all_nim_keys_in_order(self) -> None:
+        with patch.dict("os.environ", {"NIM_1": "a", "NIM_3": "c", "NIM_2": "b"}, clear=True):
+            llm = llm_from_env()
+        self.assertEqual(llm._pool.keys, ["a", "b", "c"])
+        self.assertEqual(llm.model, "nvidia/nemotron-3.5-lightning-30b-a3b")
+        with patch.dict("os.environ", {"NVIDIA_API_KEY": "x", "NIM_1": "a", "NIM_2": "x"}, clear=True):
+            llm = llm_from_env()
+        self.assertEqual(llm._pool.keys, ["x", "a"])
+
+    def test_llm_from_env_missing_key_names_the_env_vars(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(LLMError) as cm:
+                llm_from_env()
+        self.assertIn("NVIDIA_API_KEY", str(cm.exception))
+        self.assertIn("NIM_1", str(cm.exception))
 
 
 if __name__ == "__main__":

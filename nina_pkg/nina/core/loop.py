@@ -15,7 +15,7 @@ from .types import Event, ToolCtx
 
 MAX_RESULT_CHARS = 12000
 MAX_NUDGES = 2
-COMPACT_BUDGET = 60000  # chars of history sent per step; older tool results become stubs
+COMPACT_BUDGET = 20000  # chars of history sent per step; older tool results become stubs
 NUDGE = ("You said what you would do next but made no tool call. "
          "Make the tool call now, or if the task is complete, give the final report.")
 

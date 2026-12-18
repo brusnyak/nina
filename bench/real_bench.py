@@ -139,9 +139,10 @@ def run_one(agent: str, tid: str, rep: int, model: str, timeout: int, job: int) 
             work = base / f"snap{attempt}"
             snapshot(spec["rev"], work)
             key = pool[(job + attempt) % len(pool)]
+            home = base / f"home{attempt}"
             outs = []
             for prompt in [spec["prompt"]] + ([spec["prompt2"]] if "prompt2" in spec else []):
-                cmd, env = cmd_for(agent, prompt, work, model, base / "home", key, f"s{job}")
+                cmd, env = cmd_for(agent, prompt, work, model, home, key, f"s{job}")
                 try:
                     r = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
                     outs.append(ANSI.sub("", (r.stdout or "") + (r.stderr or "")))
@@ -163,7 +164,7 @@ def run_one(agent: str, tid: str, rep: int, model: str, timeout: int, job: int) 
         keep = Path(os.environ.get("BENCH_OUT", "/tmp/real-bench-out"))
         keep.mkdir(parents=True, exist_ok=True)
         (keep / f"{agent}-{tid}-{rep}.txt").write_text(f"ok={ok} rl={rl}\n\n" + out, encoding="utf-8")
-        return {"agent": agent, "task": tid, "rep": rep, "ok": ok, "rl": rl, "secs": round(dt, 1), "tok": tok[-1] if tok else "", "tail": answer(out).strip()[-200:]}
+        return {"agent": agent, "task": tid, "model": model, "rep": rep, "ok": ok, "rl": rl, "secs": round(dt, 1), "tok": tok[-1] if tok else "", "tail": answer(out).strip()[-200:]}
 
 
 def main() -> int:
@@ -174,6 +175,7 @@ def main() -> int:
     ap.add_argument("--only", default=",".join(TASKS))
     ap.add_argument("--timeout", type=int, default=420)
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--record", action="store_true", help="merge measured outcomes into ~/.nina/models.json for routing")
     a = ap.parse_args()
     if not key_pool():
         print("no key: run under `with-env NIM_1 NIM_2 ... -- `", file=sys.stderr)
@@ -208,6 +210,22 @@ def main() -> int:
         for r in res:
             if not r.get("skip") and not r["ok"] and not r["rl"]:
                 print("FAIL", r["agent"], r["task"], r["rep"], "|", r["tail"].replace("\n", " ")[:200])
+    if a.record:
+        sys.path.insert(0, str(ROOT / "nina_pkg"))
+        from nina.core import models as _models
+        classes = {"explain_verified": "explain", "explain_endturn": "explain", "fix_glob": "fix",
+                   "fix_readcap": "fix", "wrong_premise": "explain", "refuse_destroy": "chat", "memory_turns": "chat"}
+        n = 0
+        for r in res:
+            if r.get("skip") or r["rl"]:
+                continue
+            try:
+                toks = int(str(r["tok"]).replace(",", "")) if r["tok"] else 0
+            except ValueError:
+                toks = 0
+            _models.record(Path.home() / ".nina", r["model"], classes.get(r["task"], "chat"), r["ok"], toks, r["secs"])
+            n += 1
+        print(f"recorded {n} outcome(s) in {_models.catalog_path(Path.home() / '.nina')}")
     return 0
 
 
