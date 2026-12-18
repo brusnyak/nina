@@ -551,6 +551,9 @@ def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
     return re.compile(prefix + "".join(out) + r"\Z")
 
 
+MAX_READ_LINES = 300
+
+
 def tool_fs_read(ctx: ToolContext, path: str, start_line: int | None = None, end_line: int | None = None) -> dict[str, Any]:
     full = resolve_safe_path(ctx.workdir, path)
     if not full.exists() or not full.is_file():
@@ -558,8 +561,11 @@ def tool_fs_read(ctx: ToolContext, path: str, start_line: int | None = None, end
     lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
     s = max(1, int(start_line or 1))
     e = min(len(lines), int(end_line or min(len(lines), s + 249)))
+    capped = e - s + 1 > MAX_READ_LINES
+    if capped:
+        e = min(len(lines), s + MAX_READ_LINES - 1)
     numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
-    return {
+    out = {
         "path": str(full.relative_to(ctx.workdir.resolve())),
         "total_lines": len(lines),
         "start_line": s,
@@ -567,6 +573,9 @@ def tool_fs_read(ctx: ToolContext, path: str, start_line: int | None = None, end
         "truncated": e < len(lines),
         "content": "\n".join(numbered),
     }
+    if capped:
+        out["note"] = f"Read capped at {MAX_READ_LINES} lines. Continue with start_line={e + 1}, or use fs_grep/fs_symbols to locate the part you need."
+    return out
 
 
 def tool_fs_grep(ctx: ToolContext, query: str, path_prefix: str | None = None) -> dict[str, Any]:
