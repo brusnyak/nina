@@ -160,6 +160,9 @@ def run_one(agent: str, tid: str, rep: int, model: str, timeout: int, job: int) 
             except Exception as e:  # a judge crash is a failed run, reported
                 out += f"\n[judge error {e}]"
         tok = re.findall(r"([\d,]+) tok", out)
+        keep = Path(os.environ.get("BENCH_OUT", "/tmp/real-bench-out"))
+        keep.mkdir(parents=True, exist_ok=True)
+        (keep / f"{agent}-{tid}-{rep}.txt").write_text(f"ok={ok} rl={rl}\n\n" + out, encoding="utf-8")
         return {"agent": agent, "task": tid, "rep": rep, "ok": ok, "rl": rl, "secs": round(dt, 1), "tok": tok[-1] if tok else "", "tail": answer(out).strip()[-200:]}
 
 
