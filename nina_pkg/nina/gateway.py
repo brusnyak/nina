@@ -15,14 +15,14 @@ from .config import (
     save_config,
 )
 from .daemon import run_pulse_sweep
-from .kernel import AgentTurnResult, NinaKernel
-from .providers import (
+from .legacy.kernel import AgentTurnResult, NinaKernel
+from .legacy.providers import (
     configured_fallback_chain,
     discover_models,
     get_provider_cooldowns,
     resolve_model,
 )
-from .tools import run_repo_checks
+from .legacy.tools import run_repo_checks
 from .vault import NinaVault
 
 SLASH_SPECS: list[dict[str, str]] = [
@@ -390,7 +390,7 @@ def dispatch_slash_command(
 
     if cmd == "/kb":
         import os
-        from .providers import embed_text
+        from .legacy.providers import embed_text
         from .storage_backends import reindex_kb_embeddings
 
         if not arg:
@@ -585,7 +585,7 @@ def dispatch_slash_command(
         )
 
     if cmd == "/cooldowns":
-        from .providers import clear_provider_cooldowns
+        from .legacy.providers import clear_provider_cooldowns
 
         if arg.lower() == "clear":
             clear_provider_cooldowns()

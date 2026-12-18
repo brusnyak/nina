@@ -9,7 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nina.config import NinaConfig
-from nina.kernel import NinaKernel, _announces_unfinished_action
+from nina.legacy.kernel import NinaKernel, _announces_unfinished_action
 from nina.vault import NinaVault
 
 
@@ -53,7 +53,7 @@ class TestKernelContinues(unittest.TestCase):
                 calls.append(1)
                 return seq[len(calls) - 1]
 
-            with patch("nina.kernel.chat_completion", side_effect=fake):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake):
                 res = kernel.run_turn("What does a.py define?")
             self.assertEqual(res.content, "a.py defines x = 1.")
             self.assertEqual(len(calls), 3)
@@ -69,7 +69,7 @@ class TestKernelContinues(unittest.TestCase):
                 n.append(1)
                 return _resp("", GLOB_CALL) if len(n) == 1 else _resp("Let me look again.")
 
-            with patch("nina.kernel.chat_completion", side_effect=fake):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake):
                 kernel.run_turn("anything")
             self.assertLessEqual(len(n), 4)  # 1 tool step + at most 2 nudges + the final reply
 

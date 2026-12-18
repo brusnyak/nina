@@ -9,7 +9,7 @@ from pathlib import Path
 
 from nina.config import NinaConfig
 from nina.vault import NinaVault
-from nina.tools import ToolContext, tool_run_command
+from nina.legacy.tools import ToolContext, tool_run_command
 
 
 class TestCommandAllowlistProbe(unittest.TestCase):

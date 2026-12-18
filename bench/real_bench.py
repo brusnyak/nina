@@ -118,7 +118,7 @@ def cmd_for(agent: str, prompt: str, work: Path, model: str, home: Path, key: st
         home.mkdir(parents=True, exist_ok=True)
         (home / "config.yaml").write_text(f'model:\n  provider: "nim"\n  default: "{model}"\n  base_url: ""\nworkdir: ""\nmax_steps: 16\n', encoding="utf-8")
         env.update(NINA_HOME=str(home), PYTHONPATH=str(ROOT / "nina_pkg"))
-        return [sys.executable, "-m", "nina.cli", "--workdir", str(work), "--session", session, "-p", prompt], env
+        return [sys.executable, "-m", "nina.cli", "--legacy", "--workdir", str(work), "--session", session, "-p", prompt], env
     if agent == "core":
         env["PYTHONPATH"] = str(ROOT / "nina_pkg")
         return [sys.executable, "-m", "nina.core", "--workdir", str(work), "--home", str(home), "--model", model, "--session", session, "-p", prompt], env

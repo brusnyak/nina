@@ -1,5 +1,9 @@
 # Spec: Nina core (one small loop, adaptive tools) - 18 Dec 2026
 
+> Target architecture and final state (harness + agent): [../VISION.md](../VISION.md). This file is the Phase A core gate only.
+>
+> **Status 18 Dec 2026: gate PASSED.** Both models met every criterion; results in [core-bench-results.md](core-bench-results.md). Default entry points now route to the core and the old kernel modules moved to `nina_pkg/nina/legacy/`. Core size: 1,112 lines.
+
 ## Problem
 The current kernel (`kernel.py` 1,000 lines, `tools.py` 1,700, `providers.py` 950, plus VOC, org, TUI) is hard to reason about and unreliable: wrong answers from one bad tool, turns that end on "let me read…", whole-file reads, 9k to 85k tokens per turn, a 1-in-3 completion rate on a two-file edit (measured 18 Dec, `docs/specs/minimal-core.md`). Patching it three times did not fix multi-step edits.
 
@@ -19,7 +23,7 @@ Build ONE small core in our own code. Ideas come from pi's design and the Google
 7. **Events, not prints.** The loop emits events (`text_delta`, `tool_start`, `tool_end`, `turn_end`) to a sink. The inline CLI, Telegram, voice and a daemon are sinks; the core knows none of them.
 8. **Verification is real.** `verified` is true only when a check command ran after the last edit and exited 0. Otherwise the field is `unverified`.
 9. **Session = append-only JSONL**; compaction replaces old tool results by one-line stubs, then by a summary only if still over budget. Memory (vault) plugs in later as tools plus a pre-turn context hook.
-10. **Safety is a hook.** `before_tool(call) -> allow | deny(reason) | ask`. Path confinement, command allowlist, protected branches and secret blocking are hooks reused from `nina/tools.py` helpers, not loop logic.
+10. **Safety is a hook.** `before_tool(call) -> allow | deny(reason) | ask`. Path confinement, command allowlist, protected branches and secret blocking use shared helpers in `nina/guard.py`, not loop logic.
 
 ## Scope (this spec)
 Package `nina_pkg/nina/core/`, an entry `python3 -m nina.core -p "…"` plus inline REPL, OpenAI-compatible provider only (NIM, OpenRouter, Gemini OpenAI endpoint, LiteLLM, any `base_url`), bench integration, parity decision. 

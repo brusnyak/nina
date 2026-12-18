@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import NinaConfig, get_api_key_for_provider
-from .kernel import NinaKernel
-from .providers import chat_completion
+from .legacy.kernel import NinaKernel
+from .legacy.providers import chat_completion
 from .vault import NinaVault
 
 PILLAR_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -171,7 +171,7 @@ def parse_daily_digest(
 ) -> dict[str, Any]:
     """Ingest raw thoughts into Knowledge Base, extract structured backlog tickets, and record digest."""
     import os
-    from .providers import embed_text
+    from .legacy.providers import embed_text
 
     clean = (raw_text or "").strip()
     if not clean:

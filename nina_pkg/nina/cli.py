@@ -27,11 +27,11 @@ from .config import (
 )
 from .daemon import run_daemon_loop, run_pulse_sweep
 from .gateway import SLASH_SPECS, dispatch_slash_command
-from .kernel import AgentTurnResult, NinaKernel
+from .legacy.kernel import AgentTurnResult, NinaKernel
 from .presenter import format_status_footer, format_telegram_turn, format_tool_line, reasoning_excerpt
-from .providers import chat_completion, discover_models, get_provider_cooldowns, resolve_model
+from .legacy.providers import chat_completion, discover_models, get_provider_cooldowns, resolve_model
 from .telegram_bridge import TelegramBotBridge
-from .tools import run_repo_checks
+from .legacy.tools import run_repo_checks
 from .updater import perform_self_update
 from .theme import THEMES, cycle_theme, get_theme, normalize_theme_name
 from .vault import NinaVault
@@ -782,6 +782,32 @@ def run_repl(session_id: str = "cli_main") -> int:
     return 0
 
 
+def run_core(argv: list[str]) -> int:
+    """Default turn entry: delegate to the small core runtime."""
+    from .core.__main__ import main as core_main
+
+    return core_main(argv)
+
+
+def _core_argv(args: argparse.Namespace) -> list[str]:
+    out: list[str] = ["--session", str(getattr(args, "session", "cli_main") or "cli_main")]
+    if getattr(args, "prompt", None):
+        out += ["-p", str(args.prompt)]
+    if getattr(args, "workdir", None):
+        out += ["--workdir", str(args.workdir)]
+    if getattr(args, "home", None):
+        out += ["--home", str(args.home)]
+    if getattr(args, "model", None):
+        out += ["--model", str(args.model)]
+    if int(getattr(args, "max_steps", 40) or 40) != 40:
+        out += ["--max-steps", str(args.max_steps)]
+    if getattr(args, "json", False):
+        out.append("--json")
+    if getattr(args, "list_models", False):
+        out.append("--list-models")
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nina", description="Nina Standalone Autonomous Agent CLI")
     parser.add_argument("-v", "--version", action="store_true", help="Print installed Nina version and commit")
@@ -791,6 +817,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--approve", choices=["auto", "prompt", "plan"], default="", help="Override tool approval mode (auto, prompt, or read-only plan)")
     parser.add_argument("--repl", action="store_true", help="Inline REPL (default; kept for compatibility)")
     parser.add_argument("--tui", action="store_true", help="Full-screen TUI (no native terminal scrollback)")
+    parser.add_argument("--legacy", action="store_true", help="Opt in to the retired legacy kernel for turns")
+    parser.add_argument("--json", action="store_true", help="JSONL events on stdout (core runtime)")
+    parser.add_argument("--home", default=None, help="Nina home directory (default: NINA_HOME or ~/.nina)")
+    parser.add_argument("--model", default=None, help="Model id, or 'auto' (core runtime)")
+    parser.add_argument("--max-steps", type=int, default=40, help="Max steps per core turn (default 40)")
+    parser.add_argument("--list-models", action="store_true", help="Print core model catalog and measured stats")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("setup", help="Configure BYOK keys (~/.nina/.env) and provider (~/.nina/config.yaml)")
     sub.add_parser("model", help="Discover and select a live chat model from your provider")
@@ -865,6 +897,30 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["NINA_APPROVAL_MODE"] = str(args.approve)
 
     try:
+        if args.command == "chat" and not args.legacy:
+            if args.tui:
+                cfg = load_config()
+                vault = NinaVault()
+                kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
+                from .legacy.tui import NinaTui  # noqa: PLC0415
+                return NinaTui(kernel, vault, session_id=args.session).run()
+            return run_core(_core_argv(args))
+        if args.command is None and not args.legacy:
+            if args.tui and sys.stdin.isatty() and sys.stdout.isatty():
+                try:
+                    import prompt_toolkit  # noqa: F401
+                    from .legacy.tui import NinaTui  # noqa: PLC0415
+
+                    cfg = load_config()
+                    vault = NinaVault()
+                    kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
+                    return NinaTui(kernel, vault, session_id=args.session).run()
+                except (ImportError, EOFError, OSError):
+                    pass
+            if not args.tui:
+                return run_core(_core_argv(args))
+            return run_repl(session_id=args.session)
+
         if args.command == "theme":
             return cmd_theme(getattr(args, "theme_name", "") or "")
         if args.command == "setup":
@@ -903,7 +959,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{GREEN}Vault snapshot restored:{RESET} {counts}")
             return 0
         if args.command == "kb":
-            from .providers import embed_text
+            from .legacy.providers import embed_text
             from .storage_backends import reindex_kb_embeddings
 
             cfg = load_config()
@@ -935,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "mcp":
             from .presets import install_preset, list_presets
-            from .tools import ToolContext, tool_external_call
+            from .legacy.tools import ToolContext, tool_external_call
 
             cfg = load_config()
             if args.mcp_action == "list":
@@ -1014,7 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
             kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
             if not args.tui:
                 return run_repl(session_id=args.session)
-            from .tui import NinaTui  # noqa: PLC0415
+            from .legacy.tui import NinaTui  # noqa: PLC0415
             tui = NinaTui(kernel, vault, session_id=args.session)
             return tui.run()
 
@@ -1032,7 +1088,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.tui and sys.stdin.isatty() and sys.stdout.isatty():
             try:
                 import prompt_toolkit  # noqa: F401
-                from .tui import NinaTui  # noqa: PLC0415
+                from .legacy.tui import NinaTui  # noqa: PLC0415
 
                 cfg = load_config()
                 vault = NinaVault()

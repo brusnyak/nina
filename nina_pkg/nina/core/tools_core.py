@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from nina.tools import ALLOWED_COMMANDS, BLOCKED_GIT_SUBCOMMANDS, FORBIDDEN_ARG_TOKENS, _glob_to_regex, _iter_repo_files, resolve_safe_path
+from ..guard import ALLOWED_COMMANDS, BLOCKED_GIT_SUBCOMMANDS, FORBIDDEN_ARG_TOKENS, _glob_to_regex, _iter_repo_files, resolve_safe_path
 
 from .registry import Registry
 from .types import Tool, ToolCtx
@@ -201,5 +201,5 @@ def tool_search_tool(registry: Registry) -> Tool:
         return {"ok": True, "tools": [{"name": t.name, "description": t.description, "parameters": t.schema} for t in found],
                 "note": "These tools are now callable."}
 
-    return Tool("tool_search", "Find additional tools by keyword (memory, web, github, ...). Found tools become callable on the next step.",
+    return Tool("tool_search", "Find additional tools by keyword (memory, web, github, release codes, external services). Call this FIRST when you need data or a capability that is not in the visible tools; returned tools become callable on the next step.",
                 _obj({"query": S}, []), run, "read")

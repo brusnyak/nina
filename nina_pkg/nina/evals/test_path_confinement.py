@@ -7,10 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from nina.tools import resolve_safe_path, tool_fs_write, tool_fs_read
+from nina.legacy.tools import resolve_safe_path, tool_fs_write, tool_fs_read
 from nina.config import NinaConfig
 from nina.vault import NinaVault
-from nina.tools import ToolContext
+from nina.legacy.tools import ToolContext
 
 
 class TestPathConfinementProbe(unittest.TestCase):

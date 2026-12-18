@@ -9,8 +9,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nina.config import NinaConfig
-from nina.kernel import NinaKernel
-from nina.tools import (
+from nina.legacy.kernel import NinaKernel
+from nina.legacy.tools import (
     ToolContext,
     execute_tool,
     resolve_safe_path,
@@ -117,7 +117,7 @@ class TestToolsAndKernel(unittest.TestCase):
                 },
             ]
 
-            with patch("nina.kernel.chat_completion", side_effect=responses):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=responses):
                 res = kernel.run_turn("Update mod.py")
 
             self.assertTrue(len(res.rolled_back) >= 1)
@@ -157,7 +157,7 @@ class TestToolsAndKernel(unittest.TestCase):
     def test_security_audit_and_hardening_guards(self) -> None:
         import os
         from nina.skills.security_audit import run_audit
-        from nina.tools import _sanitized_subprocess_env, tool_external_call, tool_fs_write
+        from nina.legacy.tools import _sanitized_subprocess_env, tool_external_call, tool_fs_write
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -234,7 +234,7 @@ class TestToolsAndKernel(unittest.TestCase):
             cfg = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b", max_steps=4)
             kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_skill")
 
-            from nina.voc import VocDecision
+            from nina.legacy.voc import VocDecision
 
             # Prompt matching security_audit skill
             voc = VocDecision(
@@ -292,14 +292,14 @@ class TestToolsAndKernel(unittest.TestCase):
                     "raw_message": {"role": "assistant", "content": "Found 0 Python files in the sandbox."},
                 }
 
-            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
                 res = kernel.run_turn("List Python files")
 
             self.assertEqual(res.content, "Found 0 Python files in the sandbox.")
             self.assertIsNone(seen_tools_args[-1])
 
     def test_kernel_max_steps_exhaustion_and_org_ticket_failure_isolation(self) -> None:
-        from nina.org import run_elastic_org_plan
+        from nina.legacy.org import run_elastic_org_plan
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -341,7 +341,7 @@ class TestToolsAndKernel(unittest.TestCase):
                     "raw_message": {"role": "assistant", "content": None, "tool_calls": []},
                 }
 
-            with patch("nina.kernel.chat_completion", side_effect=always_calls):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=always_calls):
                 res = kernel.run_turn("Edit m.py")
 
             self.assertTrue(len(res.rolled_back) >= 1)
@@ -351,7 +351,7 @@ class TestToolsAndKernel(unittest.TestCase):
 
             # Org ticket transient failure marks ticket 'failed' instead of crashing run
             ctx = ToolContext(workdir=root, cfg=cfg, vault=vault)
-            with patch("nina.org.chat_completion", side_effect=RuntimeError("API 503")):
+            with patch("nina.legacy.org.chat_completion", side_effect=RuntimeError("API 503")):
                 run = run_elastic_org_plan(
                     "Audit workspace",
                     [{"role_name": "Researcher", "title": "Check docs", "brief": "Read files"}],
@@ -421,7 +421,7 @@ class TestToolsAndKernel(unittest.TestCase):
                     "raw_message": {"role": "assistant", "content": "Verified final answer."},
                 }
 
-            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
                 res = kernel.run_turn("Check work")
 
             self.assertEqual(len(seen_msgs), 2)
@@ -429,7 +429,7 @@ class TestToolsAndKernel(unittest.TestCase):
             self.assertEqual(res.content, "Verified final answer.")
 
     def test_parse_tool_calls_malformed_json_and_kernel_recovery(self) -> None:
-        from nina.providers import _parse_tool_calls
+        from nina.legacy.providers import _parse_tool_calls
 
         raw_calls = [
             {
@@ -474,7 +474,7 @@ class TestToolsAndKernel(unittest.TestCase):
                     "raw_message": {"role": "assistant", "content": "Recovered after re-emitting JSON."},
                 }
 
-            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
                 res = kernel.run_turn("Read a.py")
 
             self.assertEqual(res.content, "Recovered after re-emitting JSON.")
@@ -556,7 +556,7 @@ class TestToolsAndKernel(unittest.TestCase):
                     "raw_message": {"role": "assistant", "content": "Updated notes.txt."},
                 }
 
-            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
                 res = kernel.run_turn("Update notes.txt")
 
             self.assertEqual(res.content, "Updated notes.txt.")
@@ -605,7 +605,7 @@ class TestToolsAndKernel(unittest.TestCase):
                     "raw_message": {"role": "assistant", "content": "Should not reach"},
                 }
 
-            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
                 with self.assertRaises(KeyboardInterrupt):
                     kernel.run_turn("Edit app.py", cancel_event=cancel_ev)
 
@@ -613,7 +613,7 @@ class TestToolsAndKernel(unittest.TestCase):
 
     def test_fs_patch_line_hints_and_presenter_target(self) -> None:
         from nina.presenter import format_tool_line
-        from nina.tools import tool_fs_patch
+        from nina.legacy.tools import tool_fs_patch
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -675,7 +675,7 @@ class TestToolsAndKernel(unittest.TestCase):
                     "raw_message": {"role": "assistant", "content": "Recovered cleanly after compaction and loop hint."},
                 }
 
-            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
                 res = kernel.run_turn("Update app.py")
 
             self.assertEqual(len(calls_seen), 4)

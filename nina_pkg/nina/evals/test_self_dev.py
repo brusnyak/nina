@@ -24,8 +24,8 @@ if str(NINA_PKG) not in sys.path:
     sys.path.insert(0, str(NINA_PKG))
 
 from nina.config import NinaConfig  # noqa: E402
-from nina.kernel import _synthesize_from_tools  # noqa: E402
-from nina.tools import ToolContext, execute_tool  # noqa: E402
+from nina.legacy.kernel import _synthesize_from_tools  # noqa: E402
+from nina.legacy.tools import ToolContext, execute_tool  # noqa: E402
 from nina.vault import NinaVault  # noqa: E402
 
 
@@ -213,7 +213,7 @@ class TestSelfDev(unittest.TestCase):
 def test_synthesize_from_tools_never_empty() -> None:
     """Regression: empty model synthesis after tool calls must still produce
     a real answer listing what was done (root cause of 'Completed.')."""
-    from nina.kernel import _synthesize_from_tools
+    from nina.legacy.kernel import _synthesize_from_tools
 
     trace = [
         {"name": "fs_glob", "mode": "parallel_read", "ok": True, "duration_ms": 12},
@@ -231,7 +231,7 @@ def test_synthesize_from_tools_never_empty() -> None:
 
 def test_synthesize_from_tools_empty_trace() -> None:
     """Empty tool trace yields an honest non-empty answer (not 'Completed.')."""
-    from nina.kernel import _synthesize_from_tools
+    from nina.legacy.kernel import _synthesize_from_tools
 
     out = _synthesize_from_tools([])
     assert isinstance(out, str)

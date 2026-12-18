@@ -16,7 +16,7 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
-from .theme import cycle_theme, get_theme
+from ..theme import cycle_theme, get_theme
 
 MARK = "❍"
 SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -29,7 +29,7 @@ def _now() -> str:
 
 def get_slash_commands() -> list[dict[str, Any]]:
     """Return canonical slash commands including TUI-local controls."""
-    from .gateway import SLASH_SPECS
+    from ..gateway import SLASH_SPECS
 
     specs = [dict(s) for s in SLASH_SPECS]
     seen = {s["cmd"] for s in specs}
@@ -113,7 +113,7 @@ def render_markdown_fragments(text: str) -> list[tuple[str, str]]:
 
 def render_tool_fragments(trace: dict[str, Any]) -> list[tuple[str, str]]:
     """Format one streamed/completed tool trace with Lingonberry semantic colors."""
-    from .presenter import format_duration
+    from ..presenter import format_duration
 
     ok = bool(trace.get("ok", False))
     name = str(trace.get("name") or "tool")
@@ -135,7 +135,7 @@ def render_turn(
     skip_tools: bool = False,
 ) -> list[tuple[str, str]]:
     """Render one assistant turn as a list of (style, text) fragments."""
-    from .presenter import format_status_footer, reasoning_excerpt
+    from ..presenter import format_status_footer, reasoning_excerpt
 
     frags: list[tuple[str, str]] = []
 
@@ -254,8 +254,8 @@ class NinaTui:
                 self.frags.append(("class:page", "\n"))
 
     def _build_welcome_fragments(self) -> list[tuple[str, str]]:
-        from . import get_version_info
-        from .config import load_config
+        from .. import get_version_info
+        from ..config import load_config
 
         ver = get_version_info()["display"]
         try:
@@ -585,8 +585,8 @@ class NinaTui:
     # -- Rendering --------------------------------------------------------
 
     def _render_banner(self) -> list[tuple[str, str]]:
-        from . import get_version_info
-        from .config import load_config
+        from .. import get_version_info
+        from ..config import load_config
 
         ver = get_version_info()["display"]
         try:
@@ -662,7 +662,7 @@ class NinaTui:
         return frags
 
     def _render_status(self) -> list[tuple[str, str]]:
-        from .config import load_config
+        from ..config import load_config
         from .providers import get_provider_cooldowns
 
         try:
@@ -722,7 +722,7 @@ class NinaTui:
         self._invalidate_ui()
 
     def _cycle_theme_direct(self) -> None:
-        from .config import load_config, save_config
+        from ..config import load_config, save_config
 
         next_name = cycle_theme(self.theme.name)
         self.theme = get_theme(next_name)
@@ -942,7 +942,7 @@ class NinaTui:
 
                 self._schedule_ui(_aborted)
             except BaseException as err:  # noqa: BLE001
-                from .config import mask_secrets
+                from ..config import mask_secrets
 
                 safe_err = mask_secrets(str(err))
 
@@ -965,7 +965,7 @@ class NinaTui:
         t.start()
 
     def _apply_slash_result(self, text: str, slash_res: Any, cfg: Any) -> None:
-        from .config import load_config
+        from ..config import load_config
         from .kernel import NinaKernel
 
         if slash_res.handled:
@@ -1004,8 +1004,8 @@ class NinaTui:
         self._invalidate_ui()
 
     def _handle_slash(self, text: str) -> None:
-        from .config import load_config, mask_secrets
-        from .gateway import dispatch_slash_command
+        from ..config import load_config, mask_secrets
+        from ..gateway import dispatch_slash_command
 
         clean = text.strip()
         if clean == "/help":

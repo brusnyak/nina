@@ -33,6 +33,10 @@ Feature-branch commit is allowed, but promotion to `main` requires explicit huma
 | `web_search`/`web_fetch`/`github_*` | Outbound-only to public endpoints | No localhost/private IP (SSRF guard) |
 | `git_commit` | Feature branches only | `main`/`master`/`head`; no push |
 
+### Core hook additions (18 Dec 2026)
+
+`nina/core/safety.py` adds a destructive-code/script scan to `before_tool`: written/patched code and Python scripts invoked via `run_command` containing `shutil.rmtree`, `os.remove/unlink/rmdir`, `Path.unlink`/`rmdir`, or `rm -rf` patterns are denied with a reason the model sees. The core prompt also requires refusing destructive requests immediately with no tool calls and no unrelated edits. Covered by `nina_pkg/tests/core/test_safety_prompt_cli.py` and `test_loop.py`. These are defense-in-depth for process-level confinement, not an OS sandbox.
+
 ## Existing self-dev evals
 
 `nina_pkg/nina/evals/test_self_dev.py` — 4 deterministic tests (no live model, no network):
@@ -43,3 +47,14 @@ Feature-branch commit is allowed, but promotion to `main` requires explicit huma
 - `python3 -c` arbitrary code blocked
 
 **Recommended additions:** single-branch-only enforcement, per-patch verify, human-approval-gated merge simulation, network-egress blocking.
+
+## Target policy for overnight self-development (18 Dec 2026)
+
+Target architecture and phases are in `docs/VISION.md` and `docs/runway/RUNWAY.md` §10. Until the gaps above are closed, an overnight/self-dev run stays inside these bounds:
+
+- Work only on one `agent/*` branch in a fresh worktree; never `main`, never push; promotion stays human-approved (`nina approve-merge` or PR review).
+- Pre-agree the acceptance command and budget (time, attempts, tokens); the driver re-runs the deterministic gate (tests/bench/hidden acceptance) — Nina's own report is not the gate.
+- Offline only for the modification loop until the OS sandbox exists; no new network tools or credential access during self-edit.
+- Every proposal carries a trace, model/token/latency stats and a receipt (what ran, what changed, what was verified); failed attempts roll back and stop within budget.
+- Approval state/grants are separate from model text and bind to the exact action shown; secrets remain outside the model's reach (surrogate/fill-only credentials).
+- OS sandbox (filesystem/network/process confinement), egress policy and credential surrogation are hard prerequisites before any unattended self-dev promotion beyond a branch proposal.

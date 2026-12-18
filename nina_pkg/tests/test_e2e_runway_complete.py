@@ -28,7 +28,7 @@ from nina.storage_backends import (
     migrate_vault_to_postgres,
     reindex_kb_embeddings,
 )
-from nina.tools import ToolContext, execute_tool
+from nina.legacy.tools import ToolContext, execute_tool
 from nina.vault import NinaVault
 
 

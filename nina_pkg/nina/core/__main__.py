@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..config import core_home, core_runtime_settings
 from . import models
 from .llm import LLMError, llm_from_env
 from .loop import run_turn
@@ -29,12 +30,14 @@ def build(workdir: Path, home: Path, as_json: bool):
     return reg, ctx
 
 
-def resolve_model(requested: str | None, prompt: str, home: Path) -> str:
+def resolve_model(requested: str | None, prompt: str, home: Path, config_model: str = "") -> str:
     req = (requested or "").strip()
     if req and req.lower() != "auto":
         return req
     if not req and os.environ.get("NINA_MODEL"):
         return os.environ["NINA_MODEL"]
+    if not req and config_model:
+        return config_model
     return models.choose_model(prompt=prompt, home=home, requested="auto")
 
 
@@ -42,25 +45,27 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="nina.core")
     ap.add_argument("-p", "--prompt")
     ap.add_argument("--workdir", default=".")
-    ap.add_argument("--home", default=str(Path.home() / ".nina"))
+    ap.add_argument("--home", default=None, help="Nina home (default: NINA_HOME or ~/.nina)")
     ap.add_argument("--model", help="model id, or 'auto' to route by task class from measured results")
     ap.add_argument("--session", default="main")
     ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--json", action="store_true", help="JSONL events on stdout (machine interface)")
     ap.add_argument("--list-models", action="store_true", help="print the model catalog and measured stats")
     a = ap.parse_args(argv)
-    workdir, home = Path(a.workdir).resolve(), Path(a.home)
+    workdir, home = Path(a.workdir).resolve(), core_home(a.home)
     if a.list_models:
         print(models.describe(home))
         return 0
+    settings = core_runtime_settings(home)
     reg, ctx = build(workdir, home, a.json)
     session = Session(home / "sessions" / f"{a.session}.jsonl")
     system, hook = build_system(workdir), default_before_tool(workdir)
 
     def one(prompt: str) -> int:
-        model = resolve_model(a.model, prompt, home)
+        model = resolve_model(a.model, prompt, home, config_model=settings["model"])
         try:
-            llm = llm_from_env(model)
+            llm = llm_from_env(model, key_env=settings["key_env"], base_url=settings["base_url"],
+                              alt_envs=settings["alt_envs"])
         except LLMError as e:
             print(f"error: {e}")
             return 2

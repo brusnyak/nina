@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nina.bridge import main as bridge_main
 from nina.config import NinaConfig
 from nina.daemon import run_pulse_sweep
-from nina.kernel import NinaKernel
-from nina.tools import tool_web_fetch, tool_web_search, validate_public_url
+from nina.legacy.kernel import NinaKernel
+from nina.legacy.tools import tool_web_fetch, tool_web_search, validate_public_url
 from nina.vault import NinaVault
 
 
@@ -123,14 +123,14 @@ class TestDaemonAndBridge(unittest.TestCase):
             '<div class="result"><a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs">Example Docs</a>'
             '<a class="result__snippet">Official documentation summary.</a></div>'
         )
-        with patch("nina.tools.urllib.request.urlopen", return_value=_FakeHttpResponse(ddg_html)):
+        with patch("nina.legacy.tools.urllib.request.urlopen", return_value=_FakeHttpResponse(ddg_html)):
             res = tool_web_search("example docs", max_results=3)
             self.assertEqual(len(res["results"]), 1)
             self.assertEqual(res["results"][0]["url"], "https://example.com/docs")
 
         sample_html = "<html><head><title>Nina Docs</title><script>evil()</script></head><body><p>Hello web!</p></body></html>"
-        with patch("nina.tools.validate_public_url", side_effect=lambda u: u):
-            with patch("nina.tools.urllib.request.build_opener") as mock_opener:
+        with patch("nina.legacy.tools.validate_public_url", side_effect=lambda u: u):
+            with patch("nina.legacy.tools.urllib.request.build_opener") as mock_opener:
                 mock_opener.return_value.open.return_value = _FakeHttpResponse(sample_html)
                 fetched = tool_web_fetch("https://example.com/page")
                 self.assertEqual(fetched["title"], "Nina Docs")
@@ -166,7 +166,7 @@ class TestDaemonAndBridge(unittest.TestCase):
                     return calls.pop(0)
                 raise KeyboardInterrupt()
 
-            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
                 with self.assertRaises(KeyboardInterrupt):
                     kernel.run_turn("edit app.py")
 
@@ -257,7 +257,7 @@ class TestDaemonAndBridge(unittest.TestCase):
                     "usage": {"total_tokens": 8},
                     "raw_message": {"role": "assistant", "content": "Ready."},
                 }
-                with patch("nina.kernel.chat_completion", return_value=fake_reply):
+                with patch("nina.legacy.kernel.chat_completion", return_value=fake_reply):
                     res = dispatch_envelope(env, cfg=cfg, vault=vault)
                 self.assertEqual(res.content, "Ready.")
                 msgs = vault.get_recent_messages("sms:+15550001111")
@@ -342,7 +342,7 @@ class TestDaemonAndBridge(unittest.TestCase):
                 "usage": {"total_tokens": 42},
                 "raw_message": {"role": "assistant", "content": "Done."},
             }
-            with patch("nina.kernel.chat_completion", return_value=fake_reply):
+            with patch("nina.legacy.kernel.chat_completion", return_value=fake_reply):
                 tg_reply, emoji_r, _ = handle_msg(777, 2, "say hi")
             self.assertIn("Done.", tg_reply)
             self.assertIn("◇ nvidia/nemotron-3.5-lightning-30b-a3b via nvidia", tg_reply)
@@ -390,7 +390,7 @@ class TestDaemonAndBridge(unittest.TestCase):
                 buf = io.StringIO()
                 with (
                     patch.dict(os.environ, {"NINA_WORKDIR": tmp}, clear=False),
-                    patch("nina.kernel.chat_completion", side_effect=fake_chat),
+                    patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat),
                     redirect_stdout(buf),
                 ):
                     rc = bridge_main(["turn", "--prompt", "find txt", "--stream"])

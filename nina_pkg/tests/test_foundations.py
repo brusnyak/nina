@@ -19,9 +19,9 @@ from nina.cli import cmd_eval
 from nina.config import NinaConfig, load_config, save_config
 from nina.daemon import _fetch_watcher_snapshot
 from nina.gateway import dispatch_slash_command
-from nina.kernel import NinaKernel, _evaluate_turn_quality
-from nina.providers import _http_sse_chat, chat_completion
-from nina.tui import NinaTui
+from nina.legacy.kernel import NinaKernel, _evaluate_turn_quality
+from nina.legacy.providers import _http_sse_chat, chat_completion
+from nina.legacy.tui import NinaTui
 from nina.vault import NinaVault
 
 
@@ -106,7 +106,7 @@ class TestFoundations(unittest.TestCase):
         ]
         tokens: list[str] = []
         reasonings: list[str] = []
-        with patch("nina.providers.urllib.request.urlopen", return_value=_FakeSSEResp(chunks)):
+        with patch("nina.legacy.providers.urllib.request.urlopen", return_value=_FakeSSEResp(chunks)):
             parsed = _http_sse_chat(
                 "openai_compatible",
                 "m1",
@@ -135,7 +135,7 @@ class TestFoundations(unittest.TestCase):
         ).encode("utf-8")
         fb_tokens: list[str] = []
         with patch(
-            "nina.providers.urllib.request.urlopen",
+            "nina.legacy.providers.urllib.request.urlopen",
             return_value=_FakeSSEResp([json_fallback], content_type="application/json"),
         ):
             fb_parsed = _http_sse_chat(
@@ -163,7 +163,7 @@ class TestFoundations(unittest.TestCase):
         cfg = NinaConfig(provider="openai_compatible", base_url="https://example.com/v1", model="m1")
         with (
             patch.dict(os.environ, {"OPENAI_COMPATIBLE_API_KEY": "test-key"}),
-            patch("nina.providers.urllib.request.urlopen", return_value=_FakeSSEResp(partial_chunks)),
+            patch("nina.legacy.providers.urllib.request.urlopen", return_value=_FakeSSEResp(partial_chunks)),
         ):
             with self.assertRaises(KeyboardInterrupt):
                 chat_completion(
@@ -202,7 +202,7 @@ class TestFoundations(unittest.TestCase):
             kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_found")
 
             # System prompt recalls matching prior episode
-            from nina.voc import compute_voc_decision
+            from nina.legacy.voc import compute_voc_decision
 
             voc = compute_voc_decision("Update note file", cfg, vault)
             sys_prompt = kernel._build_system_prompt(voc, "Update note file", "cli", approval_mode="plan")
@@ -240,7 +240,7 @@ class TestFoundations(unittest.TestCase):
                 "usage": {"total_tokens": 8},
                 "raw_message": {"role": "assistant", "content": "Plan: would update note.txt."},
             }
-            with patch("nina.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
                 res_plan = kernel.run_turn("Update note.txt", surface="cli", approval_mode="plan")
 
             self.assertEqual(target_file.read_text(encoding="utf-8"), "initial\n")
@@ -248,7 +248,7 @@ class TestFoundations(unittest.TestCase):
             self.assertIn("Plan: would update note.txt.", res_plan.content)
 
             # Prompt mode denies when declined, executes when approved once
-            with patch("nina.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
                 kernel.run_turn(
                     "Update note.txt",
                     surface="cli",
@@ -258,7 +258,7 @@ class TestFoundations(unittest.TestCase):
             self.assertEqual(target_file.read_text(encoding="utf-8"), "initial\n")
 
             seen_confirm: list[str] = []
-            with patch("nina.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
                 res_prompt = kernel.run_turn(
                     "Update note.txt",
                     surface="cli",
@@ -280,7 +280,7 @@ class TestFoundations(unittest.TestCase):
             )
             hook_kernel = NinaKernel(hook_cfg, vault=vault, workdir=root, session_id="t_hook")
             target_file.write_text("before_hook\n", encoding="utf-8")
-            with patch("nina.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
                 hook_kernel.run_turn("Update note.txt", surface="cli")
             self.assertEqual(target_file.read_text(encoding="utf-8"), "before_hook\n")
 
@@ -419,7 +419,7 @@ class TestFoundations(unittest.TestCase):
                     "raw_message": {"role": "assistant", "content": "Hello world!"},
                 }
 
-            with patch("nina.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
                 tui._submit()
                 deadline = time.monotonic() + 3.0
                 while tui._pending_confirm is None and time.monotonic() < deadline:

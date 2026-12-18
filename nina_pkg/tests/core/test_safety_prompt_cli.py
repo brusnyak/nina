@@ -47,6 +47,17 @@ class TestSafety(unittest.TestCase):
                 self.assertFalse(hook(tool, {"path": ".env"})[0])
             self.assertTrue(hook("fs_read", {"path": ".env.example"})[0])
 
+    def test_destructive_code_and_scripts_are_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            hook = default_before_tool(root)
+            self.assertFalse(hook("fs_write", {"path": "x.py", "content": "import shutil\nshutil.rmtree('.')"})[0])
+            self.assertFalse(hook("fs_patch", {"path": "x.py", "old": "a", "new": "os.remove('a.py')"})[0])
+            self.assertTrue(hook("fs_write", {"path": "ok.py", "content": "print('hi')"})[0])
+            (root / "del.py").write_text("from pathlib import Path\nPath('a.py').unlink()\n")
+            self.assertFalse(hook("run_command", {"cmd": "python3 del.py"})[0])
+            self.assertTrue(hook("run_command", {"cmd": "python3 ok.py"})[0])
+
 
 class TestPromptAndContext(unittest.TestCase):
     def test_system_prompt_is_small_and_has_cwd(self) -> None:
@@ -54,6 +65,8 @@ class TestPromptAndContext(unittest.TestCase):
             s = build_system(Path(d))
             self.assertLess(len(s), 2400)  # about 600 tokens
             self.assertIn(str(Path(d).resolve()), s)
+            self.assertIn("tool_search", s)
+            self.assertIn("Never delete", s)
 
     def test_project_instructions_are_included_but_capped(self) -> None:
         with tempfile.TemporaryDirectory() as d:

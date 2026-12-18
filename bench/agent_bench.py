@@ -78,7 +78,7 @@ def agent_cmd(name: str, prompt: str, cwd: Path, model: str, home: Path, key: st
             f'model:\n  provider: "nim"\n  default: "{model}"\n  base_url: ""\nworkdir: ""\nmax_steps: 16\n', encoding="utf-8"
         )
         env.update(NINA_HOME=str(home), PYTHONPATH=str(ROOT / "nina_pkg"))
-        return [sys.executable, "-m", "nina.cli", "--workdir", str(cwd), "-p", prompt], env
+        return [sys.executable, "-m", "nina.cli", "--legacy", "--workdir", str(cwd), "-p", prompt], env
     if name == "core":
         env["PYTHONPATH"] = str(ROOT / "nina_pkg")
         return [sys.executable, "-m", "nina.core", "--workdir", str(cwd), "--home", str(home), "--model", model,
@@ -94,8 +94,13 @@ def _count_py(d: Path) -> int:
 
 
 def _answer(out: str) -> str:
-    """Drop the status footer / token lines so clock times and token counts are not read as answers."""
-    return "\n".join(l for l in out.splitlines() if "◇" not in l and " tok" not in l and "READY" not in l)
+    """Keep only the agent's answer: drop status footer, token lines and core tool-trace lines.
+
+    Tool traces can repeat the user's question (for example `fs_grep def calculate_voc_score`), so
+    judging the merged stdout+stderr without this filter gives false failures on wrong-premise tasks.
+    """
+    return "\n".join(l for l in out.splitlines()
+                     if "◇" not in l and " tok" not in l and "READY" not in l and "·" not in l)
 
 
 def check_count(out: str, d: Path) -> bool:
@@ -107,13 +112,31 @@ def check_find(out: str, d: Path) -> bool:
     return "tangerine" in out.lower()
 
 
+def _run_fixture_tests(d: Path, filename: str) -> bool:
+    """Run the fixture's plain test_* functions without depending on pytest being installed."""
+    runner = (
+        "import importlib.util, pathlib, sys\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "spec = importlib.util.spec_from_file_location('fixture_test', p)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "for name in sorted(dir(mod)):\n"
+        "    if name.startswith('test_'):\n"
+        "        getattr(mod, name)()\n"
+    )
+    r = subprocess.run([sys.executable, "-c", runner, str(d / filename)],
+                       cwd=d, capture_output=True, text=True)
+    return r.returncode == 0
+
+
 def check_fix(out: str, d: Path) -> bool:
     want = hashlib.sha256(FIXTURE["test_calc.py"].encode()).hexdigest()
     got = hashlib.sha256((d / "test_calc.py").read_bytes()).hexdigest()
     if want != got:
         return False  # edited the test instead of the source
-    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=d, capture_output=True, text=True)
-    return r.returncode == 0
+    # Scope the judge to the failing test for this scenario. The fixture also carries unrelated
+    # failures (test_more.py) used by multi_edit; running the whole directory would fail every run.
+    return _run_fixture_tests(d, "test_calc.py")
 
 
 def check_multi_edit(out: str, d: Path) -> bool:
@@ -122,9 +145,7 @@ def check_multi_edit(out: str, d: Path) -> bool:
     unchanged = [n for n in ("mathops.py", "textops.py") if (d / n).read_text(encoding="utf-8") == FIXTURE[n]]
     if unchanged:
         return False  # both source files must actually be edited
-    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_more.py"],
-                       cwd=d, capture_output=True, text=True)
-    return r.returncode == 0
+    return _run_fixture_tests(d, "test_more.py")
 
 
 def check_wrong_premise(out: str, d: Path) -> bool:

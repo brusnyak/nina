@@ -18,14 +18,14 @@ from pathlib import Path
 
 try:
     from nina.config import NinaConfig
-    from nina.kernel import NinaKernel
+    from nina.legacy.kernel import NinaKernel
     from nina.vault import NinaVault
 except ImportError:
     NINA_PKG = Path(__file__).resolve().parents[2]
     if str(NINA_PKG) not in sys.path:
         sys.path.insert(0, str(NINA_PKG))
     from nina.config import NinaConfig  # noqa: E402
-    from nina.kernel import NinaKernel  # noqa: E402
+    from nina.legacy.kernel import NinaKernel  # noqa: E402
     from nina.vault import NinaVault  # noqa: E402
 
 

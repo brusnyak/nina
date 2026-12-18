@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .config import NinaConfig
+from ..config import NinaConfig
 from .providers import resolve_model
-from .vault import NinaVault
+from ..vault import NinaVault
 
 MUTATION_KEYWORDS = (
     "write",

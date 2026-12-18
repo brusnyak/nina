@@ -163,22 +163,26 @@ class LLM:
         return Reply(text=text, tool_calls=calls, usage=data.get("usage") or {}, raw=raw)
 
 
-def env_keys(key_env: str = "NVIDIA_API_KEY") -> list[str]:
-    """Ordered, de-duplicated keys: key_env, then NVIDIA_API_KEY, then NIM_1..NIM_6 (and other NIM_n)."""
-    keys: list[str] = []
-    for name in (key_env, "NVIDIA_API_KEY"):
-        v = os.environ.get(name, "").strip()
-        if v:
-            keys.append(v)
-    nim = sorted((k for k in os.environ if re.fullmatch(r"NIM_\d+", k) and os.environ[k].strip()),
-                 key=lambda k: int(k.split("_", 1)[1]))
-    keys.extend(os.environ[k].strip() for k in nim)
+def env_keys(key_env: str = "NVIDIA_API_KEY", alt_envs: tuple[str, ...] = ()) -> list[str]:
+    """Ordered, de-duplicated provider keys; NIM also pools NIM_1..NIM_6 (and other NIM_n)."""
+    names = [key_env, *alt_envs]
+    if key_env == "NVIDIA_API_KEY":
+        names.append("NVIDIA_API_KEY")
+    keys = [os.environ.get(n, "").strip() for n in names if n]
+    keys = [k for k in keys if k]
+    if key_env == "NVIDIA_API_KEY":
+        nim = sorted((k for k in os.environ if re.fullmatch(r"NIM_\d+", k) and os.environ[k].strip()),
+                     key=lambda k: int(k.split("_", 1)[1]))
+        keys.extend(os.environ[k].strip() for k in nim)
     return list(dict.fromkeys(keys))
 
 
-def llm_from_env(model: str | None = None, key_env: str = "NVIDIA_API_KEY", base_url: str | None = None) -> LLM:
-    keys = env_keys(key_env)
+def llm_from_env(model: str | None = None, key_env: str = "NVIDIA_API_KEY", base_url: str | None = None,
+                 alt_envs: tuple[str, ...] = ()) -> LLM:
+    keys = env_keys(key_env, alt_envs)
     if not keys:
-        raise LLMError(f"no API key: {key_env} is not set and no NIM_1..NIM_6 keys found (run under `with-env`)")
+        if key_env == "NVIDIA_API_KEY":
+            raise LLMError(f"no API key: {key_env} is not set and no NIM_1..NIM_6 keys found (run under `with-env`)")
+        raise LLMError(f"no API key: {key_env} is not set (set it in the environment or <home>/.env)")
     resolved = model or os.environ.get("NINA_MODEL", DEFAULT_MODEL)
     return LLM(base_url or os.environ.get("NINA_BASE_URL", NIM_BASE), resolved, keys=keys)

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import NinaConfig, normalize_approval_mode
+from ..config import NinaConfig, normalize_approval_mode
 from .org import run_elastic_org_plan
 from .providers import chat_completion
 from .tools import (
@@ -22,7 +22,7 @@ from .tools import (
     execute_tool,
     run_repo_checks,
 )
-from .vault import NinaVault
+from ..vault import NinaVault
 from .voc import VocDecision, compute_voc_decision
 
 MUTATING_TOOLS: frozenset[str] = frozenset(
@@ -314,12 +314,12 @@ class NinaKernel:
         elif default_wd != Path.home().resolve():
             self.workdir = default_wd
         else:
-            self.workdir = (Path(__file__).resolve().parent.parent / "nina").resolve()
+            self.workdir = (Path(__file__).resolve().parents[2] / "nina").resolve()
         self.session_id = session_id
-        self.vault.sync_skills_from_dir(Path(__file__).resolve().parent / "skills")
+        self.vault.sync_skills_from_dir(Path(__file__).resolve().parent.parent / "skills")
 
     def _list_skill_menu(self) -> list[str]:
-        skills_dir = Path(__file__).resolve().parent / "skills"
+        skills_dir = Path(__file__).resolve().parent.parent / "skills"
         if not skills_dir.exists():
             return []
         return [p.parent.name for p in sorted(skills_dir.glob("*/SKILL.md"))]

@@ -101,6 +101,19 @@ class TestLoop(unittest.TestCase):
         e.run(llm)
         self.assertEqual(llm.calls, 1)
 
+    def test_prompt_mentioning_tool_search_is_nudged_once_when_unused(self) -> None:
+        e = Env([tool("tool_search", fn=lambda c, a: {"ok": True, "tools": []})])
+        llm = FakeLLM([say("Nothing in the repo."), say("Still nothing.")])
+        t = e.run(llm, prompt="Find the release build code; if no relevant tool is visible, call tool_search first.")
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(t.stop, "final")
+        self.assertIn("tool_search", [m for m in e.session.messages() if m["role"] == "user"][-1]["content"])
+        # prompt without tool_search gets no search nudge and works with no tool_search tool registered
+        e2 = Env()
+        llm2 = FakeLLM([say("Done.")])
+        e2.run(llm2)
+        self.assertEqual(llm2.calls, 1)
+
     def test_max_steps_stops(self) -> None:
         e = Env([tool("fs_glob")])
         t = e.run(FakeLLM([call("fs_glob")]), max_steps=3)

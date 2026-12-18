@@ -12,8 +12,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nina.config import NinaConfig
-from nina.kernel import NinaKernel
-from nina.tui import (
+from nina.legacy.kernel import NinaKernel
+from nina.legacy.tui import (
     NinaTui,
     filter_slash_commands,
     render_markdown_fragments,
@@ -49,7 +49,7 @@ class _FakeApp:
 
 class TestTuiAndUpdater(unittest.TestCase):
     def test_no_textual_call_from_thread_in_tui(self) -> None:
-        src = (Path(__file__).resolve().parents[1] / "nina" / "tui.py").read_text(encoding="utf-8")
+        src = (Path(__file__).resolve().parents[1] / "nina" / "legacy" / "tui.py").read_text(encoding="utf-8")
         self.assertNotIn("call_from_thread", src)
 
     def test_slash_command_filtering_and_markdown_rendering(self) -> None:
@@ -92,7 +92,7 @@ class TestTuiAndUpdater(unittest.TestCase):
                 "raw_message": {"role": "assistant", "content": "Ready."},
             }
 
-            with patch("nina.kernel.chat_completion", return_value=fake_reply):
+            with patch("nina.legacy.kernel.chat_completion", return_value=fake_reply):
                 tui._submit()
                 if tui.worker_thread is not None:
                     tui.worker_thread.join(timeout=5.0)

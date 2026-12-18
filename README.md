@@ -4,6 +4,8 @@
 
 Run it on your hardware, point it at your project, and it plans, reads, patches, verifies, and rolls back its own edits — with a reviewer gate on every mutation and a temporal vault that remembers what worked.
 
+> **Runtime status (18 Dec 2026):** default turns (`nina`, `nina chat`, `nina -p`) run on the small core in `nina_pkg/nina/core/`; the old kernel is in `nina_pkg/nina/legacy/` and opt-in via `--legacy` (old kernel) or `--tui` (old full-screen TUI). Gate results: [`docs/specs/core-bench-results.md`](docs/specs/core-bench-results.md). Legacy capabilities below (VOC, Elastic Org, vault/daemon/Telegram) still run on the legacy modules until ported onto core events in Phase C.
+
 ```
 Nina · dev
 provider=nim · model=auto (chat-filtered) · facts=1 · rules=4 · /help
@@ -26,7 +28,7 @@ provider=nim · model=auto (chat-filtered) · facts=1 · rules=4 · /help
 | **Proactive EVI daemon & Telegram** | Computes Expected Value of Information across local checks, GitHub, and web topics; dispatches alerts with inline action buttons (`Run Pulse`, `Acknowledge`), chat allowlists (`TELEGRAM_ALLOWED_CHAT_IDS`), and slash commands. |
 | **Custom Web Workspace UI** | Optional lightweight React + Express server (`server.ts`, port `3000`) backed directly by `python3 -m nina.bridge` for Overview, Agent Console, Vault & Skills, EVI Pulse, and Diagnostics. |
 | **Self-update** | `nina update` upgrades cleanly via npm (`npm install -g nina-agent`), local git checkout, or `pipx`, using an OpenCode-style step UI and verifying `nina --version` afterward. |
-| **Interactive TUI & Web Terminal** | Full-screen Lingonberry Day/Night/Warm TUI (`F2` theme toggle, `F1` help, live `/` command suggestions, real-time tool target streaming, `Ctrl+C` cancellation with rollback) + SSE-streamed React web terminal. |
+| **Interactive TUI & Web Terminal** | Legacy full-screen Lingonberry Day/Night/Warm TUI (`nina --tui`: `F2` theme toggle, `F1` help, live `/` command suggestions, real-time tool target streaming, `Ctrl+C` cancellation with rollback) + SSE-streamed React web terminal. |
 
 ## Personality
 
@@ -40,7 +42,8 @@ Nina speaks like an engineer to an engineer: terse, direct, no filler. A one-lin
 npm install -g nina-agent   # installs `nina` binary, auto-syncs ~/.nina/venv[tui]
 nina setup                  # pick provider, paste API key -> ~/.nina/.env (chmod 600)
 nina doctor                 # verify provider, live chat ping, unit tests, GitHub, Telegram
-nina                        # launch full-screen TUI (or `nina --repl` for plain prompt)
+nina                        # launch core inline REPL (native scrollback)
+nina --tui                  # opt-in legacy full-screen TUI
 ```
 
 Upgrade anytime with:
@@ -111,8 +114,13 @@ TELEGRAM_ALLOWED_CHAT_IDS=123456789
 
 ## Documentation
 
+- `docs/VISION.md` — product vision, final-state architecture (harness + agent), research evidence and status
+- `docs/research/agent-architecture-research.md` — primary-source research notes (pi, Google, Mira, Instinct, Muse, FreeHand, Scaffold Effect)
+- `docs/runway/RUNWAY.md` — single execution roadmap (stages, phases, process)
+- `docs/specs/nina-core.md` — small-core spec and retire-old-kernel gate (PASSED 18 Dec 2026)
+- `docs/specs/core-bench-results.md` — gate results on both models, token check, judge notes
 - `CRUSH.md` — dev rules, self-dev safety, personality (Jarvis), command allowlist
-- `docs/architecture/system.md` — system architecture, tool categories, security boundaries, data flow
+- `docs/architecture/system.md` — current vs target system architecture, modules, model system, safety boundaries
 - `docs/personality/jarvis.md` — Jarvis vs Ultron vs Friday, vault rules, system prompt persona
 - `docs/self-dev/safety.md` — self-development safety constraints, breakout hardening, evals
 - `docs/shipable/checklist.md` — reliability contract, current coverage, and remaining gaps

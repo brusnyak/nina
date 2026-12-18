@@ -15,17 +15,17 @@ from nina.config import NinaConfig
 from nina.daemon import _fetch_watcher_snapshot
 from nina.digest import parse_daily_digest, run_digest_ticket
 from nina.gateway import dispatch_slash_command, normalize_webhook_envelope
-from nina.kernel import AgentTurnResult
-from nina.providers import (
+from nina.legacy.kernel import AgentTurnResult
+from nina.legacy.providers import (
     _PROVIDER_COOLDOWNS,
     _should_failover,
     clear_provider_cooldowns,
     get_provider_cooldowns,
     mark_provider_cooldown,
 )
-from nina.tools import ToolContext, tool_fs_write, tool_run_command
+from nina.legacy.tools import ToolContext, tool_fs_write, tool_run_command
 from nina.vault import NinaVault
-from nina.voc import VocDecision
+from nina.legacy.voc import VocDecision
 
 
 class TestRunwayAndDigest(unittest.TestCase):
@@ -291,20 +291,20 @@ class TestRunwayAndDigest(unittest.TestCase):
             self.assertEqual(cmd_update(), 0)
 
     def test_embed_text_and_kernel_kb_auto_injection(self) -> None:
-        from nina.kernel import NinaKernel
-        from nina.providers import embed_text
+        from nina.legacy.kernel import NinaKernel
+        from nina.legacy.providers import embed_text
 
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"NINA_HOME": tmp, "GEMINI_API_KEY": "test-gem-key"}, clear=False):
                 cfg = NinaConfig(provider="gemini", workdir=tmp)
                 with patch(
-                    "nina.providers._http_json",
+                    "nina.legacy.providers._http_json",
                     return_value={"data": [{"embedding": [0.25, 0.75, 0.5]}]},
                 ):
                     vec = embed_text(cfg, "hybrid pgvector retrieval", input_type="query")
                     self.assertEqual(vec, [0.25, 0.75, 0.5])
 
-                with patch("nina.providers._http_json", side_effect=RuntimeError("offline")):
+                with patch("nina.legacy.providers._http_json", side_effect=RuntimeError("offline")):
                     self.assertIsNone(embed_text(cfg, "offline test"))
 
                 vault = NinaVault(Path(tmp) / "vault.db")

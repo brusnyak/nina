@@ -400,6 +400,61 @@ def mask_secrets(text: str) -> str:
     return text
 
 
+def core_home(explicit: str | Path | None = None) -> Path:
+    """Resolve a home directory for the core CLI: explicit flag > NINA_HOME > ~/.nina."""
+    if explicit not in (None, ""):
+        return Path(explicit).expanduser()
+    return get_nina_home()
+
+
+def load_core_env(home: Path) -> None:
+    """Load core env layers: <home>/.env, then workspace .env files; existing shell env wins."""
+    load_env_file(Path(home).expanduser() / ".env", populate_os=True)
+    cwd = Path.cwd().resolve()
+    for candidate in (cwd / ".env", cwd.parent / ".env"):
+        if candidate.exists() and candidate.is_file():
+            load_env_file(candidate, populate_os=True)
+
+
+def core_runtime_settings(home: Path) -> dict[str, Any]:
+    """Resolve provider, config default model, base URL and key env names for the core CLI.
+
+    Mirrors legacy config semantics without touching the real ~/.nina when --home points elsewhere.
+    """
+    home = Path(home).expanduser()
+    load_core_env(home)
+    cfg_path = home / "config.yaml"
+    data: dict[str, Any] = {}
+    if cfg_path.exists() and cfg_path.is_file():
+        try:
+            parsed = _parse_simple_yaml(cfg_path.read_text(encoding="utf-8"))
+            data = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            data = {}
+    model_block = data.get("model") if isinstance(data.get("model"), dict) else {}
+    provider = str(model_block.get("provider", data.get("provider", "")) or "").strip()
+    cfg_model = str(model_block.get("default", data.get("model", "")) or "").strip()
+    cfg_base = str(model_block.get("base_url", data.get("base_url", "")) or "").strip()
+    if not provider:
+        for cand in ("nim", "gemini", "openrouter"):
+            meta = PROVIDER_DEFAULTS.get(cand, {})
+            names = [str(meta.get("env_key", "")), *(str(k) for k in meta.get("alt_env_keys", ()))]
+            if any(os.environ.get(n, "").strip() for n in names if n):
+                provider = cand
+                break
+        provider = provider or "nim"
+    meta = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai_compatible"])
+    base_url = os.environ.get("NINA_BASE_URL", "").strip() or cfg_base or str(meta.get("base_url") or "")
+    clean_model = "" if cfg_model.lower() in {"", "auto", "none"} else cfg_model
+    return {
+        "provider": provider,
+        "model": clean_model,
+        "base_url": base_url,
+        "key_env": str(meta.get("env_key") or "OPENAI_API_KEY"),
+        "alt_envs": tuple(str(k) for k in meta.get("alt_env_keys", ())),
+    }
+
+
 def get_api_key_for_provider(provider: str) -> str | None:
     load_env_layers()
     meta = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai_compatible"])

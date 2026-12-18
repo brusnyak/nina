@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import NinaConfig, get_api_key_for_provider
-from .providers import chat_completion
+from .legacy.providers import chat_completion
 from .telegram_bridge import TelegramBotBridge
-from .tools import run_repo_checks, tool_web_search
+from .legacy.tools import run_repo_checks, tool_web_search
 from .vault import NinaVault
 
 

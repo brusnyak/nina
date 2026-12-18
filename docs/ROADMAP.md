@@ -1,5 +1,7 @@
 # Nina roadmap (2026-12-18)
 
+> Historical product roadmap P0–P4. Execution is now tracked in the single roadmap `docs/runway/RUNWAY.md` (section 10 for harness+agent phases); target architecture and final state are in `docs/VISION.md`.
+
 Sources: three read-only audits run 18 Dec (repo and CI state, Telegram and voice surface, Google memory course). Claims marked `unverified` were not checked.
 
 ## Goal

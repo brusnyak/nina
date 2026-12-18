@@ -12,9 +12,9 @@ from . import get_version_info
 from .config import get_api_key_for_provider, load_config, save_config
 from .daemon import run_pulse_sweep
 from .gateway import SLASH_SPECS, dispatch_slash_command
-from .kernel import NinaKernel
+from .legacy.kernel import NinaKernel
 from .presenter import turn_presentation_meta
-from .providers import (
+from .legacy.providers import (
     chat_completion,
     configured_fallback_chain,
     discover_models,
@@ -23,7 +23,7 @@ from .providers import (
     resolve_model,
 )
 from .telegram_bridge import TelegramBotBridge
-from .tools import run_repo_checks
+from .legacy.tools import run_repo_checks
 from .vault import NinaVault
 
 
@@ -282,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "clear-cooldowns":
-        from .providers import clear_provider_cooldowns
+        from .legacy.providers import clear_provider_cooldowns
 
         clear_provider_cooldowns()
         print(json.dumps({"ok": True}))

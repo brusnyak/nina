@@ -18,6 +18,9 @@ MAX_NUDGES = 2
 COMPACT_BUDGET = 20000  # chars of history sent per step; older tool results become stubs
 NUDGE = ("You said what you would do next but made no tool call. "
          "Make the tool call now, or if the task is complete, give the final report.")
+NUDGE_SEARCH = ("You have not called tool_search yet. If the task needs data or a tool that is not visible, "
+                "call tool_search with keywords now; do not tell the user to call it. "
+                "If you are sure the task is complete from visible tools, give the final answer.")
 
 _INTENT = re.compile(r"\b(let me|let's|i'll|i will|i need to|i should|i'm going to|i am going to|now i|next,? i|going to)\b", re.I)
 _REPORT = re.compile(r"\b(done|completed|passed|fixed|added|created|result|found|there (?:are|is))\b", re.I)
@@ -75,6 +78,8 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     msgs: list[dict[str, Any]] = history + [user]
     tokens, nudges, dirty, verified, edited = 0, 0, False, None, []
     last_text = ""
+    searched, search_nudged = False, False
+    search_mentioned = "tool_search" in prompt.lower() and registry.get("tool_search") is not None
 
     def emit(kind: str, **data: Any) -> None:
         ctx.emit(Event(kind, data))
@@ -93,6 +98,12 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
         last_text = reply.text or last_text
 
         if not reply.tool_calls:
+            if search_mentioned and not searched and not search_nudged:
+                search_nudged = True
+                nudge = {"role": "user", "content": NUDGE_SEARCH}
+                msgs.append(nudge)
+                session.append(nudge)
+                continue
             if nudges < MAX_NUDGES and announces_unfinished_action(reply.text):
                 nudges += 1
                 nudge = {"role": "user", "content": NUDGE}
@@ -103,6 +114,8 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
             return Turn(reply.text, step, tokens, "final", verified, edited)
 
         calls = reply.tool_calls
+        if any(c.name == "tool_search" for c in calls):
+            searched = True
         all_read = all((registry.get(c.name) is not None and registry.get(c.name).risk == "read") for c in calls)
         for c in calls:
             emit("tool_start", name=c.name, args=c.args)

@@ -22,7 +22,7 @@ try:
     from nina.config import NinaConfig
     from nina.daemon import _fetch_watcher_snapshot
     from nina.digest import parse_daily_digest, run_digest_ticket
-    from nina.kernel import NinaKernel
+    from nina.legacy.kernel import NinaKernel
     from nina.vault import NinaVault
 except ImportError:
     NINA_PKG = Path(__file__).resolve().parents[2]
@@ -31,7 +31,7 @@ except ImportError:
     from nina.config import NinaConfig  # noqa: E402
     from nina.daemon import _fetch_watcher_snapshot  # noqa: E402
     from nina.digest import parse_daily_digest, run_digest_ticket  # noqa: E402
-    from nina.kernel import NinaKernel  # noqa: E402
+    from nina.legacy.kernel import NinaKernel  # noqa: E402
     from nina.vault import NinaVault  # noqa: E402
 
 
@@ -99,7 +99,7 @@ class TestFoundationalEvals(unittest.TestCase):
                 },
             }
 
-            with patch("nina.kernel.chat_completion", side_effect=[two_writes, _text_msg("Plan: bump VALUE.")]):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=[two_writes, _text_msg("Plan: bump VALUE.")]):
                 res_plan = kernel.run_turn("Update VALUE", surface="cli", approval_mode="plan")
             self.assertEqual(target.read_text(encoding="utf-8"), "VALUE = 1\n")
             self.assertEqual(res_plan.approval_mode, "plan")
@@ -111,7 +111,7 @@ class TestFoundationalEvals(unittest.TestCase):
                 prompts.append(req["tool"])
                 return "always"
 
-            with patch("nina.kernel.chat_completion", side_effect=[two_writes, _text_msg("Updated VALUE to 3.")]):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=[two_writes, _text_msg("Updated VALUE to 3.")]):
                 res_prompt = kernel.run_turn(
                     "Update VALUE",
                     surface="cli",
@@ -140,7 +140,7 @@ class TestFoundationalEvals(unittest.TestCase):
                     raise RuntimeError("maximum context length exceeded (400)")
                 return _text_msg("Recovered after compaction.")
 
-            with patch("nina.kernel.chat_completion", side_effect=flaky_overflow):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=flaky_overflow):
                 res_ov = kernel.run_turn("Summarize repo", surface="cli")
             self.assertEqual(calls[0], 2)
             self.assertEqual(res_ov.content, "Recovered after compaction.")
@@ -161,7 +161,7 @@ class TestFoundationalEvals(unittest.TestCase):
                 cancel_ev.set()
                 raise KeyboardInterrupt("Aborted mid-stream")
 
-            with patch("nina.kernel.chat_completion", side_effect=mutating_then_cancel):
+            with patch("nina.legacy.kernel.chat_completion", side_effect=mutating_then_cancel):
                 with self.assertRaises(KeyboardInterrupt):
                     kernel.run_turn("Break module", surface="cli", cancel_event=cancel_ev)
 
@@ -196,7 +196,7 @@ class TestFoundationalEvals(unittest.TestCase):
                         "content": "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n",
                     },
                 )
-                with patch("nina.kernel.chat_completion", side_effect=[write_reply, _text_msg("Added mul and verified.")]):
+                with patch("nina.legacy.kernel.chat_completion", side_effect=[write_reply, _text_msg("Added mul and verified.")]):
                     out = run_digest_ticket(cfg, vault, ticket_id=tid, surface="cli")
 
                 self.assertTrue(out["ok"])

@@ -9,8 +9,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-from .config import PROVIDER_DEFAULTS, NinaConfig, get_api_key_for_provider
-from .vault import NinaVault
+from ..config import PROVIDER_DEFAULTS, NinaConfig, get_api_key_for_provider
+from ..vault import NinaVault
 
 DEFAULT_FALLBACK_ORDER: tuple[str, ...] = ("nim", "gemini", "openrouter", "litellm", "openai_compatible")
 _COOLDOWN_LOCK = threading.Lock()

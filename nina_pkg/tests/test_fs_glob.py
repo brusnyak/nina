@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nina.config import NinaConfig
-from nina.tools import ToolContext, tool_fs_glob
+from nina.legacy.tools import ToolContext, tool_fs_glob
 from nina.vault import NinaVault
 
 LAYOUT = ["a.py", "pkg/b.py", "pkg/sub/c.py", "pkg/c.pyc", "tests/t.py", "README.md", "pyproject.toml"]

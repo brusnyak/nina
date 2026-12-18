@@ -43,7 +43,7 @@ jobs:
         run: |
           nina --help
           nina --version
-          python -c "from nina.tui import NinaTui, filter_slash_commands; assert filter_slash_commands('/th')[0]['cmd'] == '/theme'"
+          python -c "from nina.legacy.tui import NinaTui, filter_slash_commands; assert filter_slash_commands('/th')[0]['cmd'] == '/theme'"
           PYTHONPATH=nina_pkg python -m nina.bridge state
           PYTHONPATH=nina_pkg python -m nina.bridge test
 
