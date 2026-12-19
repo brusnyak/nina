@@ -1,0 +1,65 @@
+"""$name: $purpose
+
+Built on Nina's tested core loop (verify-and-repair, loop guard, key pool, escalation). Edit three things:
+SYSTEM.md (what this agent is for), my_tools() (what it can do), and the tests. Run: python3 agent.py "task" | --chat
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, os.environ.get("NINA_PKG", "$nina_pkg"))
+
+from nina.core.api import api_tool  # noqa: E402
+from nina.core.escalate import RESCUE_STOPS, escalate_tool, rescue  # noqa: E402
+from nina.core.llm import llm_from_env  # noqa: E402
+from nina.core.loop import run_turn  # noqa: E402
+from nina.core.registry import Registry  # noqa: E402
+from nina.core.session import Session  # noqa: E402
+from nina.core.tools_core import core_tools, tool_search_tool  # noqa: E402
+from nina.core.types import Event, Tool, ToolCtx  # noqa: E402
+
+
+def my_tools() -> list[Tool]:
+    """Add this agent's own abilities here. risk: read | write | exec (exec/write go through before_tool)."""
+    def now(ctx: ToolCtx, args: dict) -> dict:
+        return {"ok": True, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    return [Tool("clock", "Current local date and time.", {"type": "object", "properties": {}}, now, "read")]
+
+
+def build(workdir: Path = HERE, emit=lambda e: None) -> tuple[Registry, ToolCtx]:
+    reg = Registry()
+    own = my_tools()
+    for t in [*core_tools(), api_tool(), escalate_tool(), *own]:
+        reg.register(t)
+    reg.register(tool_search_tool(reg))
+    # own tools and api_call/escalate are declared to the model from step 1
+    return reg, ToolCtx(workdir=workdir, loaded={t.name for t in own} | {"api_call", "escalate"}, emit=emit)
+
+
+def ask(prompt: str, *, llm=None, workdir: Path = HERE, session: str = "main", max_steps: int = 20, emit=lambda e: None):
+    reg, ctx = build(workdir, emit)
+    llm = llm or llm_from_env(os.environ.get("NINA_MODEL"))
+    sess = Session(HERE / "sessions" / f"{session}.jsonl")
+    system = (HERE / "SYSTEM.md").read_text(encoding="utf-8")
+
+    def run(text: str):
+        return run_turn(text, llm=llm, registry=reg, session=sess, ctx=ctx, system=system, max_steps=max_steps)
+
+    turn = run(prompt)
+    return rescue(turn, prompt, ctx, run) if turn.stop in RESCUE_STOPS else turn
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args == ["--chat"]:
+        for line in sys.stdin:
+            if line.strip():
+                print(ask(line.strip()).text, flush=True)
+    elif args:
+        print(ask(" ".join(args)).text)
+    else:
+        sys.exit(__doc__)

@@ -1,0 +1,44 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import agent  # noqa: E402
+from nina.core.llm import Reply, ToolCall  # noqa: E402
+
+
+class FakeLLM:
+    def __init__(self, replies):
+        self.replies = list(replies)
+
+    def chat(self, messages, tools, on_text=None, tool_choice=None):
+        return self.replies.pop(0)
+
+
+def say(text):
+    return Reply(text=text, raw={"role": "assistant", "content": text})
+
+
+def call(name, args=None):
+    tc = ToolCall("c1", name, args or {})
+    return Reply(text="", tool_calls=[tc], raw={"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": name, "arguments": json.dumps(args or {})}}]})
+
+
+class TestAgent(unittest.TestCase):
+    def test_own_tools_are_declared_from_step_one(self):
+        reg, ctx = agent.build()
+        names = {d["function"]["name"] for d in reg.declarations(ctx.loaded)}
+        self.assertTrue({"clock", "api_call", "escalate", "fs_read"} <= names)
+
+    def test_agent_uses_its_tool_and_answers(self):
+        with tempfile.TemporaryDirectory() as d:
+            turn = agent.ask("what time is it", llm=FakeLLM([call("clock"), say("It is now.")]), session="t" + str(id(d)))
+        self.assertEqual(turn.stop, "final")
+        self.assertEqual(turn.text, "It is now.")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -24,7 +24,7 @@ where = ["."]
 include = ["nina*"]
 
 [tool.setuptools.package-data]
-nina = ["skills/*.md", "skills/*/*.md", "skills/*/scripts/*.py"]
+nina = ["skills/*.md", "skills/*/*.md", "skills/*/scripts/*.py", "templates/agent/*.tmpl", "templates/agent/tests/*.tmpl"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

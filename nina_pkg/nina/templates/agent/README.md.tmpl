@@ -1,0 +1,9 @@
+# $name
+$purpose
+
+    python3 agent.py "your task"      # one task
+    python3 agent.py --chat           # one task per stdin line (pipe a bot channel into it)
+    python3 -m unittest discover -s tests
+
+Needs NIM keys in the environment (NIM_1..) or NINA_MODEL/base URL settings, and Nina at $$NINA_PKG (default $nina_pkg).
+Stuck agents ask a read-only helper (escalate); disable with NINA_AUTO_ESCALATE=0. Network APIs: set NINA_API_HOSTS=host:port.
