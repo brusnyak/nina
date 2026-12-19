@@ -139,3 +139,24 @@ class TestCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWriteGuardUsesTheTargetsRepo(unittest.TestCase):
+    def git(self, cwd, *a):
+        import subprocess
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=cwd, check=True, capture_output=True)
+
+    def test_enclosing_repo_on_main_does_not_block_a_sandbox_but_the_inner_repo_and_workdir_repo_do(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            outer = Path(d).resolve()
+            self.git(outer, "init", "-q", "-b", "main")
+            sandbox = outer / "sandbox"; (sandbox / "scratch").mkdir(parents=True)
+            inner = sandbox / "self"; inner.mkdir()
+            self.git(inner, "init", "-q", "-b", "agent/x")
+            hook = default_before_tool(sandbox)
+            self.assertTrue(hook("fs_write", {"path": "scratch/a.txt"})[0])      # only an enclosing repo is on main
+            self.assertTrue(hook("fs_write", {"path": "self/a.py"})[0])          # inner repo on an agent branch
+            self.git(inner, "checkout", "-q", "-b", "main")
+            self.assertFalse(hook("fs_write", {"path": "self/a.py"})[0])         # inner repo on main stays protected
+            self.git(sandbox, "init", "-q", "-b", "main")
+            self.assertFalse(hook("fs_write", {"path": "scratch/b.txt"})[0])     # the working directory itself is a repo on main

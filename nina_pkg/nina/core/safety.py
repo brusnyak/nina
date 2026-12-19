@@ -30,6 +30,27 @@ def _branch(workdir: Path) -> str | None:
     return p.stdout.strip() if p.returncode == 0 else None
 
 
+def _target_branch(workdir: Path, raw: str) -> str | None:
+    """Branch of the git repo that holds the file being written. A repo that merely encloses the working directory (for
+    example a home-directory repo around a sandbox) is not the project's repo, so it does not protect anything here."""
+    try:
+        root = workdir.resolve()
+        p = Path(raw)
+        target = (p if p.is_absolute() else root / p).resolve()
+        d = target if target.is_dir() else target.parent
+        while not d.exists() and d != d.parent:
+            d = d.parent
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=d, capture_output=True, text=True, timeout=5)
+        if top.returncode != 0:
+            return None
+        top_path = Path(top.stdout.strip()).resolve()
+        if top_path != root and root not in top_path.parents:
+            return None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return _branch(d)
+
+
 def _script_text(workdir: Path, arg: str) -> str:
     try:
         p = Path(arg)
@@ -77,7 +98,7 @@ def default_before_tool(workdir: Path, task: Callable[[], str] | None = None) ->
         if name in PATH_TOOLS and _is_secret_path(Path(str(args.get("path", "")))):
             return False, "denied: protected secret or git metadata path. Use fnox for credentials."
         if name in WRITE_TOOLS:
-            b = _branch(workdir)
+            b = _target_branch(workdir, str(args.get("path", "")))
             if b in PROTECTED:
                 return False, f"denied: you are on protected branch '{b}'. Create and switch to an agent/* branch first (ask the owner)."
         if task is not None and name in WRITE_TOOLS:
