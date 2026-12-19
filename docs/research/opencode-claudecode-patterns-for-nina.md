@@ -219,14 +219,11 @@ Total ≈ 1,150 lines added to `core/` — still a small agent, and each item ma
 to one showcase weakness in `bench/showcase/tasks.py` (compaction→multi-file,
 subagents→parallel-review, permissions→scope-discipline, todo→own-failures).
 
-## Questions for the owner (asked in chat too)
+## Decisions (owner, 2026-12-19, asked in chat)
 
-1. In-process subagents on NIM keys (spread across NIM_1..6) — OK to build, or
-   keep delegation external-only via `lbx`/J-Code for now?
-2. Permission default: Claude-style `ask` before write/shell (Manual) as the
-   default mode, or keep today's permissive `auto` and make `ask` opt-in?
-3. Snapshot/rewind: shadow-git (OpenCode way, needs `git` plumbing) vs
-   copy-touched-files (simpler, clunkier diffs)?
-
-Suggested default if you don't answer: yes to subagents, `auto` default with
-`ask` for `.env`/outside-workdir only, shadow-git snapshots.
+1. **Subagents: build in-process** — explore/reviewer/general child sessions on
+   NIM keys; `lbx` delegate stays as the cross-harness escape hatch.
+2. **Permissions: `auto` default** + `ask` rules for `.env` reads and
+   outside-workdir access; no Manual mode, no classifier mode.
+3. **Snapshots: shadow git** (OpenCode-style separate git dir), not
+   copy-touched-files.
