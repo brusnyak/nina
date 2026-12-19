@@ -127,10 +127,18 @@ def main(argv: list[str] | None = None) -> int:
                    system=system, trace=lambda: getattr(ctx.emit, "trace", []), info=lambda: SELF_INFO or {"key_names": sorted(k for k in os.environ if KEY_ENV.match(k)), "keys": sum(1 for k in os.environ if KEY_ENV.match(k))},
                    default_model=os.environ.get("NINA_MODEL") or settings["model"] or models.DEFAULT_MODEL)
 
+    pinned: dict[str, str] = {}
     steer_in: list = []  # holds the StdinSteer when running on a real terminal
 
     def one(prompt: str) -> int:
-        model = resolve_model(st.model, prompt, home, config_model=settings["model"])
+        # Pin the model per session: auto-routing must not switch models between turns of one conversation.
+        explicit = (st.model or "").strip()
+        if explicit.lower() == "auto":
+            model = resolve_model("auto", prompt, home, config_model=settings["model"])
+            st.model = model  # re-routed once; stay on it for the rest of the session
+        else:
+            model = explicit or pinned.get(st.session) or resolve_model(None, prompt, home, config_model=settings["model"])
+        pinned[st.session] = model
         session = Session(home / "sessions" / f"{st.session}.jsonl")
         try:
             llm = llm_from_env(model, key_env=settings["key_env"], base_url=settings["base_url"],

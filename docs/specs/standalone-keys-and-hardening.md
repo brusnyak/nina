@@ -1,5 +1,19 @@
 # Standalone keys and hardening (2026-12-19)
 
+## Familiar command syntax
+
+Problem/user: normal model shell habits exhausted goal-run budgets on blanket refusals.
+Evidence: tools_core.command_refusal rejected pipes, cd and inline Python before execution.
+Scope: run_command orchestrates read-only pipelines without a shell, accepts workspace cd followed by
+one command, and permits python3 -c with the same scrubbed environment and timeout as scripts.
+Read utilities use a strict option grammar; sed permits numeric line selection and substitutions with
+print/global/count flags, never file writes or execution. macOS cat translates GNU -A/-E/-T display flags.
+Paths resolve inside the workspace (including symlinks); redirects, substitutions, arbitrary chaining,
+unsafe pipeline stages and existing blocked git operations remain refused. Python code has the same
+permissions as existing Python scripts; cwd is not an OS sandbox. The idle verifier keeps its single-argv contract.
+Acceptance: regression tests cover allowed syntax, traversal, symlinks, operators, sed writes and inline timeouts;
+gate: `cd nina_pkg && python3 -m pytest -q tests`.
+
 Problem: Nina only finds API keys in the process environment, which in practice means the owner's personal `fnox`
 launcher. A standalone Nina must find keys without any personal tool, never expose their values, and learn only from
 verified outcomes. Source: Codex read-only review of the uncommitted diff (/tmp/codex-review-nina.txt) and the owner.

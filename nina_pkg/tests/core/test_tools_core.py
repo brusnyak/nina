@@ -85,8 +85,8 @@ class TestCoreTools(Base):
 
     def test_run_command_no_shell_allowlist(self) -> None:
         self.assertTrue(self.run_tool("run_command", cmd="python3 --version")["ok"])
-        self.assertFalse(self.run_tool("run_command", cmd="python3 -c 'print(1)'")["ok"])
-        self.assertFalse(self.run_tool("run_command", cmd="ls | cat")["ok"])
+        self.assertTrue(self.run_tool("run_command", cmd="python3 -c 'print(1)'")["ok"])
+        self.assertTrue(self.run_tool("run_command", cmd="ls | cat")["ok"])
         self.assertFalse(self.run_tool("run_command", cmd="curl http://example.invalid")["ok"])
 
     def test_run_command_cd_gets_a_corrective_hint(self) -> None:
@@ -99,6 +99,51 @@ class TestCoreTools(Base):
         r = self.t["run_command"].run(self.ctx, {"cmd": "python3 slow.py", "timeout": 1})
         self.assertFalse(r["ok"])
         self.assertIn("timed out", r["error"])
+
+    def test_shell_habits(self) -> None:
+        self.w("x/f", "one\ntwo\nthree\n")
+        for cmd, expected in [
+            ("cat -A x/f | head -1", "one$"),
+            ("sed -n 2,3p x/f", "two\nthree"),
+            ("sed s/one/ONE/ x/f | head -1", "ONE"),
+            ("cd x && cat f | tail -1", "three"),
+            ('python3 -c "from pathlib import Path; print(Path.cwd())"', str(self.root)),
+            ("cat x/f | grep two | sort | uniq | wc -l", "1"),
+        ]:
+            with self.subTest(cmd=cmd):
+                result = self.run_tool("run_command", cmd=cmd)
+                self.assertTrue(result["ok"], result)
+                self.assertIn(expected, result["output"])
+
+    def test_shell_habits_refuse_unsafe_forms(self) -> None:
+        self.w("f", "one\n")
+        for cmd in ["cd .. && cat f", "cat ../secrets.txt", "cat f | sh",
+                    "cat f; ls", "cat `ls`", "cat $(ls)", "cat f > out",
+                    "sed -i s/one/two/ f", "sed -n '1w out' f", "sort -o out f",
+                    "sed 's/one/two/w out' f", "sed 's/one/two/e' f",
+                    "cat /etc/passwd", "cat f | python3 -c 'print(1)'",
+                    "cd . && git checkout main"]:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.run_tool("run_command", cmd=cmd)["ok"])
+        self.assertEqual((self.root / "f").read_text(), "one\n")
+        self.assertFalse((self.root / "out").exists())
+
+    def test_read_command_symlink_escape(self) -> None:
+        (self.root / "escape").symlink_to(self.root.parent, target_is_directory=True)
+        self.assertFalse(self.run_tool("run_command", cmd="ls escape")["ok"])
+
+    def test_inline_timeout(self) -> None:
+        result = self.run_tool("run_command", cmd="python3 -c 'import time; time.sleep(5)'", timeout=1)
+        self.assertIn("timed out", result["error"])
+
+    def test_inline_scrubs_keys_and_cd_sets_cwd(self) -> None:
+        from unittest.mock import patch
+        self.w("x/f", "ok")
+        with patch.dict("os.environ", {"NIM_API_KEY": "synthetic-secret"}):
+            result = self.run_tool("run_command", cmd='cd x && python3 -c "import os; print(os.getcwd()); print(os.getenv(\'NIM_API_KEY\'))"')
+        self.assertTrue(result["ok"], result)
+        self.assertIn(str(self.root / "x"), result["output"])
+        self.assertNotIn("synthetic-secret", result["output"])
 
     def test_run_checks_uses_project_file(self) -> None:
         self.w(".nina/checks", "python3 --version")

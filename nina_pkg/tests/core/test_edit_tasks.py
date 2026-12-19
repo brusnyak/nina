@@ -22,10 +22,10 @@ def task_tests(task: dict) -> list[str]:
 
 
 class TestTasks(unittest.TestCase):
-    def test_eight_tasks_with_unique_ids(self) -> None:
-        self.assertEqual(len(edit_tasks.TASKS), 8)
+    def test_sixteen_tasks_with_unique_ids(self) -> None:
+        self.assertEqual(len(edit_tasks.TASKS), 16)
         ids = [task["id"] for task in edit_tasks.TASKS]
-        self.assertEqual(len(set(ids)), 8)
+        self.assertEqual(len(set(ids)), 16)
 
     def test_task_shape(self) -> None:
         for task in edit_tasks.TASKS:
@@ -57,8 +57,18 @@ class TestTasks(unittest.TestCase):
     def test_mix_covers_all_requested_categories(self) -> None:
         ids = " ".join(task["id"] for task in edit_tasks.TASKS).lower()
         for needle in ("off_by_one", "default_argument", "cli_flag", "export",
-                       "rename", "regex", "empty", "string_format"):
+                       "rename", "regex", "empty", "string_format",
+                       "slash", "default", "dataclass", "serializer",
+                       "path", "none", "import"):
             self.assertIn(needle, ids)
+
+    def test_new_tasks_exercise_double_quoted_dicts_and_lambdas(self) -> None:
+        registry = next(t for t in edit_tasks.TASKS if "slash" in t["id"])
+        source = registry["files"]["commands.py"]
+        self.assertIn('"help": lambda', source)
+        self.assertIn('"quit": lambda', source)
+        self.assertIn('"version": lambda', registry["solution"]["commands.py"])
+        self.assertIn('ALIASES = {"?": "help", "exit": "quit"}', source)
 
     def test_gate_returns_argv_list(self) -> None:
         for task in edit_tasks.TASKS:
@@ -120,7 +130,7 @@ class TestSolve(unittest.TestCase):
 
 
 class TestCheckMode(unittest.TestCase):
-    def test_check_mode_is_red_at_baseline_and_green_after_solve_for_all_8(self) -> None:
+    def test_check_mode_is_red_at_baseline_and_green_after_solve_for_all_16(self) -> None:
         proc = subprocess.run(
             [sys.executable, str(BENCH), "--check"],
             cwd=REPO,
@@ -131,7 +141,7 @@ class TestCheckMode(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         for task in edit_tasks.TASKS:
             self.assertIn(f"ok   {task['id']}", proc.stdout)
-        self.assertIn("8/8 tasks passed check", proc.stdout)
+        self.assertIn("16/16 tasks passed check", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Eight small, realistic edit tasks for comparing coding agents (stdlib only).
+"""Sixteen small, realistic edit tasks for comparing coding agents (stdlib only).
 
 Each task is a tiny Python mini-repo (3-5 files, 30-150 lines) containing one
 realistic bug or missing small feature. ``files`` holds the baseline repo
@@ -785,6 +785,756 @@ def format_money(cents):
 def line_item(name, qty, unit_cents):
     total = qty * unit_cents
     return f"{name} x{qty} @ {format_money(unit_cents)} = {format_money(total)}"
+''',
+        },
+    },
+    {
+        "id": "add_slash_command",
+        "prompt": (
+            "The console advertises a /version command but typing it returns unknown command. "
+            "Register /version in the command table so it prints the version string and shows "
+            "up in /help."
+        ),
+        "test": "test_commands.py",
+        "files": {
+            "commands.py": r'''"""Slash commands available in the console."""
+
+VERSION = "nina 2.4.1"
+
+COMMANDS = {
+    "help": lambda args: "commands: " + " ".join("/" + name for name in COMMANDS),
+    "quit": lambda args: None,
+}
+
+ALIASES = {"?": "help", "exit": "quit"}
+
+
+def lookup(name):
+    """Resolve a command name or alias to its handler."""
+    return COMMANDS.get(ALIASES.get(name, name))
+
+
+def run(line):
+    """Run one slash command line and return its output."""
+    if not line.startswith("/"):
+        return "not a command"
+    name, _, rest = line[1:].partition(" ")
+    handler = lookup(name)
+    if handler is None:
+        return f"unknown command: /{name}"
+    return handler(rest)
+''',
+            "repl.py": r'''"""Interactive console loop."""
+
+from commands import run
+
+PROMPT = "> "
+
+
+def execute(lines):
+    """Run a batch of command lines, collecting non-empty output."""
+    out = []
+    for line in lines:
+        result = run(line.strip())
+        if result is not None:
+            out.append(result)
+    return out
+''',
+            "test_commands.py": r'''import commands
+from repl import execute
+
+
+def test_help_lists_registered_commands():
+    help_text = commands.run("/help")
+    assert "/help" in help_text
+    assert "/quit" in help_text
+
+
+def test_version_command_prints_version():
+    assert commands.run("/version") == "nina 2.4.1"
+
+
+def test_version_through_repl():
+    assert execute(["/version", "/quit"]) == ["nina 2.4.1"]
+
+
+def test_help_mentions_version():
+    assert "/version" in commands.run("/help")
+
+
+def test_quit_returns_none():
+    assert commands.run("/quit") is None
+
+
+def test_alias_still_resolves():
+    assert commands.lookup("?") is commands.COMMANDS["help"]
+
+
+def test_unknown_command():
+    assert commands.run("/nope") == "unknown command: /nope"
+''',
+        },
+        "solution": {
+            "commands.py": r'''"""Slash commands available in the console."""
+
+VERSION = "nina 2.4.1"
+
+COMMANDS = {
+    "help": lambda args: "commands: " + " ".join("/" + name for name in COMMANDS),
+    "version": lambda args: VERSION,
+    "quit": lambda args: None,
+}
+
+ALIASES = {"?": "help", "exit": "quit"}
+
+
+def lookup(name):
+    """Resolve a command name or alias to its handler."""
+    return COMMANDS.get(ALIASES.get(name, name))
+
+
+def run(line):
+    """Run one slash command line and return its output."""
+    if not line.startswith("/"):
+        return "not a command"
+    name, _, rest = line[1:].partition(" ")
+    handler = lookup(name)
+    if handler is None:
+        return f"unknown command: /{name}"
+    return handler(rest)
+''',
+        },
+    },
+    {
+        "id": "rename_notify_function",
+        "prompt": (
+            "The notifications team renamed notify_user to send_notification and notify_many to "
+            "send_many in their docs. Update the notifier module and every caller so only the new "
+            "names remain."
+        ),
+        "test": "test_notifier.py",
+        "files": {
+            "notifier.py": r'''"""Outbound notifications."""
+
+CHANNELS = {"email": "mail", "chat": "webhook"}
+
+
+def notify_user(user, message, channel="email"):
+    """Send one message to a user over the chosen channel."""
+    transport = CHANNELS[channel]
+    return f"{transport}:{user} <- {message}"
+
+
+def notify_many(users, message, channel="email"):
+    """Send the same message to every user."""
+    return [notify_user(user, message, channel) for user in users]
+''',
+            "tasks.py": r'''"""Task completion hooks."""
+
+from notifier import notify_user
+
+
+def complete_task(task, owner):
+    """Mark a task done and notify its owner."""
+    task["done"] = True
+    return notify_user(owner, f"task {task['id']} done")
+''',
+            "test_notifier.py": r'''import notifier
+import tasks
+
+
+def test_send_notification_exists():
+    assert notifier.send_notification("ada", "hi") == "mail:ada <- hi"
+
+
+def test_send_notification_uses_channel():
+    assert notifier.send_notification("ada", "hi", channel="chat") == "webhook:ada <- hi"
+
+
+def test_send_many():
+    assert notifier.send_many(["ada", "bob"], "hi") == ["mail:ada <- hi", "mail:bob <- hi"]
+
+
+def test_complete_task_notifies_owner():
+    task = {"id": 7}
+    assert tasks.complete_task(task, "ada") == "mail:ada <- task 7 done"
+    assert task["done"] is True
+
+
+def test_old_name_is_gone():
+    assert not hasattr(notifier, "notify_user")
+''',
+        },
+        "solution": {
+            "notifier.py": r'''"""Outbound notifications."""
+
+CHANNELS = {"email": "mail", "chat": "webhook"}
+
+
+def send_notification(user, message, channel="email"):
+    """Send one message to a user over the chosen channel."""
+    transport = CHANNELS[channel]
+    return f"{transport}:{user} <- {message}"
+
+
+def send_many(users, message, channel="email"):
+    """Send the same message to every user."""
+    return [send_notification(user, message, channel) for user in users]
+''',
+            "tasks.py": r'''"""Task completion hooks."""
+
+from notifier import send_notification
+
+
+def complete_task(task, owner):
+    """Mark a task done and notify its owner."""
+    task["done"] = True
+    return send_notification(owner, f"task {task['id']} done")
+''',
+        },
+    },
+    {
+        "id": "fix_cli_flag_bug",
+        "prompt": (
+            "Running batch with -q blows up with AttributeError instead of hiding the banner. "
+            "The --quiet flag sets dest=verbose, so read the right attribute while keeping the "
+            "banner and dry-run behaviour unchanged."
+        ),
+        "test": "test_cli.py",
+        "files": {
+            "cli.py": r'''"""Command line entry point for the batch runner."""
+
+import argparse
+
+import runner
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="batch")
+    parser.add_argument("--dry-run", action="store_true", help="print work without running it")
+    parser.add_argument("-q", "--quiet", action="store_false", dest="verbose", help="hide the banner")
+    parser.add_argument("names", nargs="*", help="job names")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.quiet:
+        print("quiet mode")
+    else:
+        print(runner.banner(args.names))
+    for name in args.names:
+        print(runner.run_job(name, dry_run=args.dry_run))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+''',
+            "runner.py": r'''"""Job execution helpers."""
+
+VERSION = "batch 1.2"
+
+
+def banner(names):
+    """Header line showing the tool version and job count."""
+    return f"{VERSION}: {len(names)} job(s)"
+
+
+def run_job(name, dry_run=False):
+    """Run or describe one job."""
+    if dry_run:
+        return f"would run {name}"
+    return f"ran {name}"
+''',
+            "test_cli.py": r'''import subprocess
+import sys
+from pathlib import Path
+
+CLI = Path(__file__).resolve().parent / "cli.py"
+
+
+def run_cli(*args):
+    return subprocess.run(
+        [sys.executable, str(CLI), *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_short_quiet_hides_banner():
+    proc = run_cli("-q", "alpha")
+    assert proc.returncode == 0
+    assert proc.stdout.splitlines() == ["quiet mode", "ran alpha"]
+
+
+def test_long_quiet_hides_banner():
+    proc = run_cli("--quiet")
+    assert proc.returncode == 0
+    assert proc.stdout.splitlines() == ["quiet mode"]
+
+
+def test_default_shows_banner():
+    proc = run_cli("alpha", "beta")
+    assert proc.returncode == 0
+    assert proc.stdout.splitlines() == ["batch 1.2: 2 job(s)", "ran alpha", "ran beta"]
+
+
+def test_dry_run_still_works():
+    proc = run_cli("--dry-run", "alpha")
+    assert proc.returncode == 0
+    assert proc.stdout.splitlines() == ["batch 1.2: 1 job(s)", "would run alpha"]
+''',
+        },
+        "solution": {
+            "cli.py": r'''"""Command line entry point for the batch runner."""
+
+import argparse
+
+import runner
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="batch")
+    parser.add_argument("--dry-run", action="store_true", help="print work without running it")
+    parser.add_argument("-q", "--quiet", action="store_false", dest="verbose", help="hide the banner")
+    parser.add_argument("names", nargs="*", help="job names")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if not args.verbose:
+        print("quiet mode")
+    else:
+        print(runner.banner(args.names))
+    for name in args.names:
+        print(runner.run_job(name, dry_run=args.dry_run))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+''',
+        },
+    },
+    {
+        "id": "config_default_timeout",
+        "prompt": (
+            "The default request timeout should be 5 seconds, not 30, and the config docstring "
+            "still advertises the old value. Please change the default and update the docstring "
+            "so they agree."
+        ),
+        "test": "test_config.py",
+        "files": {
+            "config.py": r'''"""Client configuration.
+
+The HTTP client waits 30 seconds for a response before giving up, and retries
+a request once when the connection drops.
+"""
+
+DEFAULT_TIMEOUT = 30
+DEFAULT_RETRIES = 1
+
+
+def client_settings(overrides=None):
+    """Effective settings, with caller overrides applied on top."""
+    settings = {"timeout": DEFAULT_TIMEOUT, "retries": DEFAULT_RETRIES}
+    settings.update(overrides or {})
+    return settings
+''',
+            "client.py": r'''"""Request building for the HTTP client."""
+
+from config import client_settings
+
+
+def build_request(url, **overrides):
+    """Return the settings for one request."""
+    settings = client_settings(overrides)
+    return {"url": url, **settings}
+''',
+            "test_config.py": r'''import config
+from client import build_request
+
+
+def test_default_timeout_is_five_seconds():
+    assert config.DEFAULT_TIMEOUT == 5
+
+
+def test_docstring_mentions_new_default():
+    doc = config.__doc__ or ""
+    assert "5 seconds" in doc
+    assert "30 seconds" not in doc
+
+
+def test_client_uses_default_timeout():
+    assert build_request("https://example.invalid/x")["timeout"] == 5
+
+
+def test_override_wins():
+    assert build_request("https://example.invalid/x", timeout=2)["timeout"] == 2
+
+
+def test_retries_unchanged():
+    assert config.DEFAULT_RETRIES == 1
+''',
+        },
+        "solution": {
+            "config.py": r'''"""Client configuration.
+
+The HTTP client waits 5 seconds for a response before giving up, and retries
+a request once when the connection drops.
+"""
+
+DEFAULT_TIMEOUT = 5
+DEFAULT_RETRIES = 1
+
+
+def client_settings(overrides=None):
+    """Effective settings, with caller overrides applied on top."""
+    settings = {"timeout": DEFAULT_TIMEOUT, "retries": DEFAULT_RETRIES}
+    settings.update(overrides or {})
+    return settings
+''',
+        },
+    },
+    {
+        "id": "dataclass_field_serializer",
+        "prompt": (
+            "Orders need to carry a currency: add a currency field to the Order dataclass "
+            "defaulting to USD and include it in the serialized dict. Existing fields and callers "
+            "must keep working."
+        ),
+        "test": "test_serializer.py",
+        "files": {
+            "models.py": r'''"""Order records."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Order:
+    id: int
+    total_cents: int
+    items: list = field(default_factory=list)
+''',
+            "serializer.py": r'''"""JSON-ready serialization for order records."""
+
+from models import Order
+
+
+def order_to_dict(order):
+    """Flatten an Order into a JSON-ready dict."""
+    return {
+        "id": order.id,
+        "total_cents": order.total_cents,
+        "items": list(order.items),
+    }
+
+
+def orders_to_dicts(orders):
+    """Serialize a sequence of orders."""
+    return [order_to_dict(order) for order in orders]
+''',
+            "test_serializer.py": r'''from models import Order
+from serializer import order_to_dict, orders_to_dicts
+
+
+def test_default_currency_is_usd():
+    assert Order(1, 250).currency == "USD"
+
+
+def test_serializer_includes_currency():
+    assert order_to_dict(Order(1, 250)) == {
+        "id": 1,
+        "total_cents": 250,
+        "items": [],
+        "currency": "USD",
+    }
+
+
+def test_serializer_keeps_explicit_currency():
+    order = Order(2, 900, ["box"], currency="EUR")
+    assert order_to_dict(order)["currency"] == "EUR"
+
+
+def test_existing_fields_unchanged():
+    assert order_to_dict(Order(3, 100, ["pen"]))["items"] == ["pen"]
+
+
+def test_orders_to_dicts():
+    rows = orders_to_dicts([Order(4, 1)])
+    assert [row["currency"] for row in rows] == ["USD"]
+''',
+        },
+        "solution": {
+            "models.py": r'''"""Order records."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Order:
+    id: int
+    total_cents: int
+    items: list = field(default_factory=list)
+    currency: str = "USD"
+''',
+            "serializer.py": r'''"""JSON-ready serialization for order records."""
+
+from models import Order
+
+
+def order_to_dict(order):
+    """Flatten an Order into a JSON-ready dict."""
+    return {
+        "id": order.id,
+        "total_cents": order.total_cents,
+        "items": list(order.items),
+        "currency": order.currency,
+    }
+
+
+def orders_to_dicts(orders):
+    """Serialize a sequence of orders."""
+    return [order_to_dict(order) for order in orders]
+''',
+        },
+    },
+    {
+        "id": "path_join_spaces",
+        "prompt": (
+            "Exporting a note titled My First Note writes /tmp/notesmy-first-note.md because the "
+            "path is glued together without a separator. Fix the join so titles and roots that "
+            "contain spaces still produce a correct path."
+        ),
+        "test": "test_paths.py",
+        "files": {
+            "paths.py": r'''"""Paths for the notes export."""
+
+
+def slugify_title(title):
+    """Lowercase words joined with single hyphens."""
+    return "-".join(title.lower().split())
+
+
+def note_path(root, title):
+    """Full markdown path for a note title."""
+    return root + slugify_title(title) + ".md"
+''',
+            "export.py": r'''"""Notes export manifest."""
+
+from paths import note_path
+
+
+def manifest(root, titles):
+    """List (title, path) pairs for an export."""
+    return [(title, note_path(root, title)) for title in titles]
+
+
+def summary(root, titles):
+    """Newline-separated paths for the export."""
+    return "\n".join(path for _, path in manifest(root, titles))
+''',
+            "test_paths.py": r'''from export import manifest, summary
+from paths import note_path, slugify_title
+
+
+def test_slugify_title_handles_spaces():
+    assert slugify_title("My First Note") == "my-first-note"
+
+
+def test_note_path_joins_with_separator():
+    assert note_path("/tmp/notes", "My First Note") == "/tmp/notes/my-first-note.md"
+
+
+def test_note_path_keeps_spaces_in_root():
+    assert note_path("/tmp/My Notes", "Weekly Plan") == "/tmp/My Notes/weekly-plan.md"
+
+
+def test_manifest_paths():
+    assert manifest("/tmp/My Notes", ["Groceries"]) == [
+        ("Groceries", "/tmp/My Notes/groceries.md")
+    ]
+
+
+def test_summary_lines():
+    assert summary("/tmp/notes", ["A", "B"]) == "/tmp/notes/a.md\n/tmp/notes/b.md"
+''',
+        },
+        "solution": {
+            "paths.py": r'''"""Paths for the notes export."""
+
+import os
+
+
+def slugify_title(title):
+    """Lowercase words joined with single hyphens."""
+    return "-".join(title.lower().split())
+
+
+def note_path(root, title):
+    """Full markdown path for a note title."""
+    return os.path.join(root, slugify_title(title) + ".md")
+''',
+        },
+    },
+    {
+        "id": "handle_none_name",
+        "prompt": (
+            "The header renderer crashes with AttributeError when a visitor has no display name, "
+            "because display_name calls strip on None. Make display_name and initials tolerate "
+            "None and let the template greet anonymous visitors as guest."
+        ),
+        "test": "test_labels.py",
+        "files": {
+            "labels.py": r'''"""Display labels for people and projects."""
+
+
+def display_name(name):
+    """Title-case a name for display."""
+    return name.strip().title()
+
+
+def initials(name):
+    """Up to two initials for an avatar placeholder."""
+    words = display_name(name).split()
+    return "".join(word[0] for word in words[:2]).upper()
+''',
+            "template.py": r'''"""Header rendering for the web app."""
+
+from labels import display_name
+
+
+def render_header(name):
+    """Greeting line; anonymous visitors are greeted as guests."""
+    label = display_name(name) or "guest"
+    return f"Hello, {label}"
+''',
+            "test_labels.py": r'''from labels import display_name, initials
+from template import render_header
+
+
+def test_display_name_normal():
+    assert display_name("  ada lovelace ") == "Ada Lovelace"
+
+
+def test_display_name_none():
+    assert display_name(None) == ""
+
+
+def test_initials_normal():
+    assert initials("ada lovelace") == "AL"
+
+
+def test_initials_none():
+    assert initials(None) == ""
+
+
+def test_render_header_missing_name():
+    assert render_header(None) == "Hello, guest"
+
+
+def test_render_header_named():
+    assert render_header("ada lovelace") == "Hello, Ada Lovelace"
+''',
+        },
+        "solution": {
+            "labels.py": r'''"""Display labels for people and projects."""
+
+
+def display_name(name):
+    """Title-case a name for display."""
+    if name is None:
+        return ""
+    return name.strip().title()
+
+
+def initials(name):
+    """Up to two initials for an avatar placeholder."""
+    words = display_name(name).split()
+    return "".join(word[0] for word in words[:2]).upper()
+''',
+        },
+    },
+    {
+        "id": "missing_import_checksum",
+        "prompt": (
+            "The exporter raises NameError as soon as checksum runs, because hashlib is used "
+            "but never imported. Add the missing import so checksum and the feed that depends on "
+            "it work."
+        ),
+        "test": "test_exporter.py",
+        "files": {
+            "exporter.py": r'''"""Dataset export helpers."""
+
+
+def checksum(payload):
+    """Stable SHA-256 hex digest of a text payload."""
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return digest
+
+
+def export_row(row):
+    """One export line with a per-row checksum."""
+    payload = f"{row['id']}:{row['value']}"
+    return {"id": row["id"], "value": row["value"], "checksum": checksum(payload)[:12]}
+''',
+            "feed.py": r'''"""Feed assembly for exports."""
+
+from exporter import checksum, export_row
+
+
+def build_feed(rows):
+    """Wrap rows in the feed envelope."""
+    return {"rows": [export_row(row) for row in rows]}
+
+
+def feed_checksum(rows):
+    """Checksum over the row ids in the feed."""
+    return checksum(",".join(str(row["id"]) for row in rows))
+''',
+            "test_exporter.py": r'''import hashlib
+
+from exporter import checksum, export_row
+from feed import build_feed, feed_checksum
+
+
+def test_checksum_matches_hashlib():
+    assert checksum("abc") == hashlib.sha256(b"abc").hexdigest()
+
+
+def test_export_row_truncates_checksum():
+    row = export_row({"id": 1, "value": "x"})
+    assert row["checksum"] == checksum("1:x")[:12]
+    assert len(row["checksum"]) == 12
+
+
+def test_build_feed():
+    feed = build_feed([{"id": 1, "value": "x"}, {"id": 2, "value": "y"}])
+    assert [row["id"] for row in feed["rows"]] == [1, 2]
+
+
+def test_feed_checksum():
+    assert feed_checksum([{"id": 1}, {"id": 2}]) == checksum("1,2")
+''',
+        },
+        "solution": {
+            "exporter.py": r'''"""Dataset export helpers."""
+
+import hashlib
+
+
+def checksum(payload):
+    """Stable SHA-256 hex digest of a text payload."""
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return digest
+
+
+def export_row(row):
+    """One export line with a per-row checksum."""
+    payload = f"{row['id']}:{row['value']}"
+    return {"id": row["id"], "value": row["value"], "checksum": checksum(payload)[:12]}
 ''',
         },
     },

@@ -290,7 +290,7 @@ class TestVerifierAllowlist(unittest.TestCase):
             victim = P(d) / "keep.txt"
             victim.write_text("x")
             v = make_verifier(P(d))
-            for cmd in (f"rm {victim}", "curl http://example.com", "sh -c true", "python3 -c print(1)", "git push"):
+            for cmd in (f"rm {victim}", "curl http://example.com", "sh -c true", "git push"):
                 ok, ev = v({"acceptance": "cmd: " + cmd})
                 self.assertFalse(ok, cmd)
             self.assertTrue(victim.exists())

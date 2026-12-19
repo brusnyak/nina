@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import re
 import shlex
+import shutil
 import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -182,32 +186,154 @@ def _run(argv: list[str], cwd: Path, timeout: int) -> dict[str, Any]:
     return {"ok": p.returncode == 0, "returncode": p.returncode, "output": out}
 
 
-def command_refusal(cmd: str) -> tuple[list[str] | None, str | None]:
-    """The one command policy: (argv, None) when `cmd` may run, (None, reason) when not. Shared by run_command and the idle verifier."""
+READ_COMMANDS = {"cat", "head", "tail", "sed", "grep", "wc", "ls", "sort", "uniq"}
+
+
+def _tokens(cmd: str) -> list[str]:
+    if any(c in cmd for c in "`$\n\r"):
+        raise ValueError("command substitution and multiline commands are not supported")
+    lexer = shlex.shlex(cmd, posix=True, punctuation_chars="|;&><")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return list(lexer)
+
+
+def _read_paths(argv: list[str]) -> list[str]:
+    """Strict read-only option grammar; everything else is a workspace path."""
+    name = argv[0]
+    flags = {"cat": "AbEenstTuv", "head": "qv", "tail": "qv", "sed": "n",
+             "grep": "EFinvwxclhHso", "wc": "clwmL", "ls": "alhArtSd1F",
+             "sort": "nrfbu", "uniq": "cdu"}[name]
+    paths = []
+    pattern = name in {"grep", "sed"}
+    args = iter(argv[1:])
+    options = True
+    for arg in args:
+        if options and arg == "--":
+            options = False
+            continue
+        if options and arg.startswith("-") and arg != "-":
+            if name in {"head", "tail"} and (re.fullmatch(r"-\d+", arg) or re.fullmatch(r"-[nc]\d+", arg)):
+                continue
+            if name in {"head", "tail"} and arg in {"-n", "-c"}:
+                if not re.fullmatch(r"[+\-]?\d+", next(args, "")):
+                    raise ValueError("expected a numeric count")
+                continue
+            if not arg[1:] or any(c not in flags for c in arg[1:]):
+                raise ValueError(f"unsupported read-only option: {arg}")
+            continue
+        if pattern:
+            if name == "sed":
+                selection = re.fullmatch(r"(?:\d+|\$)(?:,(?:\d+|\$))?[pdq]", arg)
+                substitution = False
+                if len(arg) > 2 and arg[0] == "s" and arg[1] in "/#|:@%":
+                    parts = arg[2:].split(arg[1])
+                    substitution = len(parts) == 3 and bool(re.fullmatch(r"[gp0-9]*", parts[-1]))
+                if not selection and not substitution:
+                    raise ValueError("sed supports read-only line selection and substitutions without e/w flags")
+            pattern = False
+        elif arg != "-":
+            paths.append(arg)
+    if pattern:
+        raise ValueError(f"{name} requires a pattern")
+    if name == "ls" and not paths:
+        paths.append(".")
+    return paths
+
+
+def command_refusal(cmd: str, workdir: Path | None = None, root: Path | None = None) -> tuple[list[str] | None, str | None]:
+    """Validate one argv for run_command and the idle verifier; compound syntax stays in run_command."""
     try:
-        argv = shlex.split(str(cmd))
+        argv = _tokens(str(cmd))
     except ValueError as e:
         return None, f"cannot parse command: {e}"
     if not argv:
         return None, "cmd is required"
-    if any(c in str(cmd) for c in "|;&><`$"):
+    if any(t in {"|", "&&", ";", "&", ">", "<", ">>", "||"} for t in argv):
         return None, "shell operators are not supported; run one command at a time"
     if argv[0] in ("cd", "pushd", "popd"):
         return None, "no cd needed: commands already run in the working directory; pass a relative path instead"
-    if argv[0] not in ALLOWED_COMMANDS:
+    if argv[0] not in ALLOWED_COMMANDS | READ_COMMANDS:
         return None, f"command '{argv[0]}' is not allowed. Allowed: {', '.join(sorted(ALLOWED_COMMANDS))}"
-    if any(t in FORBIDDEN_ARG_TOKENS for t in argv[1:]):
+    if any(t in FORBIDDEN_ARG_TOKENS for t in argv[1:]) and not (argv[0] == "python3" and argv[1:2] == ["-c"] and len(argv) >= 3):
         return None, "inline code flags (-c) are not allowed; write a file and run it"
     if argv[0] == "git" and len(argv) > 1 and argv[1] in BLOCKED_GIT_SUBCOMMANDS:
         return None, f"git {argv[1]} is not allowed"
+    if argv[0] in READ_COMMANDS:
+        try:
+            if workdir is None:
+                raise ValueError("read commands require a validated working directory")
+            for path in _read_paths(argv):
+                base = (root or workdir).resolve()
+                relative = str((workdir / path).resolve().relative_to(base))
+                resolve_safe_path(base, relative)
+        except ValueError as exc:
+            return None, str(exc)
     return argv, None
 
 
 def run_command(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
-    argv, why = command_refusal(str(a.get("cmd", "")))
-    if argv is None:
-        return _err(why or "refused")
-    return _run(argv, ctx.workdir, int(a.get("timeout") or 60))
+    try:
+        tokens = _tokens(str(a.get("cmd", "")))
+        cwd = ctx.workdir.resolve()
+        if tokens[:1] == ["cd"]:
+            if len(tokens) < 4 or tokens[2] != "&&":
+                return _err("use cd <path inside working directory> && command")
+            target = _safe(ctx, tokens[1])
+            if isinstance(target, dict):
+                return target
+            if not target.is_dir():
+                return _err("cd target is not a directory")
+            cwd, tokens = target, tokens[3:]
+        stages: list[list[str]] = [[]]
+        for token in tokens:
+            if token == "|":
+                stages.append([])
+            else:
+                stages[-1].append(token)
+        for stage in stages:
+            argv, why = command_refusal(shlex.join(stage), cwd, ctx.workdir)
+            if argv is None:
+                return _err(why or "refused")
+            if len(stages) > 1 and stage[0] not in READ_COMMANDS:
+                return _err("pipelines only support read-only commands")
+            # Validate relative paths against the original workspace, even after cd.
+            if stage[0] in READ_COMMANDS:
+                for path in _read_paths(stage):
+                    target = _safe(ctx, str(cwd / path))
+                    if isinstance(target, dict):
+                        return target
+            if sys.platform == "darwin" and stage[0] == "cat":
+                for i, arg in enumerate(stage[1:], 1):
+                    if arg == "--":
+                        break
+                    if arg.startswith("-"):
+                        stage[i] = arg.replace("A", "vet").replace("E", "e").replace("T", "t")
+        timeout = int(a.get("timeout") or 60)
+        if len(stages) == 1:
+            return _run(stages[0], cwd, timeout)
+        deadline = time.monotonic() + timeout
+        # Spool each stage in process: no shell, deadlocks, or truncated intermediate data.
+        with tempfile.TemporaryFile() as source:
+            for stage in stages:
+                with tempfile.TemporaryFile() as destination:
+                    proc = subprocess.run(stage, cwd=cwd, stdin=source, stdout=destination,
+                                          stderr=subprocess.PIPE, timeout=max(0.001, deadline - time.monotonic()),
+                                          env=clean_env())
+                    if proc.returncode:
+                        return {"ok": False, "returncode": proc.returncode,
+                                "output": proc.stderr.decode(errors="replace")[:MAX_OUT]}
+                    destination.seek(0)
+                    source.seek(0)
+                    source.truncate()
+                    shutil.copyfileobj(destination, source)
+                    source.seek(0)
+            output = source.read(MAX_OUT + 1).decode(errors="replace")
+            return {"ok": True, "returncode": 0, "output": output[:MAX_OUT]}
+    except (ValueError, OSError) as exc:
+        return _err(str(exc))
+    except subprocess.TimeoutExpired:
+        return _err(f"timed out after {a.get('timeout') or 60}s")
 
 
 def run_checks(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
@@ -236,7 +362,7 @@ def core_tools() -> list[Tool]:
              _obj({"path": S, "old": S, "new": S}, ["path", "old", "new"]), fs_patch, "write"),
         Tool("fs_write", "Create or overwrite a file with the given content.",
              _obj({"path": S, "content": S}, ["path", "content"]), fs_write, "write"),
-        Tool("run_command", "Run one allowed command (python3, pytest, git read-only, pip list) without a shell.",
+        Tool("run_command", "Run an allowed command, read-only pipeline, or workspace cd && command without a shell. python3 -c is supported.",
              _obj({"cmd": S, "timeout": I}, ["cmd"]), run_command, "exec"),
         Tool("run_checks", "Run the project's check command (.nina/checks, default: python3 -m pytest -q). Call after editing.",
              _obj({}, []), run_checks, "exec"),
