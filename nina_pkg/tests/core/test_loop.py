@@ -64,6 +64,27 @@ def tool(name, risk="read", result=None, fn=None):
     return Tool(name, f"{name} tool", SCHEMA, fn or (lambda c, a: result or {"ok": True}), risk=risk)
 
 
+class TestVerifyAndRepair(unittest.TestCase):
+    def test_final_answer_with_failing_checks_is_sent_back_to_repair(self) -> None:
+        results = [{"ok": False, "error": "1 failed: NameError hashlib"}, {"ok": True}]
+        e = Env([tool("fs_write", "write"), tool("run_checks", "exec", fn=lambda c, a: results.pop(0))])
+        llm = FakeLLM([call("fs_write"), say("Done."), call("fs_write", cid="c2"), say("Fixed it.")])
+        t = e.run(llm)
+        self.assertEqual((t.stop, t.verified), ("final", True))
+        self.assertTrue(any("NameError hashlib" in str(m.get("content")) for m in llm.seen_messages[2]))
+
+    def test_repair_rounds_are_bounded(self) -> None:
+        e = Env([tool("fs_write", "write"), tool("run_checks", "exec", {"ok": False, "error": "1 failed"})])
+        t = e.run(FakeLLM([call("fs_write"), say("Done.")]))
+        self.assertEqual((t.stop, t.verified), ("final", False))
+        self.assertLessEqual(t.steps, 6)
+
+    def test_edit_without_any_check_is_verified_automatically(self) -> None:
+        e = Env([tool("fs_write", "write"), tool("run_checks", "exec", {"ok": True})])
+        t = e.run(FakeLLM([call("fs_write"), say("Done.")]))
+        self.assertEqual((t.stop, t.verified), ("final", True))
+
+
 class TestLoop(unittest.TestCase):
     def test_plain_answer_one_step(self) -> None:
         e = Env()
@@ -155,7 +176,7 @@ class TestLoop(unittest.TestCase):
         self.assertTrue(t.verified)
         e2 = Env([wr, chk])
         t2 = e2.run(FakeLLM([call("run_checks"), call("fs_write", cid="c2"), say("Done: fixed.")]))
-        self.assertFalse(t2.verified)
+        self.assertTrue(t2.verified)  # the harness now runs the final check itself
         e3 = Env([chk])
         self.assertIsNone(e3.run(FakeLLM([say("31")])).verified)
 

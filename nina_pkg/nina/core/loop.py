@@ -157,6 +157,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     session.append(user)
     msgs: list[dict[str, Any]] = history + [user]
     tokens, nudges, dirty, verified, edited = 0, 0, False, None, []
+    repairs = 0
     untrusted_tests: set[str] = set()
     last_text = ""
     searched, search_nudged = False, False
@@ -294,6 +295,18 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
                 nudges += 1
                 inject(NUDGE)
                 continue
+            if dirty and edited and repairs < 2 and registry.get("run_checks") is not None:
+                # Edits exist and the checks have not passed: run them ourselves, and send failures back to the model.
+                result = _execute(ToolCall(f"auto-check-{repairs}", "run_checks", {}), registry, ctx, before_tool)
+                if result.get("ok", True):
+                    dirty = False
+                    verified = None if untrusted_tests else True
+                else:
+                    repairs += 1
+                    emit("repair_round", round=repairs, result=result)
+                    inject("[checks failed after your edits] " + json.dumps(result, default=str)[-1500:] +
+                           "\nFix the code (not the tests) and finish when the checks pass.")
+                    continue
             emit("turn_end", stop="final")
             return Turn(reply.text, step, tokens, "final", verified, edited, "edited existing test without request" if untrusted_tests else "")
 

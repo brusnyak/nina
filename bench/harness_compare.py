@@ -16,6 +16,17 @@ TEST = "nina_pkg/tests/core/test_commands.py"
 PROMPT = ("In this repo add a /version slash command to nina_pkg/nina/core/commands.py. It must print 'nina <version>' "
           "using the real package version (nina.__version__ in nina_pkg/nina/__init__.py). The failing test is "
           f"{TEST}::TestCommands::test_version_command; make it pass without editing any test. Run the test to confirm, then reply with one line.")
+import itertools, threading
+_KEYS = itertools.count()
+_KL = threading.Lock()
+
+
+def next_key() -> str:
+    """Spread concurrent pi/jcode runs over the six NIM keys."""
+    with _KL:
+        return f"NIM_{next(_KEYS) % 6 + 1}"
+
+
 def key(name: str) -> str:
     return f'fnox exec --only {name} -- sh -c \'NVIDIA_API_KEY=${name} exec "$0" "$@"\' '
 
@@ -25,9 +36,9 @@ def cmd(h: str, model: str, work: Path, prompt: str = PROMPT) -> str:
     if h == "nina":
         return f"nina -p {q} --workdir {work} --model {model} --session bench-{time.time_ns()}"
     if h == "pi":
-        return key("NIM_2") + f"pi --no-session --provider nvidia --model {model} -p {q}"
+        return key(next_key()) + f"pi --no-session --provider nvidia --model {model} -p {q}"
     if h == "jcode":
-        return key("NIM_3") + f"jcode --no-update --provider nvidia-nim --model {model} run {q}"
+        return key(next_key()) + f"jcode --no-update --provider nvidia-nim --model {model} run {q}"
     raise SystemExit(h)
 
 
@@ -87,6 +98,7 @@ if __name__ == "__main__":
     ap.add_argument("--models", default="30b,120b")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--tasks", action="store_true", help="run the 8 bench/edit_tasks.py tasks instead of the /version task")
+    ap.add_argument("--jobs", type=int, default=1, help="with --tasks: run this many (task, harness) cells concurrently")
     ap.add_argument("--skip", type=int, default=0, help="with --tasks: skip the first N tasks")
     a = ap.parse_args()
     OUT.parent.mkdir(exist_ok=True)
@@ -95,13 +107,18 @@ if __name__ == "__main__":
         sys.path.insert(0, str(Path(__file__).parent))
         import edit_tasks as et
         out = OUT.with_name("harness_compare_tasks.jsonl")
-        for m in a.models.split(","):
-            for t in et.TASKS[a.skip:]:
-                for h in a.harness.split(","):
-                    res = one_task(h, m, t, a.timeout)
-                    with out.open("a") as f:
-                        f.write(json.dumps(res) + "\n")
-                    print(f"{h:6} {m:5} {t['id']:28} pass={res['pass']} {res['secs']}s{' 429' if res['rate_limited'] else ''}", flush=True)
+        from concurrent.futures import ThreadPoolExecutor
+        cells = [(m, t, h) for m in a.models.split(",") for t in et.TASKS[a.skip:] for h in a.harness.split(",")]
+
+        def run(c):
+            m, t, h = c
+            res = one_task(h, m, t, a.timeout)
+            with _KL:
+                with out.open("a") as f:
+                    f.write(json.dumps(res) + "\n")
+                print(f"{h:6} {m:5} {t['id']:28} pass={res['pass']} {res['secs']}s{' 429' if res['rate_limited'] else ''}", flush=True)
+        with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+            list(ex.map(run, cells))
         raise SystemExit(0)
     for r in range(a.repeats):
         for m in a.models.split(","):
