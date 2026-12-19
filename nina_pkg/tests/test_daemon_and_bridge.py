@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nina.agent.goals import GoalStore
-from nina.agent.runner import run_headless_turn
+from nina.agent.runner import HeadlessTurnResult, run_headless_turn
 from nina.agent.web import check_url, web_fetch, web_search
 from nina.bridge import main as bridge_main
 from nina.config import NinaConfig
@@ -283,16 +283,16 @@ class TestDaemonAndBridge(unittest.TestCase):
                 env = ChannelEnvelope(channel="sms", peer_id="+15550001111", text="Hello Nina")
                 self.assertEqual(env.resolved_session_id(), "sms:+15550001111")
 
-                fake_reply = {
-                    "provider": "nim",
-                    "model": cfg.model,
-                    "content": "Ready.",
-                    "reasoning_content": "",
-                    "tool_calls": [],
-                    "usage": {"total_tokens": 8},
-                    "raw_message": {"role": "assistant", "content": "Ready."},
-                }
-                with patch("nina.providers.chat_completion", return_value=fake_reply):
+                def _fake_turn(prompt, cfg=None, vault=None, session_id="", surface="", **_kw):
+                    if vault is not None:
+                        vault.add_message(session_id=session_id, role="user", surface=surface, content=prompt)
+                        vault.add_message(session_id=session_id, role="assistant", surface=surface, content="Ready.")
+                    return HeadlessTurnResult(
+                        content="Ready.", reasoning_content="", model=cfg.model if cfg else "m",
+                        provider_used="nim", tier="weak", stop="final", verified=None, tokens_used=8,
+                    )
+
+                with patch("nina.gateway.run_headless_turn", side_effect=_fake_turn):
                     res = dispatch_envelope(env, cfg=cfg, vault=vault)
                 self.assertEqual(res.content, "Ready.")
                 msgs = vault.get_recent_messages("sms:+15550001111")
@@ -371,16 +371,11 @@ class TestDaemonAndBridge(unittest.TestCase):
                 self.assertIn("Research & Integration Backlog", tg_backlog)
                 self.assertEqual(emoji_b, "👍")
 
-                fake_reply = {
-                    "provider": "nim",
-                    "model": cfg.model,
-                    "content": "Done.",
-                    "reasoning_content": "Quick check.",
-                    "tool_calls": [],
-                    "usage": {"total_tokens": 42},
-                    "raw_message": {"role": "assistant", "content": "Done."},
-                }
-                with patch("nina.providers.chat_completion", return_value=fake_reply):
+                fake_turn = HeadlessTurnResult(
+                    content="Done.", reasoning_content="Quick check.", model=cfg.model,
+                    provider_used="nim", tier="weak", stop="final", verified=True, tokens_used=42,
+                )
+                with patch("nina.cli.run_headless_turn", return_value=fake_turn):
                     tg_reply, emoji_r, _ = handle_msg(777, 2, "say hi")
                 self.assertIn("Done.", tg_reply)
                 self.assertIn("◇ nvidia/nemotron-3.5-lightning-30b-a3b via nvidia", tg_reply)

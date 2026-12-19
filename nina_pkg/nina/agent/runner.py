@@ -793,9 +793,9 @@ def main(argv: list[str] | None = None) -> int:
         intake_vault = NinaVault(home / "vault.db")
         params = inspect.signature(run_intake).parameters
         if "vault" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            run_intake(store, workdir, vault=intake_vault)
+            run_intake(store, Path(a.workdir), vault=intake_vault)
         else:
-            run_intake(store, workdir)
+            run_intake(store, Path(a.workdir))
         rep = run_once(store, time.time(), a.daily_tokens, time.strftime("%Y-%m-%d"), goal_turn, make_verifier(workdir))
         print(("idle: " + str(rep.get("why"))) if not rep.get("ran") else f"ran goal {rep.get('goal_id')}: {rep}")
         return 0
