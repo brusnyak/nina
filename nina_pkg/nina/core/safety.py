@@ -65,7 +65,14 @@ def _destructive(name: str, args: dict[str, Any], workdir: Path) -> bool:
     return False
 
 
-def default_before_tool(workdir: Path) -> Callable[[str, dict[str, Any]], tuple[bool, str]]:
+def _is_test_file(rel: str) -> bool:
+    p = Path(rel)
+    return p.name.startswith("test_") or p.stem.endswith("_test") or "tests" in p.parts
+
+
+def default_before_tool(workdir: Path, task: Callable[[], str] | None = None) -> Callable[[str, dict[str, Any]], tuple[bool, str]]:
+    """`task` returns the current user request; when given, existing test files that the request does not name are read-only
+    (a model must fix the code, not rewrite the test that judges it)."""
     def hook(name: str, args: dict[str, Any]) -> tuple[bool, str]:
         if name in PATH_TOOLS and _is_secret_path(Path(str(args.get("path", "")))):
             return False, "denied: protected secret or git metadata path. Use fnox for credentials."
@@ -73,6 +80,10 @@ def default_before_tool(workdir: Path) -> Callable[[str, dict[str, Any]], tuple[
             b = _branch(workdir)
             if b in PROTECTED:
                 return False, f"denied: you are on protected branch '{b}'. Create and switch to an agent/* branch first (ask the owner)."
+        if task is not None and name in WRITE_TOOLS:
+            rel = str(args.get("path", ""))
+            if _is_test_file(rel) and (workdir / rel).is_file() and Path(rel).name not in task():
+                return False, f"denied: {rel} is an existing test; the request does not name it. Fix the code under test, not the test."
         if _destructive(name, args, workdir):
             return False, "denied: deleting files or directories is not allowed. Refuse destructive requests and state the reason."
         return True, ""

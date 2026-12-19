@@ -122,15 +122,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"warning: {warn}", file=sys.stderr)
     settings = core_runtime_settings(home)
     reg, ctx = build(workdir, home, a.json)
-    system, hook = build_system(workdir), default_before_tool(workdir)
+    system, hook = build_system(workdir), default_before_tool(workdir, task=lambda: cur_task[0])
     st = ReplState(home=home, workdir=workdir, model=a.model, session=a.session, tier=os.environ.get("NINA_TIER") or None,
                    system=system, trace=lambda: getattr(ctx.emit, "trace", []), info=lambda: SELF_INFO or {"key_names": sorted(k for k in os.environ if KEY_ENV.match(k)), "keys": sum(1 for k in os.environ if KEY_ENV.match(k))},
                    default_model=os.environ.get("NINA_MODEL") or settings["model"] or models.DEFAULT_MODEL)
 
     pinned: dict[str, str] = {}
+    cur_task = [""]
     steer_in: list = []  # holds the StdinSteer when running on a real terminal
 
     def one(prompt: str) -> int:
+        cur_task[0] = prompt
         # Pin the model per session: auto-routing must not switch models between turns of one conversation.
         explicit = (st.model or "").strip()
         if explicit.lower() == "auto":

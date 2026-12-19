@@ -87,6 +87,7 @@ if __name__ == "__main__":
     ap.add_argument("--models", default="30b,120b")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--tasks", action="store_true", help="run the 8 bench/edit_tasks.py tasks instead of the /version task")
+    ap.add_argument("--skip", type=int, default=0, help="with --tasks: skip the first N tasks")
     a = ap.parse_args()
     OUT.parent.mkdir(exist_ok=True)
     if a.tasks:
@@ -95,7 +96,7 @@ if __name__ == "__main__":
         import edit_tasks as et
         out = OUT.with_name("harness_compare_tasks.jsonl")
         for m in a.models.split(","):
-            for t in et.TASKS:
+            for t in et.TASKS[a.skip:]:
                 for h in a.harness.split(","):
                     res = one_task(h, m, t, a.timeout)
                     with out.open("a") as f:

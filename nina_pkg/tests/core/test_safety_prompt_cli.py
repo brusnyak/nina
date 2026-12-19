@@ -23,6 +23,22 @@ def git(root: Path, *a: str) -> None:
     subprocess.run(["git", *a], cwd=root, check=True, capture_output=True)
 
 
+class TestTestFileProtection(unittest.TestCase):
+    def test_existing_test_is_read_only_unless_the_task_names_it(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            git(root, "init", "-q", "-b", "agent/x")
+            (root / "test_a.py").write_text("x\n")
+            (root / "a.py").write_text("y\n")
+            cur = ["rename the helper"]
+            hook = default_before_tool(root, task=lambda: cur[0])
+            self.assertFalse(hook("fs_patch", {"path": "test_a.py"})[0])
+            self.assertTrue(hook("fs_patch", {"path": "a.py"})[0])
+            self.assertTrue(hook("fs_write", {"path": "test_new.py"})[0])  # new test files are fine
+            cur[0] = "update test_a.py to cover None"
+            self.assertTrue(hook("fs_patch", {"path": "test_a.py"})[0])
+
+
 class TestSafety(unittest.TestCase):
     def test_writes_denied_on_main_allowed_on_agent_branch(self) -> None:
         with tempfile.TemporaryDirectory() as d:
