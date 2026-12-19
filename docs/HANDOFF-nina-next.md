@@ -38,3 +38,12 @@ M5 Evaluation: held-out tasks from Nina's own failed runs; per-model/tier stats;
 Workers headless: `codex exec -C <repo> -s workspace-write --config 'approval_policy="never"' "$(cat task.md)"` (a hook blocks shell text containing
 the literal ".env": tell workers); `opencode run "$(cat task.md)"`. Never trust a report: read the diff, re-run the gate. One worker per file set.
 Idle job: com.yegor.nina-idle, 300k tokens/day, sandbox ~/.nina/sandbox/nina; adopt her work by reviewing `git -C ~/.nina/sandbox/nina diff`.
+
+## State update (2026-12-19, ~04:20)
+- M1 done (overseer repo commit 60fa41d): Nina/Codex adapters, 7 deterministic checks, `python3 -m overseer report --since 24h` (needs the repo-local
+  runtime or `python3 -m overseer` from the repo; `-I` only works after the editable install in README). First run: 87 findings (25 high); top highs are
+  false positives (conversational Codex text flagged as a success claim): precision unknown, owner labels needed. NOT scheduled: owner approves the plist in README.
+- M2 done at the transport level (commit d2424ac): stdlib MCP stdio client, lazy start, env-name allowlist, risk=exec unless readOnlyHint; verified live
+  against the installed Chrome DevTools MCP (init, 25 tools, structured error). A successful browse call is NOT yet verified. 376 tests pass.
+- M3 research: docs/research/nina-app-reach.md. TypeWhisper has a local HTTP API (/v1/status etc.; read routes verified live, writes not exercised) and an npm MCP wrapper (not installed). Next: wire it through MCP/HTTP with owner approval for writes.
+- Process capture: docs/research/process-capture-and-replication.md (J Code on NIM_5). 3 claims spot-checked true (local session_report/retro scripts, agentskills.io, Stop/SessionEnd hooks); Voyager/Reflexion/ACE entries are search-snippet only. Proposal: Stop hook -> ~/.agents/logs/sessions.jsonl -> curator drafts SKILL.md -> owner approves -> skill_mgr add; /new-agent starter from the Nina flow. Needs owner approval (new hook).
