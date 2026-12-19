@@ -1,0 +1,95 @@
+# Nina reliability: current truth, operating model, and the bar
+
+Updated 2026-12-19 (after gen4 merge). Read this instead of the older handoffs
+(`docs/archive/handoffs/`, `docs/HANDOFF-*.md` are history, not current state).
+
+## Current truth (verified this session)
+
+| Thing | State |
+|---|---|
+| `origin/main` | `c4a8354` = Google Studio gen4 (`46aa212`, `6f173ee`) + intake fix + bridge-test fix + `core/todo.py` + `core/permissions.py` + merged research docs. **458 tests pass.** |
+| `~/Developer/nina` checkout | `main` @ `c4a8354`. Crush's legacy-CLI WIP preserved on local branch `agent/crush-legacy-cli-wip-backup` (`1ffe663`, not pushed — obsolete on gen4). Untracked `bench/results/` left alone. |
+| Installed `nina` (pipx) | gen4, reinstalled from this checkout. Live smoke on NIM_2: edit task fixed + `verified`, independently re-checked with pytest. |
+| Default model | `nvidia/nemotron-3.5-super-vl-120b-a12b` (owner config); `--model auto` routes per measured stats. |
+
+### The `nina update` trap (bit us 2026-12-19)
+
+`nina update` uses the **git_checkout method from the current directory's repo**.
+Running it in a stale checkout silently *downgrades* the installed binary to that
+checkout's HEAD (happened: gen4 install replaced by `57aa45a` old-CORE REPL, which
+is why the UI looked old again). Rules:
+
+- Only run `nina update` inside `~/Developer/nina` on `main` @ current `origin/main`.
+- Or reinstall explicitly: `pipx install --force './nina_pkg[all]'` from this checkout.
+- After any update: `nina --version` + check `…/site-packages/nina/agent/runner.py` exists.
+
+### UI known issues (Google Studio lane, not yet fixed)
+
+- In Orca panes (piped stdin, not a real tty) the gen4 composer prints
+  `(draft empty — use /exit or Ctrl+D to quit)` under the prompt. In a real
+  terminal the composer (Tab complete, Shift+Enter, bracketed paste) works.
+- Reasoning still renders as 160-char one-liners in the trace; no token streaming
+  yet (see gaps below). These are presentation items — the event seam exists.
+
+## Operating model: who decides, who observes
+
+Owner stays decision-maker for goals/permissions/config. The **main agent session
+(me) is the orchestrator**: plan → spec each task → delegate disjoint bounded
+tasks → gate → re-verify myself → merge → test Nina directly → log. Workers
+never self-certify; a green gate + my re-run is the evidence standard.
+
+### Tool/resource inventory (checked 2026-12-19)
+
+| Resource | Status | Evidence / notes |
+|---|---|---|
+| J-Code via `lbx`, workers `jcode-nim_1/5/6` | Working, flaky | 3 of 6 delegations landed gated this session (intake fix nim_1, todo nim_6, permissions nim_5). Failures: nim_5 `agentgrep not allowed` crash, nim_1 timeout + cooldown (`workers_exhausted`), lbx gate-from-root import trap (test files must `sys.path.insert(parents[2])`), worker patches polluted with `.pytest_cache`/`__pycache__` if worker runs pytest bare. |
+| NIM keys NIM_1–NIM_7 | 1–5 usable via fnox everywhere; NIM_6 works inside this repo (repo `fnox.toml` registers it) and via lbx workers; **NIM_7 stored in keychain but NOT registered** in `~/.config/fnox/config.toml` → `fnox exec --only NIM_7` rejected. Registering it = global config edit (owner approval pending). |
+| Nina directly (`nina -p`) | Works on gen4 | Live samples: answer task ✓, edit task ×2 ✓ verified. n=3 anecdotes, **not** a reliability measurement (see bar below). |
+| Pi | Stopped 2026-12-19 (owner instruction). Binary: `~/.local/bin/pi`, wrapper pins NIM_1 via fnox. Restartable for showcase comparisons. |
+| Overseer (observer) | **Working and recording** | launchd `com.yegor.overseer` loaded; `~/.overseer/findings.jsonl` live (905KB, updated today); `cd ~/Developer/overseer && python3 -m overseer report --since 24h` → 139 findings (21 high). Reads Nina sessions + event sidecar, Codex sessions, idle logs. Caveat: precision unlabelled — some HIGHs are bench-harness claims the sidecar now covers; owner labels needed to measure. |
+| Tickets | `~/.claude/scripts/ticket`, Nina work under `T-20261215-02` | Log every change (cmd, exit, note). |
+| Bench/showcase | `bench/agent_bench.py`, `bench/showcase/tasks.py` (12 tasks, setup+export) | Not yet run end-to-end on gen4 — that's the reliability bar below. |
+
+### Lessons already learned the hard way (don't repeat)
+
+1. Gate commands run from repo root: test files need the `sys.path.insert(parents[2])` line, or lbx discards good work.
+2. Tell workers `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -q -p no:cacheprovider` or patches arrive polluted and lbx apply-conflicts.
+3. Two failed delegations on one task ⇒ fix it in the main session; don't burn quota retrying flaky workers.
+4. `nina update` in a stale checkout downgrades the install (above).
+5. A worker's green self-report means nothing until the gate + my re-run pass (one worker claimed "verified" with a root-run gate failure).
+
+## The reliability bar (what "trust her" requires)
+
+Unit tests green (458 now) is necessary, not sufficient — the owner is right not
+to feel certain from that. Before daily-driver trust, measure on gen4:
+
+1. **Bench gate**: `bench/agent_bench.py --repeats 5` on 120b + 30b vs pi —
+   criteria in `docs/specs/minimal-core.md` (within 10 pts of pi per scenario,
+   <4k tokens/turn simple, multi_edit ≥4/5 both models).
+2. **Showcase battery**: all 12 tasks in `bench/showcase/tasks.py` hand-driven
+   through Nina (and Pi on the same model, different key), logs via
+   `export_logs.sh`; each task's stated pass criteria checked by a human/orchestrator, not the model.
+3. **Variance**: each edit-class task run 3× — reliability is the worst run, not the best.
+4. **Overseer trend**: high-severity findings on Nina sessions trending down across runs; false-"verified" claims → zero.
+
+Until 1–2 are measured on gen4, treat Nina as experimental: fine for supervised
+tasks in scratch/sandbox dirs, not for unattended work on real projects.
+
+## Known gaps before the bar is reachable (core lane, ordered)
+
+1. Wire `core/todo.py` + `core/permissions.py` into the loop/prompt/safety
+   (modules exist, tested, unused — `agent/permissions` ask-mode needs the
+   `permission_request` event for the UI lane).
+2. Token-streaming LLM (`core/llm.py` still reads whole responses; SSE decode).
+3. Summarising compaction + model `ctx` in catalog (patterns doc §1/§8) —
+   replaces silent 120-char stubs; largest single reliability lever for long tasks.
+4. Last-step tool-less handover note (patterns doc §9).
+5. Snapshot/rewind via shadow git (owner decision, patterns doc §6).
+
+## Pending owner decisions
+
+- Register NIM_7 (and NIM_6) in `~/.config/fnox/config.toml`; add lbx J-Code
+  workers for NIM_2/3/4/7 so no key sits idle.
+- Run the full reliability battery (bench repeats + 12 showcase tasks, Nina on
+  one key vs Pi on another) now for a baseline, then fix gaps and re-measure —
+  recommended — or wire gaps first and measure once.
