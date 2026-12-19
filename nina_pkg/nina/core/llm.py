@@ -6,6 +6,7 @@ pool: calls round-robin across keys, a 429 puts that key on cooldown and immedia
 from __future__ import annotations
 
 import json
+import random
 import os
 import re
 import time
@@ -55,14 +56,15 @@ def _parse_call(c: dict[str, Any]) -> ToolCall:
 class KeyPool:
     """Round-robin key scheduler with per-key cooldown after a 429. Thread-safe enough for one process."""
 
-    def __init__(self, keys: list[str], cooldown_s: float = 30.0, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, keys: list[str], cooldown_s: float = 30.0, clock: Callable[[], float] = time.monotonic,
+                 start: int | None = None) -> None:
         uniq = list(dict.fromkeys(k for k in keys if k))
         if not uniq:
             raise LLMError("no API key provided")
         self.keys = uniq
         self.cooldown_s = cooldown_s
         self._clock = clock
-        self._cursor = 0
+        self._cursor = random.randrange(len(uniq)) if start is None else start % len(uniq)  # processes started together must not all hit key 0 first
         self._cooldown_until: dict[int, float] = {}
 
     def __len__(self) -> int:
@@ -78,9 +80,16 @@ class KeyPool:
                 return idx, self.keys[idx]
         return None
 
-    def penalize(self, idx: int) -> None:
+    def penalize(self, idx: int, seconds: float | None = None) -> None:
+        """Cool a key down: the server's Retry-After when given (capped at 120 s), else the default."""
         now = self._clock()
-        self._cooldown_until[idx] = max(now, self._cooldown_until.get(idx, 0.0)) + self.cooldown_s
+        wait = self.cooldown_s if seconds is None else min(max(seconds, 1.0), 120.0)
+        self._cooldown_until[idx] = max(now, self._cooldown_until.get(idx, 0.0)) + wait
+
+    def wait_s(self) -> float:
+        """Seconds until the first key is usable again (0 when one already is)."""
+        now = self._clock()
+        return max(0.0, min(self._cooldown_until.get(i, 0.0) for i in range(len(self.keys))) - now)
 
     def release_all(self) -> None:
         self._cooldown_until.clear()
@@ -89,11 +98,11 @@ class KeyPool:
 class LLM:
     def __init__(self, base_url: str, model: str, api_key: str | None = None, timeout: int = 120, retries: int = 2,
                  sleep: Callable[[float], None] = time.sleep, keys: list[str] | None = None,
-                 cooldown_s: float = 30.0, clock: Callable[[], float] = time.monotonic) -> None:
+                 cooldown_s: float = 30.0, clock: Callable[[], float] = time.monotonic, start: int | None = None) -> None:
         self.base_url, self.model = base_url.rstrip("/"), model
         self.timeout, self.retries, self._sleep = timeout, retries, sleep
         pool_keys = list(keys) if keys else ([api_key] if api_key else [])
-        self._pool = KeyPool(pool_keys, cooldown_s=cooldown_s, clock=clock)
+        self._pool = KeyPool(pool_keys, cooldown_s=cooldown_s, clock=clock, start=start)
 
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
         max_attempts = len(self._pool) + self.retries
@@ -121,7 +130,11 @@ class LLM:
                 detail = (e.read() or b"").decode("utf-8", "replace")[:200].replace(key, "***")
                 last = f"HTTP {e.code}: {detail}"
                 if e.code == 429:
-                    self._pool.penalize(idx)
+                    ra = e.headers.get("Retry-After") if e.headers else None
+                    try:
+                        self._pool.penalize(idx, float(ra) if ra else None)
+                    except ValueError:
+                        self._pool.penalize(idx)
                 elif e.code == 408 or e.code >= 500:
                     backoff = True
                 else:
@@ -134,10 +147,12 @@ class LLM:
                 raise LLMError(f"model call failed after {attempt} attempts: {last}")
             nxt = self._pool.acquire()
             if nxt is None:
-                # Every key is cooling down: wait once, then give them another chance.
-                self._sleep(2 ** min(attempt - 1, 3))
-                self._pool.release_all()
+                # Every key is cooling down: wait for the earliest one (bounded), not past it blindly.
+                self._sleep(min(max(self._pool.wait_s(), 1.0), 30.0))
                 nxt = self._pool.acquire()
+                if nxt is None:
+                    self._pool.release_all()
+                    nxt = self._pool.acquire()
             if nxt is None:
                 raise LLMError(f"model call failed after {attempt} attempts: {last}")
             idx, key = nxt

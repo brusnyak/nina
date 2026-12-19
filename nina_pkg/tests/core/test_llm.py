@@ -104,7 +104,7 @@ class TestLLM(unittest.TestCase):
         srv, _ = serve([(429, {"error": "slow"}), ok("a"), ok("b"), ok("c")], auths)
         now = [0.0]
         llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], cooldown_s=30,
-                  clock=lambda: now[0], sleep=lambda s: None)
+                  clock=lambda: now[0], sleep=lambda s: None, start=0)
         llm.chat([{"role": "user", "content": "x"}], tools=None)  # k1 429 -> k2
         llm.chat([{"role": "user", "content": "x"}], tools=None)  # k1 still cooling -> k2
         now[0] = 31.0
@@ -116,11 +116,12 @@ class TestLLM(unittest.TestCase):
         srv, seen = serve([(429, {"error": "slow"}), (429, {"error": "slow"}), ok("back")], auths)
         sleeps: list[float] = []
         llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], retries=2,
-                  sleep=sleeps.append)
+                  sleep=sleeps.append, start=0)
         r = llm.chat([{"role": "user", "content": "x"}], tools=None)
         self.assertEqual((r.text, len(seen)), ("back", 3))
         self.assertEqual(auths, ["Bearer k1", "Bearer k2", "Bearer k1"])
-        self.assertEqual(sleeps, [2])
+        self.assertEqual(len(sleeps), 1)
+        self.assertTrue(1 <= sleeps[0] <= 30)
 
     def test_llm_from_env_collects_all_nim_keys_in_order(self) -> None:
         with patch.dict("os.environ", {"NIM_1": "a", "NIM_3": "c", "NIM_2": "b"}, clear=True):
@@ -141,3 +142,20 @@ class TestLLM(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestKeyPoolRotation(unittest.TestCase):
+    def test_retry_after_sets_the_cooldown(self) -> None:
+        from nina.core.llm import KeyPool
+        now = [0.0]
+        p = KeyPool(["a", "b"], cooldown_s=30, clock=lambda: now[0], start=0)
+        p.penalize(0, 5)
+        now[0] = 6.0
+        self.assertEqual(p.acquire(), (0, "a"))
+        p.penalize(1, 9999)  # capped
+        self.assertLessEqual(p.wait_s(), 120.0)
+
+    def test_pools_do_not_all_start_on_the_same_key(self) -> None:
+        from nina.core.llm import KeyPool
+        firsts = {KeyPool(["a", "b", "c", "d", "e", "f"]).acquire()[0] for _ in range(60)}
+        self.assertGreater(len(firsts), 1)
