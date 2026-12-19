@@ -189,7 +189,7 @@ class TestLoop(unittest.TestCase):
     def test_events_emitted_in_order(self) -> None:
         e = Env([tool("fs_glob")])
         e.run(FakeLLM([call("fs_glob"), say("x")]))
-        self.assertEqual([ev.kind for ev in e.events if ev.kind != "text_delta"], ["tool_start", "tool_end", "turn_end"])
+        self.assertEqual([ev.kind for ev in e.events if ev.kind != "text_delta"], ["planner_decision", "tool_start", "tool_end", "turn_end"])
 
     def test_tool_output_is_capped(self) -> None:
         e = Env([tool("fs_read", result={"ok": True, "content": "x" * 50000})])
@@ -354,7 +354,7 @@ class TestMidTurnSteering(unittest.TestCase):
         e = Env()
         llm = FakeLLM([say("KIND: repo\nNEED: edit\nDONE WHEN: checked"), say("Report: stopped.")])
         pending = [["Plan this first."], ["Keep the report brief."]]
-        turn = e.run(llm, prompt="please " * 20, max_steps=0, steer=lambda: pending.pop(0))
+        turn = e.run(llm, prompt="Investigate architecture then migrate the system", max_steps=0, steer=lambda: pending.pop(0))
         self.assertEqual(turn.stop, "max_steps")
         self.assertIn("[owner, mid-turn] Plan this first.", [m["content"] for m in llm.seen_messages[0]])
         self.assertIn("[owner, mid-turn] Keep the report brief.", [m["content"] for m in llm.seen_messages[1]])
@@ -365,3 +365,91 @@ class TestMidTurnSteering(unittest.TestCase):
         pending = [[], ["Search for commands only."], []]
         e.run(llm, prompt="tool_search", plan=False, steer=lambda: pending.pop(0))
         self.assertIn("[owner, mid-turn] Search for commands only.", [m["content"] for m in llm.seen_messages[1]])
+
+class TestAdaptiveRoadmap(unittest.TestCase):
+    def test_bounded_long_prompt_skips_planner(self):
+        e = Env()
+        llm = FakeLLM([say('Done.')])
+        e.run(llm, prompt='Fix src/widget.py ' + 'preserve behavior and validate carefully ' * 10)
+        self.assertEqual(llm.calls, 1)
+
+    def test_short_multiphase_prompt_plans(self):
+        e = Env()
+        llm = FakeLLM([say('KIND: repo\nNEED: investigate\nDONE WHEN: checked'), say('Done.')])
+        e.run(llm, prompt='Investigate architecture then redesign and migrate the system')
+        self.assertEqual(llm.calls, 2)
+
+    def test_existing_test_edit_is_untrusted(self):
+        e = Env([tool('fs_write', 'write', fn=lambda c,a: (c.workdir / a['path']).write_text('changed') and {'ok': True}), tool('run_checks', 'exec')])
+        (e.root / 'test_x.py').write_text('assert False')
+        t = e.run(FakeLLM([call('fs_write', {'path': 'test_x.py'}), call('run_checks'), say('Done.')]))
+        self.assertIsNone(t.verified)
+
+    def test_same_bytes_writes_stall(self):
+        e = Env([tool('fs_write', 'write')])
+        (e.root / 'x.py').write_text('same')
+        replies = [call('fs_write', {'path': 'x.py', 'content': 'same', 'nonce': i}) for i in range(20)]
+        t = e.run(FakeLLM(replies), plan=False)
+        self.assertEqual(t.stop, 'stalled')
+
+    def test_productive_steps_extend_and_verify(self):
+        def write(c, a):
+            (c.workdir / 'x.py').write_text(a['content'])
+            return {'ok': True}
+        e = Env([tool('fs_write', 'write', fn=write), tool('run_checks', 'exec')])
+        replies = [call('fs_write', {'path': 'x.py', 'content': str(i)}) for i in range(4)]
+        replies += [call('run_checks'), say('Done.')]
+        t = e.run(FakeLLM(replies), max_steps=3, plan=False)
+        self.assertTrue(t.verified)
+        self.assertTrue(any(ev.kind == 'budget_extension' for ev in e.events))
+
+    def test_strong_tier_skips_ambiguous_planner(self):
+        from nina.core.profile import TIERS
+        e = Env()
+        llm = FakeLLM([say('Done.')])
+        e.run(llm, prompt='Investigate architecture then redesign and migrate the system', profile=TIERS['strong'])
+        self.assertEqual(llm.calls, 1)
+
+    def test_explicit_test_request_can_verify(self):
+        e = Env([tool('fs_write', 'write', fn=lambda c,a: (c.workdir / a['path']).write_text('changed') and {'ok': True}), tool('run_checks', 'exec')])
+        (e.root / 'test_x.py').write_text('pass')
+        t = e.run(FakeLLM([call('fs_write', {'path': 'test_x.py'}), call('run_checks'), say('Done.')]), prompt='Update test_x.py')
+        self.assertIsNotNone(t.verified)
+
+    def test_noop_patch_does_not_clear_repeat_memory(self):
+        e = Env([tool('fs_patch', 'write')])
+        e.run(FakeLLM([call('fs_patch', {'path': 'x', 'old': 'same', 'new': 'same'})] * 4 + [say('Done.')]))
+        results = [json.loads(m['content']) for m in e.session.messages() if m['role'] == 'tool']
+        self.assertFalse(results[2]['ok'])
+
+    def test_budget_stop_reserves_final_check(self):
+        def write(c, a):
+            (c.workdir / 'x.py').write_text('changed')
+            return {'ok': True}
+        checks = []
+        e = Env([tool('fs_write', 'write', fn=write), tool('run_checks', 'exec', fn=lambda c,a: checks.append(1) or {'ok': False})])
+        t = e.run(FakeLLM([call('fs_write', {'path': 'x.py'}), say('Report: partial.')]), max_steps=1, plan=False)
+        self.assertEqual(checks, [1])
+        self.assertFalse(t.verified)
+
+    def test_repeated_commands_do_not_extend(self):
+        e = Env([tool('run_command', 'exec')])
+        t = e.run(FakeLLM([call('run_command', {'command': 'same'})]), max_steps=3, plan=False)
+        self.assertEqual(t.steps, 3)
+        self.assertFalse(any(ev.kind == 'budget_extension' for ev in e.events))
+
+    def test_productive_token_budget_extends_but_hard_stop_remains(self):
+        def write(c, a):
+            (c.workdir / 'x.py').write_text(a['content'])
+            return {'ok': True}
+        e = Env([tool('fs_write', 'write', fn=write), tool('run_checks', 'exec')])
+        replies = []
+        for i in range(10):
+            r = call('fs_write', {'path': 'x.py', 'content': str(i)})
+            r.usage = {'total_tokens': 40}
+            replies.append(r)
+        t = e.run(FakeLLM(replies), token_budget=100, plan=False)
+        self.assertEqual(t.stop, 'budget')
+        self.assertLessEqual(len(t.edited), 1)
+        self.assertTrue(any(ev.kind == 'budget_extension' for ev in e.events))
+        self.assertTrue(t.verified)

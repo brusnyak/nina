@@ -76,3 +76,36 @@ Also done: mid-turn steering (steer.py by Codex + loop hook + REPL wiring; verif
 files she was told to skip), 8 edit tasks (bench/edit_tasks.py by OpenCode, 8/8 red->green check), 8-task bench running overnight
 (bench/results/harness_compare_tasks.jsonl, log /tmp/hct.log).
 Side finding: with the model unset, Nina's auto router switched from the 120b to the 30b between two turns of one conversation. Decide: pin per session.
+
+## Adaptive roadmap 2, 4, 5, 7 (2026-12-19)
+
+Problem/user: productive Nina goal repairs exhaust fixed allowances, bounded tasks pay for planning,
+no-op writes evade guards, and mutable tests can grant false verification. Scope: loop/profile/idle
+and their regression tests only. Acceptance: red-first regressions for all four items, then the full
+`cd nina_pkg && python3 -m pytest -q tests` gate. No commit; provider work belongs to the lead.
+
+- **2 — acceptance integrity:** pre-existing test edits without an explicitly named test yield
+  `verified=None` with a reason. Idle hashes tests, check material and acceptance configuration at
+  verifier creation and compares before and after execution. Source-only changes remain eligible.
+  Deterministic changed/deleted/unchanged tests measured; temporary tampering followed by restoration
+  and process isolation remain unmeasured/unprotected by hashes alone.
+- **4 — adaptive planner:** file/test targets, precise requests and strong tiers skip planning;
+  ambiguous multi-phase work may plan even when short. Decisions and reasons appear in trace events.
+  Deterministic routing measured; model completion/latency benefit unmeasured.
+- **5 — soft caps:** actual file changes or decreasing reported failure counts earn up to two
+  50% extensions, with a ceiling of twice the initial allowance. Repeated commands and unchanged
+  writes earn no extension. Workspace content changes from commands also count. Missing usage gets
+  a response-size estimate; the step ceiling still applies. Budget stops reserve one direct
+  `run_checks` execution, respecting the tool policy. Provider calls can overshoot reported token
+  ceilings because usage arrives afterward; no further effects are allowed beyond the ceiling.
+  Deterministic productive/blocked/reserved-check paths measured; live 63–73k repair benefit,
+  provider retries and exact request-side token accounting remain unmeasured.
+- **7 — state-aware guards:** patch old==new and same-byte writes do not clear repeat memory or
+  reset no-progress counters; alternating detection includes observations. Deterministic same-byte
+  and repeated no-op regressions measured; live model efficiency remains unmeasured.
+
+Session evidence: six new regressions first failed (54 existing targeted tests passed), then the
+focused loop/idle/discipline suite passed. The full gate encountered unrelated restricted-home writes
+and macOS sandbox subprocess failures; final gate output is reported in the handoff. No external
+provider benchmark or independent harness review was run. Ticket/vault writes are outside this
+assignment's allowed file scope; this section is the owning in-repo record for the lead to link.

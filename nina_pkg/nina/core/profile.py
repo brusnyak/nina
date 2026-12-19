@@ -86,3 +86,17 @@ def profile_for(model: str, home: Path | None = None, override: str | None = Non
 
 def with_changes(p: Profile, **kw: object) -> Profile:
     return replace(p, **kw)
+
+
+def planner_decision(prompt: str, profile: Profile) -> tuple[bool, str]:
+    if profile.tier == "strong":
+        return False, "strong tier"
+    if re.search(r"[\w/-]+\.[a-zA-Z]{1,6}\b|\btest_\w+", prompt):
+        return False, "bounded file or test"
+    phases = re.search(r"\b(then|migrate|redesign|architecture|across|integrate)\b", prompt, re.I)
+    if phases:
+        return True, "ambiguous multi-phase work"
+    if len(prompt.split()) < profile.plan_min_words:
+        return False, "short precise request"
+    broad = bool(re.search(r"\b(project|system|sources|investigate|research|workflow)\b", prompt, re.I))
+    return broad, "broad investigation" if broad else "precise request without multiple phases"

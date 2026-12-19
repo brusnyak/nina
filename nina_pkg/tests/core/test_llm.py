@@ -48,7 +48,12 @@ def ok(content=None, calls=None, tokens=12):
 
 class TestLLM(unittest.TestCase):
     def _llm(self, srv, **kw):
-        return LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", "k", sleep=lambda s: None, **kw)
+        now = [0.0]
+
+        def sleep(s: float) -> None:
+            now[0] += s
+
+        return LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", "k", sleep=sleep, clock=lambda: now[0], **kw)
 
     def test_parses_tool_call_and_usage(self) -> None:
         call = {"id": "c1", "type": "function", "function": {"name": "fs_read", "arguments": '{"path":"a.py"}'}}
@@ -93,7 +98,7 @@ class TestLLM(unittest.TestCase):
         auths: list[str] = []
         srv, seen = serve([(429, {"error": "slow"}), ok("hi")], auths)
         sleeps: list[float] = []
-        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], sleep=sleeps.append)
+        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], start=0, sleep=sleeps.append)
         r = llm.chat([{"role": "user", "content": "x"}], tools=None)
         self.assertEqual((r.text, len(seen)), ("hi", 2))
         self.assertEqual(auths, ["Bearer k1", "Bearer k2"])
@@ -103,25 +108,43 @@ class TestLLM(unittest.TestCase):
         auths: list[str] = []
         srv, _ = serve([(429, {"error": "slow"}), ok("a"), ok("b"), ok("c")], auths)
         now = [0.0]
-        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], cooldown_s=30,
-                  clock=lambda: now[0], sleep=lambda s: None, start=0)
+        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], start=0, cooldown_s=30,
+                  clock=lambda: now[0], sleep=lambda s: None)
         llm.chat([{"role": "user", "content": "x"}], tools=None)  # k1 429 -> k2
         llm.chat([{"role": "user", "content": "x"}], tools=None)  # k1 still cooling -> k2
         now[0] = 31.0
         llm.chat([{"role": "user", "content": "x"}], tools=None)  # k1 cooled down -> k1
         self.assertEqual(auths, ["Bearer k1", "Bearer k2", "Bearer k2", "Bearer k1"])
 
-    def test_all_keys_cooling_waits_once_then_recovers(self) -> None:
+    def test_all_keys_cooling_waits_for_the_earliest_and_never_reuses_early(self) -> None:
         auths: list[str] = []
         srv, seen = serve([(429, {"error": "slow"}), (429, {"error": "slow"}), ok("back")], auths)
+        now = [0.0]
         sleeps: list[float] = []
-        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], retries=2,
-                  sleep=sleeps.append, start=0)
+
+        def sleep(s: float) -> None:
+            sleeps.append(s)
+            now[0] += s
+
+        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1", "k2"], retries=2, cooldown_s=20,
+                  clock=lambda: now[0], sleep=sleep, start=0)
         r = llm.chat([{"role": "user", "content": "x"}], tools=None)
         self.assertEqual((r.text, len(seen)), ("back", 3))
         self.assertEqual(auths, ["Bearer k1", "Bearer k2", "Bearer k1"])
-        self.assertEqual(len(sleeps), 1)
-        self.assertTrue(1 <= sleeps[0] <= 30)
+        self.assertGreaterEqual(sum(sleeps), 19.0)  # waited out k1's cooldown, did not clear it
+
+    def test_gives_up_when_keys_stay_rate_limited_past_the_wait_limit(self) -> None:
+        srv, _ = serve([(429, {"error": "slow"})])
+        now = [0.0]
+
+        def sleep(s: float) -> None:
+            now[0] += s
+
+        llm = LLM(f"http://127.0.0.1:{srv.server_port}/v1", "m", keys=["k1"], retries=5, cooldown_s=500,
+                  clock=lambda: now[0], sleep=sleep, start=0)
+        with self.assertRaises(LLMError) as cm:
+            llm.chat([{"role": "user", "content": "x"}], tools=None)
+        self.assertIn("rate-limited", str(cm.exception))
 
     def test_llm_from_env_collects_all_nim_keys_in_order(self) -> None:
         with patch.dict("os.environ", {"NIM_1": "a", "NIM_3": "c", "NIM_2": "b"}, clear=True):

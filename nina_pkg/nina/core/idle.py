@@ -9,6 +9,7 @@ untrusted text and redacted before it is stored as a blocker.
 
 from __future__ import annotations
 
+import hashlib
 import shlex
 import subprocess
 from pathlib import Path
@@ -99,7 +100,19 @@ def make_verifier(workdir: str | Path) -> VerifyFn:
     """
     cwd = str(workdir)
 
+    def snapshot():
+        # Protect named tests, check material and acceptance configuration.
+        return {str(p.relative_to(workdir)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in Path(workdir).rglob("*") if p.is_file()
+                and ((p.name.startswith("test_") and p.suffix == ".py") or p.name.endswith("_test.py") or p.suffix in {".toml", ".ini", ".cfg", ".json", ".yaml", ".yml"}
+                     or "tests" in p.parts or "checks" in p.parts)
+                and not any(part in {".git", "__pycache__"} for part in p.parts)}
+
+    baseline = snapshot()
+
     def verify(goal: Goal) -> tuple[bool, str]:
+        if snapshot() != baseline:
+            return False, "acceptance files changed since supervisor snapshot"
         acceptance = str(goal.get("acceptance") or "")
         if not acceptance.startswith(CMD_PREFIX):
             return False, NEEDS_OWNER
@@ -128,6 +141,8 @@ def make_verifier(workdir: str | Path) -> VerifyFn:
         except OSError as exc:
             return False, f"cannot run: {exc}"[:300]
         output = (proc.stdout or "") + (proc.stderr or "")
+        if snapshot() != baseline:
+            return False, "acceptance files changed during verification"
         passed = proc.returncode == 0
         evidence = output[-300:] if output.strip() else f"exit {proc.returncode} (no output)"
         return passed, evidence

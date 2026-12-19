@@ -303,3 +303,32 @@ class TestVerifierAllowlist(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ok, _ = make_verifier(P(d))({"acceptance": "cmd: python3 --version"})
             self.assertTrue(ok)
+
+class TestAcceptanceIntegrity(unittest.TestCase):
+    def test_changed_acceptance_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'test_accept.py'
+            path.write_text('assert False')
+            verifier = make_verifier(root)
+            path.write_text('pass')
+            passed, evidence = verifier({'acceptance': 'cmd: python3 test_accept.py'})
+            self.assertFalse(passed)
+            self.assertIn('changed', evidence)
+
+    def test_unchanged_acceptance_allows_source_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'test_accept.py'
+            path.write_text('pass')
+            source = Path(root) / 'app.py'
+            source.write_text('old = 1')
+            verifier = make_verifier(root)
+            source.write_text('new = 2')
+            self.assertTrue(verifier({'acceptance': 'cmd: python3 test_accept.py'})[0])
+
+    def test_deleted_acceptance_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'test_accept.py'
+            path.write_text('pass')
+            verifier = make_verifier(root)
+            path.unlink()
+            self.assertFalse(verifier({'acceptance': 'cmd: python3 --version'})[0])

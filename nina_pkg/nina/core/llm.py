@@ -104,17 +104,28 @@ class LLM:
         pool_keys = list(keys) if keys else ([api_key] if api_key else [])
         self._pool = KeyPool(pool_keys, cooldown_s=cooldown_s, clock=clock, start=start)
 
+    max_wait_s = 120.0
+
+    def _acquire_waiting(self) -> tuple[int, str] | None:
+        """A key whose cooldown has ended. Waits for the earliest one; never reuses a cooling key early."""
+        waited = 0.0
+        while True:
+            nxt = self._pool.acquire()
+            if nxt is not None:
+                return nxt
+            if waited >= self.max_wait_s:
+                return None
+            chunk = min(max(self._pool.wait_s(), 1.0), 30.0, self.max_wait_s - waited)
+            self._sleep(chunk)
+            waited += chunk
+
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
         max_attempts = len(self._pool) + self.retries
         last = "no attempt"
         attempt = 0
-        nxt = self._pool.acquire()
+        nxt = self._acquire_waiting()
         if nxt is None:
-            self._sleep(1)
-            self._pool.release_all()
-            nxt = self._pool.acquire()
-        if nxt is None:  # unreachable with a non-empty pool
-            raise LLMError("no API key available")
+            raise LLMError("no API key became available before the wait limit")
         idx, key = nxt
         while True:
             req = urllib.request.Request(
@@ -145,16 +156,9 @@ class LLM:
             attempt += 1
             if attempt >= max_attempts:
                 raise LLMError(f"model call failed after {attempt} attempts: {last}")
-            nxt = self._pool.acquire()
+            nxt = self._acquire_waiting()
             if nxt is None:
-                # Every key is cooling down: wait for the earliest one (bounded), not past it blindly.
-                self._sleep(min(max(self._pool.wait_s(), 1.0), 30.0))
-                nxt = self._pool.acquire()
-                if nxt is None:
-                    self._pool.release_all()
-                    nxt = self._pool.acquire()
-            if nxt is None:
-                raise LLMError(f"model call failed after {attempt} attempts: {last}")
+                raise LLMError(f"model call failed after {attempt} attempts: {last} (all keys rate-limited; waited {self.max_wait_s:.0f}s)")
             idx, key = nxt
             if backoff:
                 self._sleep(2 ** min(attempt - 1, 3))

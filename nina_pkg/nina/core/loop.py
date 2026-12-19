@@ -1,6 +1,7 @@
 """The loop: call the model, run its tool calls, append results, repeat. No routing, no org, no hidden modes."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -9,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .context import compact
-from .profile import Profile
+from .profile import Profile, planner_decision
 from .llm import LLMError, ToolCall
 from .registry import Registry
 from .session import Session
@@ -68,6 +69,8 @@ class Turn:
     stop: str  # final | max_steps | stalled | budget | error
     verified: bool | None  # None: nothing was edited
     edited: list[str] = field(default_factory=list)
+    verification_reason: str = ""
+
 
 
 _REPEAT = re.compile(r"(\S+(?:\s\S+){0,3}?)(?:\s+\1){7,}")
@@ -97,6 +100,23 @@ def parse_plan(text: str) -> tuple[str, str]:
     m = re.search(r"KIND:\s*(answer|research|repo)", text or "", re.I)
     lines = [ln.strip() for ln in (text or "").splitlines() if re.match(r"\s*(KIND|NEED|DONE WHEN):", ln, re.I)]
     return (m.group(1).lower() if m else "repo"), "\n".join(lines)
+
+
+def _workspace_state(root: Path) -> dict[str, str]:
+    """Content state, excluding harness logs and generated/cache metadata."""
+    state = {}
+    for path in root.rglob("*"):
+        rel = path.relative_to(root)
+        if any(part.startswith(".") or part in {"__pycache__", "node_modules"} for part in rel.parts):
+            continue
+        if len(state) >= 5000:  # bound the cost on huge trees; change detection stays best-effort there
+            break
+        if path.is_file() and path.suffix not in {".jsonl", ".pyc"}:
+            try:
+                state[str(rel)] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                continue
+    return state
 
 
 def _key(c: ToolCall) -> str:
@@ -137,6 +157,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     session.append(user)
     msgs: list[dict[str, Any]] = history + [user]
     tokens, nudges, dirty, verified, edited = 0, 0, False, None, []
+    untrusted_tests: set[str] = set()
     last_text = ""
     searched, search_nudged = False, False
     search_mentioned = "tool_search" in prompt.lower() and registry.get("tool_search") is not None
@@ -162,13 +183,22 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
                 emit("steer", text=line)
 
     def wrap_up(why: str, stop: str, step: int) -> Turn:
-        nonlocal tokens
+        nonlocal tokens, verified, dirty
+        if dirty and registry.get("run_checks") is not None:
+            check = ToolCall("final-verification", "run_checks", {})
+            result = _execute(check, registry, ctx, before_tool)
+            verified = None if untrusted_tests else bool(result.get("ok", True))
+            dirty = not bool(result.get("ok", True))
+            emit("final_verification", verified=verified, result=result,
+                 reason="edited existing test without request" if untrusted_tests else "budget reserve")
         inject(WRAP.format(why=why))
         emit("turn_end", stop=stop, why=why)
         try:
+            if tokens >= hard_tokens:
+                raise LLMError("hard token ceiling reached")
             read_steering()
             reply = llm.chat([{"role": "system", "content": WRAP_SYSTEM}] + compact(msgs, 6000), None)
-            tokens += int((reply.usage or {}).get("total_tokens") or 0)
+            tokens += max(1, int((reply.usage or {}).get("total_tokens") or (len(json.dumps(reply.raw, default=str)) + 3) // 4))
             msgs.append(reply.raw)
             session.append(reply.raw)
             text = trim_repeats(reply.text)
@@ -178,14 +208,17 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
             used = [m.get("tool_calls") for m in msgs if m.get("role") == "assistant" and m.get("tool_calls")]
             names = sorted({c["function"]["name"] for calls in used for c in calls})
             text = f"Stopped: {why}. No conclusion was reached. Tools tried: {', '.join(names) or 'none'}."
-        return Turn(text, step, tokens, stop, verified, edited)
+        return Turn(text, step, tokens, stop, verified, edited, "edited existing test without request" if untrusted_tests else "")
 
     kind, plan_text = "repo", ""
-    if plan and len(prompt.split()) >= prof.plan_min_words:
+    should_plan, decision = planner_decision(prompt, prof)
+    if plan:
+        emit("planner_decision", planned=should_plan, reason=decision, tier=prof.tier)
+    if plan and should_plan:
         try:
             read_steering()
             pr = llm.chat([{"role": "system", "content": f"{PLAN_ASK}\nTools: {', '.join(d['function']['name'] for d in registry.declarations(ctx.loaded))}"}] + compact(msgs, prof.compact_budget), None)
-            tokens += int((pr.usage or {}).get("total_tokens") or 0)
+            tokens += max(1, int((pr.usage or {}).get("total_tokens") or (len(json.dumps(pr.raw, default=str)) + 3) // 4))
             kind, plan_text = parse_plan(pr.text)
             if plan_text:
                 emit("plan", plan_kind=kind, text=plan_text)
@@ -197,7 +230,28 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     pinned = f"{system}\n[plan]\n{plan_text}" if plan_text else system
     checkpoint_at = min(max(1, steps_cap - 1), max(3, int(steps_cap * prof.checkpoint_frac)))
 
-    for step in range(1, steps_cap + 1):
+    base_steps, base_tokens = steps_cap, tok_cap
+    hard_steps, hard_tokens = steps_cap * 2, tok_cap * 2
+    extensions, progress_credit = 0, False
+    previous_failures = None
+    reserved_check = False
+    existing_tests = {p.resolve() for p in ctx.workdir.rglob("*") if p.is_file() and
+                      (p.name.startswith("test_") and p.suffix == ".py" or
+                       p.name.endswith("_test.py") or "tests" in p.relative_to(ctx.workdir).parts)}
+    def extend() -> bool:
+        nonlocal steps_cap, tok_cap, extensions, progress_credit
+        if not progress_credit or extensions >= 2 or base_steps < 2:
+            return False
+        extensions += 1
+        progress_credit = False
+        steps_cap = min(hard_steps, steps_cap + max(1, base_steps // 2))
+        tok_cap = min(hard_tokens, tok_cap + max(1, base_tokens // 2))
+        emit("budget_extension", steps=steps_cap, tokens=tok_cap, extension=extensions)
+        return True
+
+    step = 0
+    while step < steps_cap:
+        step += 1
         sys_msg = {"role": "system", "content": f"{pinned}\n[budget] steps_left={steps_cap - step + 1}"}
         force = None
         if step == 1 and not searched and registry.get("tool_search") is not None and (
@@ -216,8 +270,8 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
                                  on_text=lambda t: emit("text_delta", text=t))  # provider rejected tool_choice
         except LLMError as err:
             emit("turn_end", stop="error")
-            return Turn(f"Model call failed: {err}", step, tokens, "error", verified, edited)
-        tokens += int((reply.usage or {}).get("total_tokens") or 0)
+            return Turn(f"Model call failed: {err}", step, tokens, "error", verified, edited, "edited existing test without request" if untrusted_tests else "")
+        tokens += max(1, int((reply.usage or {}).get("total_tokens") or (len(json.dumps(reply.raw, default=str)) + 3) // 4))
         if reply.reasoning:
             emit("reasoning", text=reply.reasoning)
         clean = trim_repeats(reply.text)
@@ -241,10 +295,13 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
                 inject(NUDGE)
                 continue
             emit("turn_end", stop="final")
-            return Turn(reply.text, step, tokens, "final", verified, edited)
+            return Turn(reply.text, step, tokens, "final", verified, edited, "edited existing test without request" if untrusted_tests else "")
 
-        if tokens > tok_cap:  # the cap is checked before effects, not after
-            return wrap_up(f"token budget of {tok_cap} reached ({tokens} used)", "budget", step)
+        if tokens > tok_cap and not (tokens < hard_tokens and extend()):
+            if not reserved_check and all(c.name == "run_checks" for c in reply.tool_calls):
+                reserved_check = True
+            else:
+                return wrap_up(f"token budget of {tok_cap} reached ({tokens} used)", "budget", step)
         calls = reply.tool_calls
         if any(c.name == "tool_search" for c in calls):
             searched = True
@@ -270,10 +327,28 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
                 if seen.get(k, 0) >= prof.repeat_limit:
                     res = dict(REPEAT_RESULT)
                 else:
+                    path = ctx.workdir / str(c.args.get("path", ""))
+                    before = path.read_bytes() if path.is_file() and c.name in {"fs_write", "fs_patch"} else None
+                    state_before = _workspace_state(ctx.workdir) if c.name == "run_command" else None
                     res = _execute(c, registry, ctx, before_tool)
+                    if state_before is not None:
+                        state_after = _workspace_state(ctx.workdir)
+                        if state_before == state_after:
+                            progress_credit = False
+                        if state_before != state_after:
+                            progress_credit = True
+                            dirty, verified = True, False
+                            for test in existing_tests:
+                                rel = str(test.relative_to(ctx.workdir.resolve()))
+                                if state_before.get(rel) != state_after.get(rel) and test.name not in prompt.split():
+                                    untrusted_tests.add(rel)
+                    if c.name in {"fs_write", "fs_patch"} and path.is_file() and before is not None:
+                        res = {**res, "changed": before != path.read_bytes()}
+                    if c.name == "fs_patch" and "old" in c.args and c.args.get("old") == c.args.get("new"):
+                        res = {**res, "changed": False}
                 seen[k] = seen.get(k, 0) + 1
                 t = registry.get(c.name)
-                if t is not None and t.risk == "write" and res.get("ok", True):
+                if t is not None and t.risk == "write" and res.get("ok", True) and res.get("changed", True):
                     seen.clear()
                     recent.clear()
                     alt_warned = False
@@ -284,10 +359,15 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
             tool = registry.get(c.name)
             ok = bool(res.get("ok", True))
             fail_streak = 0 if ok else fail_streak + 1
-            if tool is not None and tool.risk == "write" and ok:
+            if tool is not None and tool.risk == "write" and ok and res.get("changed", True):
                 wrote = True
                 dirty, verified = True, False
                 path = str(c.args.get("path", c.name))
+                resolved = (ctx.workdir / path).resolve()
+                if resolved in existing_tests and not any(
+                        token.strip("`'\".,:;") in {path, str(resolved), resolved.name}
+                        for token in prompt.split()):
+                    untrusted_tests.add(path)
                 if path not in edited:
                     edited.append(path)
             if ok:
@@ -303,7 +383,16 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
                         new_paths.add(str((ctx.workdir / Path(path)).resolve()))
             if c.name == "run_checks" and edited:
                 dirty = not ok
-                verified = ok and not dirty
+                verified = None if untrusted_tests else ok and not dirty
+                if untrusted_tests:
+                    emit("verification", verified=None, reason="edited existing test without request", paths=sorted(untrusted_tests))
+            if c.name in {"run_checks", "run_command"}:
+                match = re.search(r"(\d+) failed", json.dumps(res))
+                if match:
+                    failures = int(match.group(1))
+                    if previous_failures is not None and failures < previous_failures:
+                        progress_credit = True
+                    previous_failures = failures
             emit("tool_end", id=c.id, name=c.name, ok=ok, result=res)
             tmsg = {"role": "tool", "tool_call_id": c.id, "content": _cap(res)}
             msgs.append(tmsg)
@@ -311,7 +400,12 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
 
         # Count model steps, not calls: parallel reads are one opportunity to act.
         read_only = all(c.name in {"fs_read", "fs_grep", "fs_glob"} or c.name.startswith("web_") for c in calls)
-        if wrote or new_paths - touched_paths or not read_only:
+        if wrote:
+            progress_credit = True
+        noop_write = any(c.name in {"fs_write", "fs_patch"} for c in calls) and not wrote
+        if noop_write:
+            progress_credit = False
+        if wrote or new_paths - touched_paths or (not read_only and not noop_write):
             no_progress_steps = 0
         else:
             no_progress_steps += 1
@@ -322,7 +416,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
             progress_warned = True  # one warning per turn, even if later progress resets the streak
             inject(NO_PROGRESS)
 
-        recent.extend(_key(c) for c in calls)
+        recent.extend(_key(c) + json.dumps(res, sort_keys=True, default=str) for c, res in zip(calls, results))
         if is_alternating(recent):  # A,B,A,B,A,B: the ping-pong a repeat counter never sees
             if alt_warned:
                 return wrap_up("alternating between the same two calls without progress", "stalled", step)
@@ -332,8 +426,10 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
             return wrap_up(f"{fail_streak} tool calls in a row failed", "stalled", step)
         if fail_streak == prof.stall_warn:
             inject(STALL.format(n=fail_streak))
-        if tokens > tok_cap:
+        if tokens > tok_cap and not (tokens < hard_tokens and extend()):
             return wrap_up(f"token budget of {tok_cap} reached ({tokens} used)", "budget", step)
+        if step >= steps_cap:
+            extend()
         if not checkpointed and step >= checkpoint_at and step < steps_cap:
             checkpointed = True
             emit("checkpoint", step=step)
