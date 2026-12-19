@@ -15,6 +15,17 @@ _SEED_IDS = (
     "thinkingmachines/inkling-2-mini", "thinkingmachines/inkling-2-small", "poolside/laguna-xs-2.1",
     "gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-3.5-flash-lite", "google/gemma-3-12b-it", "google/gemma-3-4b-it",
 )
+# Context windows from the models.dev snapshot bundled with OpenCode (ea61326):
+# 120b-super-vl ctx=1048576/output=8192, lightning-30b ctx=1000000/output=262144.
+# NIM /v1/models carries no context field; unknown models fall back to 200k.
+_CTX = {"nvidia/nemotron-3.5-super-vl-120b-a12b": (1048576, 8192), "nvidia/nemotron-3.5-lightning-30b-a3b": (1000000, 262144)}
+UNKNOWN_CTX = 200_000
+
+def ctx_for(model: str, home: Path | None = None) -> int:
+    info = (load_catalog(home).get("models") or {}).get(model) or {}
+    ctx = info.get("ctx")
+    return int(ctx) if isinstance(ctx, int) and ctx > 0 else UNKNOWN_CTX
+
 _RULES = (
     (re.compile(r"\b(fix|repair|debug|bug|broken|failing|fails|failure|error|traceback|pytest|regression)\b", re.I), "fix"),
     (re.compile(r"\b(plan|roadmap|design|architecture|spec|strategy|approach)\b", re.I), "plan"),
@@ -33,7 +44,7 @@ def catalog_path(home: Path | None = None) -> Path:
 
 def _empty_catalog() -> dict[str, Any]:
     return {"version": CATALOG_VERSION, "default": DEFAULT_MODEL,
-            "models": {mid: {"id": mid, "tools": True if mid in _TOOL_KNOWN else None, "stats": {}} for mid in _SEED_IDS}}
+            "models": {mid: {"id": mid, "tools": True if mid in _TOOL_KNOWN else None, "ctx": _CTX.get(mid, (None, None))[0], "max_out": _CTX.get(mid, (None, None))[1], "stats": {}} for mid in _SEED_IDS}}
 
 def load_catalog(home: Path | None = None) -> dict[str, Any]:
     base, p = _empty_catalog(), catalog_path(home)
@@ -95,5 +106,6 @@ def describe(home: Path | None = None) -> str:
         tools = "yes" if info.get("tools") is True else ("no" if info.get("tools") is False else "?")
         measured = [f"{cls} {int(st.get('ok') or 0)}/{int(st['runs'])}" + (f" tok~{int(tok)}" if (tok := _avg(st, "tok_sum", "tok_n")) != float("inf") else "")
                     for cls in TASK_CLASSES if isinstance((st := (info.get("stats") or {}).get(cls)), dict) and int(st.get("runs") or 0) > 0]
-        lines.append(f"  {mid}  tools={tools}  " + ("; ".join(measured) if measured else "unmeasured"))
+        ctx = f" ctx={info['ctx']}" if isinstance(info.get("ctx"), int) else ""
+        lines.append(f"  {mid}  tools={tools}{ctx}  " + ("; ".join(measured) if measured else "unmeasured"))
     return "\n".join(lines)

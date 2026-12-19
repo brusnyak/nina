@@ -6,8 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from .compaction import apply_compaction, build_summary_prompt
 from .context import compact
 from .keys import redact
+from .models import ctx_for as _ctx_for
 from .llm import LLMError, ToolCall
 from .profile import Profile, planner_decision
 from .registry import Registry
@@ -25,7 +27,7 @@ WRAP = "[stop] {why}. Reply now with no tool calls, at most 6 lines: what is est
 WRAP_SYSTEM = "Report the task's current status in at most 6 lines from conversation evidence; do not claim unverified success. No tools."
 NO_PROGRESS = "[no progress] You keep reading without touching new files or making an edit. Make the edit now, or state what is blocking you."
 REPEAT_RESULT = {"ok": False, "error": "repeat blocked: exact call already ran twice this turn with no change. Use a different tool/args or report.", "repeat": True}
-LOGGED_EVENTS = frozenset({"final_verification", "auto_check", "repair_round", "turn_end"})
+LOGGED_EVENTS = frozenset({"final_verification", "auto_check", "repair_round", "turn_end", "compaction"})
 _INTENT = re.compile(r"\b(let me|let's|i'll|i will|i need to|i should|i'm going to|i am going to|now i|next,? i|going to)\b", re.I)
 _REPORT = re.compile(r"\b(done|completed|passed|fixed|added|created|result|found|there (?:are|is))\b", re.I)
 _REPEAT = re.compile(r"(\S+(?:\s\S+){0,3}?)(?:\s+\1){7,}")
@@ -91,7 +93,8 @@ def _check_args(ctx: ToolCtx, edited: Any) -> dict[str, str]:
 def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx: ToolCtx, system: str,
              max_steps: int = 40, before_tool: BeforeTool | None = None, parallel_reads: bool = True,
              plan: bool = True, token_budget: int | None = None, profile: Profile | None = None,
-             steer: Callable[[], list[str]] | None = None, cancel_event: Any = None) -> Turn:
+             steer: Callable[[], list[str]] | None = None, cancel_event: Any = None,
+             context_window: int | None = None) -> Turn:
     prof, user = profile or Profile(), {"role": "user", "content": prompt}
     msgs: list[dict[str, Any]] = session.messages() + [user]
     session.append(user)
@@ -102,6 +105,8 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     edited, recent, seen, untrusted_tests, touched_paths = [], [], {}, set(), set()
     search_mentioned = "tool_search" in prompt.lower() and registry.get("tool_search") is not None
     prev_failures: int | None = None
+    compact_attempts = 0
+    win = context_window or _ctx_for(getattr(llm, "model", "") or "")
     check_cancel = lambda: (_ for _ in ()).throw(KeyboardInterrupt("cancelled")) if (cancel_event is not None and cancel_event.is_set()) else None
     def emit(kind: str, **data: Any) -> None:
         ctx.emit(Event(kind, data))
@@ -111,6 +116,29 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     def read_steer() -> None:
         if steer is not None:
             for line in steer(): inject("[owner, mid-turn] " + line); emit("steer", text=line)
+    def _est_tokens() -> int:
+        return (len(system) + sum(len(str(m.get("content") or "")) for m in msgs)) // 4
+    def maybe_compact() -> bool:
+        """Summarise history into a pinned summary at 85% of the window. Returns True on thrash-stop."""
+        nonlocal msgs, tokens, compact_attempts
+        if compact_attempts >= 3 and _est_tokens() > 0.85 * win: return True
+        if len(msgs) <= 12 or _est_tokens() <= 0.85 * win: return False
+        compact_attempts += 1
+        head = msgs[:-8]
+        try:
+            reply = llm.chat([{"role": "system", "content": build_summary_prompt(head)}] + compact(head, 6000), None)
+            tokens += _tok(reply)
+            summary = (reply.text or "").strip()
+        except LLMError:
+            summary = ""
+        if not summary:
+            emit("compaction", ok=False, attempt=compact_attempts)
+            return compact_attempts >= 3 and _est_tokens() > 0.85 * win
+        msgs = apply_compaction(msgs, summary, keep_tail=8)
+        try: session.replace(msgs)
+        except OSError: pass
+        emit("compaction", ok=True, attempt=compact_attempts, est_tokens=_est_tokens(), window=win)
+        return False
     def wrap_up(why: str, stop: str, cur_step: int) -> Turn:
         nonlocal tokens, verified, verified_digest, dirty
         check_cancel()
@@ -137,7 +165,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     if plan: emit("planner_decision", planned=should_plan, reason=decision, tier=prof.tier)
     if plan and should_plan:
         try:
-            check_cancel(); read_steer()
+            check_cancel(); read_steer(); maybe_compact()
             names = ", ".join(d["function"]["name"] for d in registry.declarations(ctx.loaded))
             pr = llm.chat([{"role": "system", "content": f"{PLAN_ASK}\nTools: {names}"}] + compact(msgs, prof.compact_budget), None)
             tokens += _tok(pr); kind, plan_text = parse_plan(pr.text)
@@ -161,7 +189,11 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
         return True
     while step < steps_cap:
         check_cancel(); step += 1
-        sys_msg = {"role": "system", "content": f"{pinned}\n[budget] steps_left={steps_cap - step + 1}"}
+        if maybe_compact():
+            return wrap_up("context compaction thrashing: context refills after each summary", "budget", step)
+        _win = win
+        _est = (len(pinned) + sum(len(str(m.get("content") or "")) for m in msgs)) // 4
+        sys_msg = {"role": "system", "content": f"{pinned}\n[budget] steps_left={steps_cap - step + 1} context_used~{_est}/{_win} ({100 * _est // max(1, _win)}%)"}
         force = {"type": "function", "function": {"name": "tool_search"}} if (
             step == 1 and not searched and registry.get("tool_search") is not None and (search_mentioned or re.search(r"tool_search", plan_text, re.I))) else None
         try:

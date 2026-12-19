@@ -77,6 +77,15 @@ class HeadlessTurnResult:
     org_run: dict[str, Any] | None = None
 
 
+def _llm_via_factory(factory: Any, *args: Any, **kw: Any) -> Any:
+    """Call an llm factory; pass key_log_path only if it accepts it (test fakes/legacy factories may not)."""
+    try:
+        return factory(*args, **kw)
+    except TypeError:
+        kw.pop("key_log_path", None)
+        return factory(*args, **kw)
+
+
 def _get_llm_factory():
     main_mod = sys.modules.get("nina.core.__main__")
     if main_mod is not None and hasattr(main_mod, "llm_from_env"):
@@ -383,11 +392,12 @@ def run_headless_turn(
     if use_pool_llm:
         factory = _get_llm_factory()
         extra_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
-        llm: Any = factory(
+        llm: Any = _llm_via_factory(factory,
             model,
             key_env=settings.get("key_env", "NVIDIA_API_KEY"),
             base_url=active_cfg.base_url or settings.get("base_url", ""),
             alt_envs=settings.get("alt_envs", ()),
+            key_log_path=resolved_home / "key-usage.jsonl",
             **extra_kw,
         )
     else:
@@ -670,11 +680,12 @@ def main(argv: list[str] | None = None) -> int:
         cancel_ev = threading.Event()
         try:
             factory = _get_llm_factory()
-            llm = factory(
+            llm = _llm_via_factory(factory,
                 model,
                 key_env=settings.get("key_env", "NVIDIA_API_KEY"),
                 base_url=settings.get("base_url", ""),
                 alt_envs=settings.get("alt_envs", ()),
+                key_log_path=home / "key-usage.jsonl",
             )
             if hasattr(llm, "_cancel"):
                 llm._cancel = cancel_ev
@@ -782,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
             prompt = (f"Work on this goal. Title: {g['title']}\nAcceptance (checked by a supervisor, not by you): {g['acceptance']}\n"
                       f"Next action hint: {g.get('next_action') or 'none'}\nDo the work with your tools, then report in 3 lines.")
             model = resolve_model(st.model, prompt, home, config_model=settings["model"])
-            llm = _get_llm_factory()(model, key_env=settings["key_env"], base_url=settings["base_url"], alt_envs=settings["alt_envs"])
+            llm = _llm_via_factory(_get_llm_factory(), model, key_env=settings["key_env"], base_url=settings["base_url"], alt_envs=settings["alt_envs"], key_log_path=home / "key-usage.jsonl")
             sess = Session(home / "sessions" / f"goal-{g['id']}.jsonl")
             t = run_turn(prompt, llm=llm, registry=reg, session=sess, ctx=ctx, system=system, max_steps=a.max_steps,
                          before_tool=hook, token_budget=60_000, profile=profile_for(model, home, override=st.tier))

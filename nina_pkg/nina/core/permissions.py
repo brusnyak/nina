@@ -41,6 +41,11 @@ class PermissionRule:
         return fnmatch(action, self.action) and fnmatch(resource, self.resource)
 
 
+def matching(rules: Iterable[PermissionRule], action: str, resource: str) -> bool:
+    """True if any rule matches (lets callers distinguish explicit ask from no-match)."""
+    return any(rule.matches(action, resource) for rule in rules)
+
+
 def evaluate(rules: Iterable[PermissionRule], action: str, resource: str) -> str:
     """Return the effect of the last matching rule, else ``'ask'``.
 

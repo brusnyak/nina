@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 from .types import Tool
 
-CORE: frozenset[str] = frozenset({"fs_read", "fs_glob", "fs_grep", "fs_patch", "fs_write", "run_command", "run_checks", "web_search", "web_fetch"})
+CORE: frozenset[str] = frozenset({"fs_read", "fs_glob", "fs_grep", "fs_patch", "fs_write", "run_command", "run_checks", "web_search", "web_fetch", "todo"})
 META = "tool_search"
 _WORD = re.compile(r"[a-z0-9]+")
 _words = lambda text: set(_WORD.findall(text.lower().replace("_", " ")))

@@ -4,6 +4,7 @@ from __future__ import annotations
 import email.utils, json, os, random, re, threading, time, urllib.error, urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from .keylog import append_record
 from .models import DEFAULT_MODEL
 
 NIM_BASE = "https://integrate.api.nvidia.com/v1"
@@ -80,10 +81,18 @@ class LLM:
     def __init__(self, base_url: str, model: str, api_key: str | None = None, timeout: int = 120, retries: int = 2,
                  sleep: Callable[[float], None] = time.sleep, keys: list[str] | None = None,
                  cooldown_s: float = 30.0, clock: Callable[[], float] = time.monotonic, start: int | None = None,
-                 cancel_event: threading.Event | None = None) -> None:
+                 cancel_event: threading.Event | None = None, key_names: list[str] | None = None,
+                 key_log_path: Any = None) -> None:
         self.base_url, self.model, self.timeout, self.retries, self._sleep = base_url.rstrip("/"), model, timeout, retries, sleep
         self._cancel = cancel_event
+        self._key_names, self._key_log_path = list(key_names or []), key_log_path
         self._pool = KeyPool(list(keys) if keys else ([api_key] if api_key else []), cooldown_s=cooldown_s, clock=clock, start=start)
+
+    def _log_key(self, idx: int, tokens: int = 0) -> None:
+        if self._key_log_path is None: return
+        name = self._key_names[idx] if idx < len(self._key_names) else f"KEY_{idx}"
+        append_record(self._key_log_path, ts=time.time(), key_name=name, key_index=idx,
+                      key_count=len(self._pool), model=self.model, tokens=int(tokens or 0))
 
     def _sleep_cancelable(self, seconds: float) -> None:
         if self._cancel is not None:
@@ -110,7 +119,9 @@ class LLM:
                                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
             backoff = False
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r: return json.loads(r.read())
+                with urllib.request.urlopen(req, timeout=self.timeout) as r: data = json.loads(r.read())
+                self._log_key(idx, (data.get("usage") or {}).get("total_tokens", 0))
+                return data
             except urllib.error.HTTPError as e:
                 last = f"HTTP {e.code}: {(e.read() or b'').decode('utf-8', 'replace')[:200].replace(key, '***')}"
                 if e.code == 429: self._pool.penalize(idx, parse_retry_after(e.headers.get("Retry-After") if e.headers else None))
@@ -121,7 +132,7 @@ class LLM:
                 else: raise LLMError(last) from None
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 last, backoff = f"network error: {str(e)[:120]}".replace(key, "***"), True
-            attempt += 1
+            attempt += 1; self._log_key(idx, 0)
             if attempt >= max_attempts: raise LLMError(f"model call failed after {attempt} attempts: {last}")
             if (nxt := self._acquire_waiting()) is None:
                 raise LLMError(f"model call failed after {attempt} attempts: {last} (all keys rate-limited or quarantined; waited up to {self.max_wait_s:.0f}s)")
@@ -140,17 +151,27 @@ class LLM:
         return Reply(text, [_parse_call(c) for c in (msg.get("tool_calls") or [])], data.get("usage") or {},
                      raw, str(msg.get("reasoning_content") or msg.get("reasoning") or ""))
 
-def env_keys(key_env: str = "NVIDIA_API_KEY", alt_envs: tuple[str, ...] = ()) -> list[str]:
+def env_key_slots(key_env: str = "NVIDIA_API_KEY", alt_envs: tuple[str, ...] = ()) -> list[tuple[str, str]]:
+    """(env-name, value) pairs in pool order, de-duplicated by value (first name wins). Names only — safe to log."""
     names = [key_env, *alt_envs] + (["NVIDIA_API_KEY"] if key_env == "NVIDIA_API_KEY" else [])
-    keys = [os.environ.get(n, "").strip() for n in names if n and os.environ.get(n, "").strip()]
+    slots = [(n, os.environ[n].strip()) for n in names if n and os.environ.get(n, "").strip()]
     if key_env == "NVIDIA_API_KEY":
-        keys.extend(os.environ[k].strip() for k in sorted((k for k in os.environ if re.fullmatch(r"NIM_\d+", k) and os.environ[k].strip()), key=lambda k: int(k.split("_", 1)[1])))
-    return list(dict.fromkeys(keys))
+        slots.extend((k, os.environ[k].strip()) for k in sorted(
+            (k for k in os.environ if re.fullmatch(r"NIM_\d+", k) and os.environ[k].strip()),
+            key=lambda k: int(k.split("_", 1)[1])))
+    seen, out = set(), []
+    for name, val in slots:
+        if val not in seen: seen.add(val); out.append((name, val))
+    return out
+
+def env_keys(key_env: str = "NVIDIA_API_KEY", alt_envs: tuple[str, ...] = ()) -> list[str]:
+    return [v for _, v in env_key_slots(key_env, alt_envs)]
 
 def llm_from_env(model: str | None = None, key_env: str = "NVIDIA_API_KEY", base_url: str | None = None,
-                 alt_envs: tuple[str, ...] = (), cancel_event: threading.Event | None = None) -> LLM:
-    if not (keys := env_keys(key_env, alt_envs)):
+                 alt_envs: tuple[str, ...] = (), cancel_event: threading.Event | None = None,
+                 key_log_path: Any = None) -> LLM:
+    if not (slots := env_key_slots(key_env, alt_envs)):
         hint = f"{key_env} is not set and no NIM_1..NIM_6 keys found" if key_env == "NVIDIA_API_KEY" else f"{key_env} is not set"
         raise LLMError(f"no API key: {hint}. Export them, or put KEY=VALUE lines in <home>/keys.env (chmod 0600)")
     return LLM(base_url or os.environ.get("NINA_BASE_URL", NIM_BASE), model or os.environ.get("NINA_MODEL", DEFAULT_MODEL),
-               keys=keys, cancel_event=cancel_event)
+               keys=[v for _, v in slots], key_names=[n for n, _ in slots], cancel_event=cancel_event, key_log_path=key_log_path)

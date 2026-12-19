@@ -8,6 +8,7 @@ from ..agent.web import web_tools
 from ..guard import READ_COMMANDS, _glob_to_regex, _iter_repo_files, _read_paths, _tokens, command_refusal, resolve_safe_path
 from .keys import KEY_NAME, clean_env
 from .registry import Registry
+from .todo import render as _todo_render, summarize as _todo_summarize, validate as _todo_validate
 from .types import Tool, ToolCtx
 
 MAX_READ_LINES, MAX_GREP, MAX_GLOB, MAX_OUT = 300, 100, 200, 8000
@@ -194,6 +195,16 @@ def run_checks(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
 S, I = {"type": "string"}, {"type": "integer"}
 _obj = lambda props, req: {"type": "object", "properties": props, "required": req}
 
+def _todo_run(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
+    items = a.get("todos")
+    if not isinstance(items, list):
+        return _err("todos must be a list of {content, status}")
+    try:
+        _todo_validate(items)
+    except ValueError as e:
+        return _err(str(e))
+    return {"ok": True, "summary": _todo_summarize(items), "checklist": _todo_render(items)}
+
 def core_tools() -> list[Tool]:
     return [
         Tool("fs_read", "Read a text file with line numbers (max 300 lines per call).", _obj({"path": S, "start_line": I, "end_line": I}, ["path"]), fs_read, "read"),
@@ -203,6 +214,7 @@ def core_tools() -> list[Tool]:
         Tool("fs_write", "Create or overwrite a file.", _obj({"path": S, "content": S}, ["path", "content"]), fs_write, "write"),
         Tool("run_command", "Run an allowed command, read-only pipeline, or workspace cd && command.", _obj({"cmd": S, "timeout": I}, ["cmd"]), run_command, "exec"),
         Tool("run_checks", "Run the project's check command (.nina/checks or test suite).", _obj({"path": S}, []), run_checks, "exec"),
+        Tool("todo", "Track multi-step work: send the FULL list every call, each {content, status} with status pending|in_progress|completed|cancelled and exactly one in_progress. Call first on 3+ step tasks; update as items finish.", _obj({"todos": {"type": "array", "items": {"type": "object", "properties": {"content": S, "status": S}, "required": ["content", "status"]}}}, ["todos"]), _todo_run, "read"),
         *web_tools(),
     ]
 

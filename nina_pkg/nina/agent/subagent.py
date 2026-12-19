@@ -115,7 +115,7 @@ def run_inprocess_subagent(
         cfg = load_config()
         model = settings["model"] or choose_model(prompt=task, home=resolved_home, requested="auto")
         if settings["provider"] == "nim" and not get_api_key_for_provider("nim") and env_keys("NVIDIA_API_KEY", settings.get("alt_envs", ())):
-            llm = llm_from_env(model, key_env=settings["key_env"], base_url=settings["base_url"], alt_envs=settings["alt_envs"], cancel_event=cancel_event)
+            llm = llm_from_env(model, key_env=settings["key_env"], base_url=settings["base_url"], alt_envs=settings["alt_envs"], cancel_event=cancel_event, key_log_path=resolved_home / "key-usage.jsonl")
         else:
             from .runner import _ProviderLLMAdapter
             cfg.provider = str(settings["provider"])

@@ -31,8 +31,9 @@ def names(decls):
 
 
 class TestRegistry(unittest.TestCase):
-    def test_core_is_exactly_nine(self) -> None:
-        self.assertEqual(len(CORE), 9)
+    def test_core_is_exactly_ten(self) -> None:
+        self.assertEqual(len(CORE), 10)
+        self.assertIn("todo", CORE)
 
     def test_declarations_default_is_core_plus_search(self) -> None:
         r = reg_with_core()

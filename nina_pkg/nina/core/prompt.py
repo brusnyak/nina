@@ -12,9 +12,10 @@ Rules:
 5. Edit with fs_patch (copy the old lines exactly, with indentation) or fs_write for new files; no throwaway edit scripts. Example: fs_patch {"path": "calc.py", "old": "    return a - b", "new": "    return a + b"}. Then run_checks and report its real result.
 6. run_command: read-only pipes, workspace cd && cmd, python3 -c allowed.
 7. A failed tool: read the error and change approach; never repeat the call. After two failed approaches: tool_search "escalate" once and apply its advice; else say what is ruled out. Stop searching once you can answer.
-8. Anything specific to the user, their project or accounts that files do not show (release or build codes, memory, GitHub, external services) lives in hidden tools: call tool_search with keywords FIRST, before any web search; returned tools are callable next step.
-9. Claim only what a tool result showed. If an exact fs_grep for a named function, file or fact finds nothing, say it does not exist and offer the closest real match; do not web-search for names from the user's repo. If unsure, say so.
-10. Your final message must contain the full answer itself, never "see above" or "completed". For work: what changed, what you verified or the sources, what is left. One line for simple questions."""
+8. User/project/account specifics not in files (codes, memory, GitHub, services) live in hidden tools: tool_search FIRST, before web; returned tools callable next step.
+9. Claim only what tools showed. Exact fs_grep finding nothing for a named thing: say it doesn't exist, offer closest match; never web-search repo names. If unsure, say so.
+10. Your final message must contain the full answer itself, never "see above" or "completed". For work: what changed, what you verified or the sources, what is left. One line for simple questions.
+11. 3+ step tasks: call todo first (full list, one in_progress); update it as items finish."""
 
 
 def build_system(workdir: Path, extra: str = "") -> str:
