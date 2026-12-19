@@ -42,26 +42,28 @@ def format_clock(iso_ts: str | None = None) -> str:
 def _extract_turn_fields(res: Any) -> dict[str, Any]:
     if isinstance(res, dict):
         voc = res.get("voc") or {}
+        verified = res.get("verified", True) if "verified" in res else True
         return {
-            "content": str(res.get("content") or ""),
+            "content": str(res.get("content") or res.get("text") or ""),
             "reasoning_content": str(res.get("reasoning_content") or ""),
             "model": str(res.get("model") or voc.get("model") or "auto"),
             "provider_used": str(res.get("provider_used") or voc.get("provider") or "nim"),
             "fallback_from": str(res.get("fallback_from") or ""),
-            "verified": bool(res.get("verified", True)),
-            "verification_note": str(res.get("verification_note") or ""),
+            "verified": verified,
+            "verification_note": str(res.get("verification_note") or res.get("verification_reason") or ""),
             "rolled_back": list(res.get("rolled_back") or []),
             "tools": list(res.get("tools") or []),
-            "tokens_used": int(res.get("tokens_used") or 0),
+            "tokens_used": int(res.get("tokens_used") or res.get("tokens") or 0),
             "duration_ms": int(res.get("duration_ms") or 0),
-            "tier": str(voc.get("tier") or "LOW"),
+            "tier": str(res.get("tier") or voc.get("tier") or "mid"),
             "voc_score": voc.get("voc_score"),
             "org_run": res.get("org_run"),
         }
 
     voc_obj = getattr(res, "voc", None)
+    raw_verified = getattr(res, "verified", True)
     return {
-        "content": str(getattr(res, "content", "") or ""),
+        "content": str(getattr(res, "content", None) or getattr(res, "text", "") or ""),
         "reasoning_content": str(getattr(res, "reasoning_content", "") or ""),
         "model": str(getattr(res, "model", "") or (getattr(voc_obj, "model", "") if voc_obj else "") or "auto"),
         "provider_used": str(
@@ -70,13 +72,15 @@ def _extract_turn_fields(res: Any) -> dict[str, Any]:
             or "nim"
         ),
         "fallback_from": str(getattr(res, "fallback_from", "") or ""),
-        "verified": bool(getattr(res, "verified", True)),
-        "verification_note": str(getattr(res, "verification_note", "") or ""),
+        "verified": raw_verified,
+        "verification_note": str(
+            getattr(res, "verification_note", "") or getattr(res, "verification_reason", "") or ""
+        ),
         "rolled_back": list(getattr(res, "rolled_back", None) or []),
         "tools": list(getattr(res, "tools", None) or []),
-        "tokens_used": int(getattr(res, "tokens_used", 0) or 0),
+        "tokens_used": int(getattr(res, "tokens_used", 0) or getattr(res, "tokens", 0) or 0),
         "duration_ms": int(getattr(res, "duration_ms", 0) or 0),
-        "tier": str(getattr(voc_obj, "tier", "LOW") if voc_obj else "LOW"),
+        "tier": str(getattr(res, "tier", "") or (getattr(voc_obj, "tier", "mid") if voc_obj else "mid")),
         "voc_score": getattr(voc_obj, "voc_score", None) if voc_obj else None,
         "org_run": getattr(res, "org_run", None),
     }
@@ -107,7 +111,12 @@ def format_status_footer(res: Any, *, clock: str | None = None, include_voc: boo
     head += f" in {dur}"
 
     parts = [head]
-    parts.append("✓ verified" if fields["verified"] else "✗ unverified")
+    if fields["verified"] is True:
+        parts.append("✓ verified")
+    elif fields["verified"] is False:
+        parts.append("✗ unverified")
+    else:
+        parts.append("· no edits")
     if include_voc and fields["tier"]:
         parts.append(fields["tier"])
     tools_count = len(fields["tools"])

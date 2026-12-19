@@ -7,22 +7,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from nina.config import NinaConfig
-from nina.legacy.tools import ToolContext, tool_fs_glob
-from nina.vault import NinaVault
+from nina.core.tools_core import fs_glob
+from nina.core.types import ToolCtx
 
 LAYOUT = ["a.py", "pkg/b.py", "pkg/sub/c.py", "pkg/c.pyc", "tests/t.py", "README.md", "pyproject.toml"]
 
 
 class TestFsGlob(unittest.TestCase):
     def _glob(self, pattern: str | None) -> dict:
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as vtmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel in LAYOUT:
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel).write_text("x\n", encoding="utf-8")
-            ctx = ToolContext(workdir=root, cfg=NinaConfig(), vault=NinaVault(Path(vtmp) / "v.db"), surface="test", org_runner=None)
-            return tool_fs_glob(ctx, pattern)
+            ctx = ToolCtx(workdir=root, loaded=set(), emit=lambda _e: None)
+            return fs_glob(ctx, {"pattern": pattern} if pattern is not None else {})
 
     def test_star_extension_matches_only_real_extension_at_any_depth(self) -> None:
         res = self._glob("*.py")

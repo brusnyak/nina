@@ -28,7 +28,6 @@ from nina.storage_backends import (
     migrate_vault_to_postgres,
     reindex_kb_embeddings,
 )
-from nina.legacy.tools import ToolContext, execute_tool
 from nina.vault import NinaVault
 
 
@@ -183,13 +182,12 @@ class TestE2ERunwayComplete(unittest.TestCase):
                 self.assertTrue(slash_res.handled and slash_res.ok)
                 self.assertIn("fetch", slash_res.text)
 
-                # Verify new domain skills are present & loadable
-                vault = NinaVault(nina_home / "vault.db")
-                ctx = ToolContext(workdir=Path(tmp), vault=vault, cfg=reloaded)
-                sk = execute_tool("skill_load", {"name": "research-synthesis"}, ctx)["output"]
-                self.assertIn("Research Synthesis Skill", sk.get("content", ""))
-                sk2 = execute_tool("skill_load", {"name": "personal-ops"}, ctx)["output"]
-                self.assertIn("Personal Ops", sk2.get("content", ""))
+                # Verify new domain skills are present on disk
+                skills_dir = Path(__file__).resolve().parents[1] / "nina" / "skills"
+                sk_text = (skills_dir / "research-synthesis" / "SKILL.md").read_text(encoding="utf-8")
+                self.assertIn("Research Synthesis Skill", sk_text)
+                sk2_text = (skills_dir / "personal-ops" / "SKILL.md").read_text(encoding="utf-8")
+                self.assertIn("Personal Ops", sk2_text)
 
                 linux_svc = render_service_manifest(interval_seconds=180, platform_name="linux", nina_home=nina_home)
                 self.assertIn("ExecStart=", linux_svc["content"])

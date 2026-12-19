@@ -13,8 +13,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, os.environ.get("NINA_PKG", "$nina_pkg"))
 
-from nina.core.api import api_tool  # noqa: E402
-from nina.core.escalate import RESCUE_STOPS, escalate_tool, rescue  # noqa: E402
+from nina.agent.api import api_tool  # noqa: E402
+from nina.agent.escalate import RESCUE_STOPS, escalate_tool, rescue  # noqa: E402
 from nina.core.llm import llm_from_env  # noqa: E402
 from nina.core.loop import run_turn  # noqa: E402
 from nina.core.registry import Registry  # noqa: E402

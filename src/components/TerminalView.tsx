@@ -7,6 +7,7 @@ import type {
   TerminalSkin,
   ThemeMode,
   ToolTraceItem,
+  TraceEvent,
   TurnResponse,
 } from "../types";
 
@@ -115,10 +116,15 @@ export function TerminalView({
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [input, setInput] = useState("");
   const [providerOverride, setProviderOverride] = useState("");
+  const [modelOverride, setModelOverride] = useState("auto");
+  const [approveOverride, setApproveOverride] = useState<"" | "auto" | "plan" | "prompt">("");
   const [busy, setBusy] = useState(false);
   const [statusLabel, setStatusLabel] = useState("Ready for instructions");
   const [liveTools, setLiveTools] = useState<ToolTraceItem[]>([]);
+  const [liveTrace, setLiveTrace] = useState<TraceEvent[]>([]);
+  const [liveReasoning, setLiveReasoning] = useState("");
   const [liveText, setLiveText] = useState("");
+  const [openTraceIds, setOpenTraceIds] = useState<Record<string, boolean>>({});
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [paletteIdx, setPaletteIdx] = useState(0);
@@ -391,6 +397,8 @@ export function TerminalView({
       abortRef.current = controller;
       setBusy(true);
       setLiveTools([]);
+      setLiveTrace([]);
+      setLiveReasoning("");
       setLiveText("");
       setStatusLabel("Thinking");
       try {
@@ -400,6 +408,8 @@ export function TerminalView({
           body: JSON.stringify({
             prompt: text,
             provider: providerOverride,
+            model: modelOverride !== "auto" ? modelOverride : "",
+            approve: approveOverride,
             session: activeSession,
           }),
           signal: controller.signal,
@@ -441,19 +451,37 @@ export function TerminalView({
             if (!line.startsWith("data:")) continue;
             const jsonText = line.slice(5).trim();
             if (!jsonText) continue;
-            const ev = JSON.parse(jsonText) as
-              | { type: "status"; message?: string }
-              | { type: "tool"; trace?: ToolTraceItem }
-              | { type: "token"; delta?: string }
-              | { type: "reasoning"; delta?: string }
-              | { type: "result"; data?: TurnResponse }
-              | { type: "error"; error?: string; aborted?: boolean };
+            const ev = JSON.parse(jsonText) as TraceEvent & { data?: TurnResponse };
 
             if (ev.type === "status" && ev.message) {
               setStatusLabel(ev.message);
+            } else if (ev.type === "planner_decision") {
+              setLiveTrace((prev) => [...prev, ev]);
+              setStatusLabel(`tier=${ev.tier || "mid"} · ${ev.planned ? "planned" : "direct"}`);
+            } else if (ev.type === "plan") {
+              setLiveTrace((prev) => [...prev, ev]);
+              const count = Array.isArray(ev.steps) ? ev.steps.length : 0;
+              if (count > 0) setStatusLabel(`Plan ready (${count} steps)`);
+            } else if (ev.type === "reasoning" && ev.delta) {
+              setLiveReasoning((prev) => (prev + ev.delta).slice(-320));
             } else if (ev.type === "tool" && ev.trace) {
               setLiveText("");
               setLiveTools((prev) => [...prev, ev.trace as ToolTraceItem]);
+            } else if (ev.type === "checkpoint") {
+              setLiveTrace((prev) => [...prev, ev]);
+              setStatusLabel(`Checkpoint ${ev.checkpoint || "saved"}`);
+            } else if (ev.type === "auto_check") {
+              setLiveTrace((prev) => [...prev, ev]);
+              setStatusLabel(ev.ok ? "Auto-check passed" : "Auto-check failed — repairing");
+            } else if (ev.type === "repair_round") {
+              setLiveTrace((prev) => [...prev, ev]);
+              setStatusLabel(`Repair round ${ev.round ?? ""}`);
+            } else if (ev.type === "budget_extension") {
+              setLiveTrace((prev) => [...prev, ev]);
+              setStatusLabel(`Budget extended (${ev.attempt ?? 1})`);
+            } else if (ev.type === "verification") {
+              setLiveTrace((prev) => [...prev, ev]);
+              setStatusLabel(ev.passed ? "Verification passed" : "Verification failed");
             } else if (ev.type === "token" && ev.delta) {
               setLiveText((prev) => prev + ev.delta);
             } else if (ev.type === "result" && ev.data) {
@@ -506,12 +534,24 @@ export function TerminalView({
       } finally {
         abortRef.current = null;
         setLiveTools([]);
+        setLiveTrace([]);
+        setLiveReasoning("");
         setLiveText("");
         setBusy(false);
         setStatusLabel("Ready for instructions");
       }
     },
-    [activeSession, appendSystem, busy, input, onRefreshState, providerOverride, runSlashCommand]
+    [
+      activeSession,
+      appendSystem,
+      approveOverride,
+      busy,
+      input,
+      modelOverride,
+      onRefreshState,
+      providerOverride,
+      runSlashCommand,
+    ]
   );
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -596,7 +636,15 @@ export function TerminalView({
   }
 
   const activeProviderLabel = providerOverride || state?.provider || "nim";
-  const activeModelLabel = state?.model || "auto";
+  const activeModelLabel =
+    modelOverride !== "auto" ? modelOverride : state?.model || "auto";
+  const activeApproveLabel = approveOverride || state?.approval_mode || "auto";
+  const catalogModels = useMemo(() => {
+    const map = state?.models_catalog?.models;
+    if (!map) return [];
+    return Object.keys(map).sort();
+  }, [state?.models_catalog]);
+
   const hasAnyKey = state
     ? state.has_nvidia_key ||
       state.has_gemini_key ||
@@ -681,10 +729,24 @@ export function TerminalView({
             }
 
             const turn = entry.turn;
+            const verifyLabel =
+              turn?.verified === true
+                ? "✓ verified"
+                : turn?.verified === false
+                  ? "✗ unverified"
+                  : "no edits";
             const statusLine = turn
               ? turn.status_footer ||
-                `◇ ${turn.model} via ${turn.provider_used || turn.voc.provider} in ${formatDuration(turn.duration_ms)} · ${turn.verified ? "✓ verified" : "✗ unverified"} · ${formatClock(entry.timestamp)}`
+                `◇ ${turn.model} via ${turn.provider_used || turn.voc?.provider || "nim"} in ${formatDuration(turn.duration_ms)} · ${verifyLabel} · ${formatClock(entry.timestamp)}`
               : `◇ ${entry.surface} · ${formatClock(entry.timestamp)}`;
+            const hasTrace = Boolean(
+              turn &&
+                ((turn.trace && turn.trace.length > 0) ||
+                  (turn.edited && turn.edited.length > 0) ||
+                  turn.tier ||
+                  turn.stop)
+            );
+            const traceOpen = Boolean(openTraceIds[entry.id]);
 
             return (
               <div key={entry.id} className="space-y-2 pl-1">
@@ -759,22 +821,85 @@ export function TerminalView({
                   </div>
                 )}
 
-                {/* Crush-style turn status footer */}
+                {/* Crush-style turn status footer + collapsible core trace */}
                 <div
                   className="flex items-center gap-2 text-xs"
-                  style={{ color: turn && !turn.verified ? "var(--term-err)" : "var(--term-muted)" }}
+                  style={{ color: turn && turn.verified === false ? "var(--term-err)" : "var(--term-muted)" }}
                 >
                   <span className="shrink-0 tabular-nums">{statusLine}</span>
+                  {hasTrace && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOpenTraceIds((prev) => ({ ...prev, [entry.id]: !prev[entry.id] }));
+                      }}
+                      className="shrink-0 hover:underline whitespace-nowrap"
+                      style={{ color: "var(--term-secondary)" }}
+                    >
+                      {traceOpen ? "[hide trace]" : "[trace]"}
+                    </button>
+                  )}
                   <span className="flex-1 overflow-hidden whitespace-nowrap select-none opacity-60">
                     {"────────────────────────────────────────────────────────────────────────"}
                   </span>
                 </div>
+
+                {hasTrace && traceOpen && turn && (
+                  <div
+                    className="border p-3 text-xs space-y-1.5"
+                    style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+                  >
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums" style={{ color: "var(--term-muted)" }}>
+                      <span>tier={turn.tier || "mid"}</span>
+                      <span>stop={turn.stop || "done"}</span>
+                      <span>steps={turn.steps ?? turn.tools.length}</span>
+                      <span>verified={turn.verified === true ? "pass" : turn.verified === false ? "fail" : "no-edits"}</span>
+                      {turn.verification_note && <span>note={turn.verification_note}</span>}
+                    </div>
+                    {turn.edited && turn.edited.length > 0 && (
+                      <div style={{ color: "var(--term-fg)" }}>
+                        edited: {turn.edited.join(", ")}
+                      </div>
+                    )}
+                    {turn.trace && turn.trace.length > 0 && (
+                      <div className="space-y-0.5 pt-1 border-t" style={{ borderColor: "var(--term-rule)", color: "var(--term-muted)" }}>
+                        {turn.trace.map((ev, idx) => (
+                          <div key={idx} className="truncate tabular-nums">
+                            {ev.type}
+                            {ev.tier ? ` · tier=${ev.tier}` : ""}
+                            {ev.name ? ` · ${ev.name}` : ""}
+                            {ev.checkpoint ? ` · ${ev.checkpoint}` : ""}
+                            {ev.round !== undefined ? ` · round=${ev.round}` : ""}
+                            {ev.attempt !== undefined ? ` · attempt=${ev.attempt}` : ""}
+                            {ev.ok !== undefined ? ` · ok=${String(ev.ok)}` : ""}
+                            {ev.passed !== undefined ? ` · passed=${String(ev.passed)}` : ""}
+                            {ev.stop ? ` · stop=${ev.stop}` : ""}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}
 
           {busy && (
             <div className="space-y-1.5 pl-1 text-xs">
+              {liveTrace.length > 0 && (
+                <div className="space-y-0.5 tabular-nums" style={{ color: "var(--term-muted)" }}>
+                  {liveTrace.slice(-4).map((ev, idx) => (
+                    <div key={`trace-${idx}`} className="truncate">
+                      · {ev.type}
+                      {ev.tier ? ` (${ev.tier})` : ""}
+                      {ev.checkpoint ? ` ${ev.checkpoint}` : ""}
+                      {ev.ok !== undefined ? ` ok=${String(ev.ok)}` : ""}
+                      {ev.passed !== undefined ? ` passed=${String(ev.passed)}` : ""}
+                    </div>
+                  ))}
+                </div>
+              )}
               {liveTools.length > 0 && (
                 <div className="space-y-0.5">
                   {liveTools.map((t, idx) => (
@@ -795,6 +920,11 @@ export function TerminalView({
                   ))}
                 </div>
               )}
+              {liveReasoning && (
+                <div className="text-xs italic truncate" style={{ color: "var(--term-muted)" }}>
+                  Thought: {liveReasoning}
+                </div>
+              )}
               {liveText && (
                 <pre className="whitespace-pre-wrap break-words text-[13px] leading-relaxed" style={{ color: "var(--term-fg)" }}>
                   {liveText}
@@ -809,7 +939,7 @@ export function TerminalView({
                     e.stopPropagation();
                     cancelActiveTurn();
                   }}
-                  className="hover:underline"
+                  className="hover:underline whitespace-nowrap shrink-0"
                   style={{ color: "var(--term-muted)" }}
                 >
                   [cancel]
@@ -894,27 +1024,69 @@ export function TerminalView({
             className="mt-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px]"
             style={{ color: "var(--term-muted)" }}
           >
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <span
-                className="px-1.5 py-0.5 font-semibold"
+                className="px-1.5 py-0.5 font-semibold shrink-0"
                 style={{ backgroundColor: "var(--term-ok)", color: "var(--term-bg)" }}
               >
                 {busy ? "BUSY" : "NORMAL"}
               </span>
-              <span className="truncate">
-                {activeProviderLabel}/{activeModelLabel} · mode:{state?.approval_mode || "auto"} · {activeSession} · {entries.length} items
+              <span className="truncate tabular-nums">
+                {activeProviderLabel}/{activeModelLabel} · {activeSession} · {entries.length} items
               </span>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
-              <span className="hidden sm:inline">/ commands · ↑↓ history · ctrl+l clear</span>
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <label className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                <span>model:</span>
+                <select
+                  aria-label="Select model"
+                  value={modelOverride}
+                  disabled={busy}
+                  onChange={(e) => setModelOverride(e.target.value)}
+                  className="border px-1.5 py-0.5 text-[11px] focus:outline-none"
+                  style={{
+                    backgroundColor: "var(--term-surface)",
+                    borderColor: "var(--term-rule)",
+                    color: "var(--term-fg)",
+                  }}
+                >
+                  <option value="auto">auto ({state?.model || "catalog"})</option>
+                  {catalogModels.map((mid) => (
+                    <option key={mid} value={mid}>
+                      {mid}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                <span>mode:</span>
+                <select
+                  aria-label="Select approval mode"
+                  value={activeApproveLabel}
+                  disabled={busy}
+                  onChange={(e) => setApproveOverride(e.target.value as "auto" | "plan" | "prompt")}
+                  className="border px-1.5 py-0.5 text-[11px] focus:outline-none"
+                  style={{
+                    backgroundColor: "var(--term-surface)",
+                    borderColor: "var(--term-rule)",
+                    color: "var(--term-fg)",
+                  }}
+                >
+                  <option value="auto">auto</option>
+                  <option value="plan">plan</option>
+                  <option value="prompt">prompt</option>
+                </select>
+              </label>
+
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   cycleTheme();
                 }}
-                className="hover:underline"
+                className="hover:underline whitespace-nowrap shrink-0"
                 style={{ color: "var(--term-fg)" }}
               >
                 theme:{themeMode}
@@ -925,7 +1097,7 @@ export function TerminalView({
                   e.stopPropagation();
                   cycleSkin();
                 }}
-                className="hover:underline"
+                className="hover:underline whitespace-nowrap shrink-0"
                 style={{ color: "var(--term-fg)" }}
               >
                 skin:{skin}

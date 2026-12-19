@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .types import Tool, ToolCtx
+from ..core.types import Tool, ToolCtx
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "templates" / "agent"
 NAME = re.compile(r"^[a-z][a-z0-9_-]{1,40}$")

@@ -1,4 +1,4 @@
-"""Nina standalone CLI entrypoint — runs the full Python agent kernel, VOC router, Elastic Org, and Vault."""
+"""Nina standalone CLI entrypoint — unified runtime on nina.core, nina.agent, and NinaVault."""
 from __future__ import annotations
 
 import argparse
@@ -25,13 +25,13 @@ from .config import (
     save_config,
     save_env_key,
 )
+from .agent.checks import external_call_target, run_repo_checks
+from .agent.runner import run_headless_turn
 from .daemon import run_daemon_loop, run_pulse_sweep
 from .gateway import SLASH_SPECS, dispatch_slash_command
-from .legacy.kernel import AgentTurnResult, NinaKernel
-from .presenter import format_status_footer, format_telegram_turn, format_tool_line, reasoning_excerpt
-from .legacy.providers import chat_completion, discover_models, get_provider_cooldowns, resolve_model
+from .presenter import format_status_footer, format_telegram_turn
+from .providers import chat_completion, discover_models, get_provider_cooldowns, resolve_model
 from .telegram_bridge import TelegramBotBridge
-from .legacy.tools import run_repo_checks
 from .updater import perform_self_update
 from .theme import THEMES, cycle_theme, get_theme, normalize_theme_name
 from .vault import NinaVault
@@ -51,102 +51,15 @@ RED = "\033[31m"
 SLATE = "\033[90m"
 
 
-def _print_banner(mode_label: str, cfg: NinaConfig, vault: NinaVault) -> None:
-    theme = get_theme(getattr(cfg, "theme", "night"))
-    resolved_model = cfg.model or "auto (chat-filtered)"
-    mode_str = normalize_approval_mode(getattr(cfg, "approval_mode", "auto"))
-    stats = vault.stats()
-    ver = get_version_info()["display"]
-    cooldowns = get_provider_cooldowns()
-    cd_part = f" · cooldowns={len(cooldowns)}" if cooldowns else ""
-    subtitle = (
-        f"provider={cfg.provider} · model={resolved_model} · mode={mode_str} · "
-        f"facts={stats['active_facts']} · rules={stats['rules']} · "
-        f"kb={stats.get('kb_chunks', 0)} · open={stats.get('open_backlog', 0)}{cd_part} · theme={theme.name} · /help"
-    )
-    print(f"\n{theme.ansi_accent}❍ Nina v{ver}{theme.ansi_reset} {theme.ansi_dim}· {mode_label}{theme.ansi_reset}")
-    print(f"{theme.ansi_muted}{subtitle}{theme.ansi_reset}")
-    print(f"{theme.ansi_border}{'─' * 68}{theme.ansi_reset}")
-
-
-def _render_turn(
-    res: AgentTurnResult,
-    is_first: bool = True,
-    cfg: NinaConfig | None = None,
-    skip_tools: bool = False,
-    skip_content: bool = False,
-) -> None:
-    theme = get_theme(cfg.theme if cfg else None)
-    if not is_first:
-        print()
-
-    if not skip_tools:
-        for t in res.tools:
-            color = theme.ansi_ok if t.get("ok") else theme.ansi_error
-            print(f"  {color}{format_tool_line(t)}{theme.ansi_reset}")
-
-    if res.org_run and res.org_run.get("tickets"):
-        for t in res.org_run["tickets"]:
-            print(
-                f"{theme.ansi_muted}  ├─ [{t.get('role_name')}] {t.get('title')} "
-                f"({t.get('status')}, {t.get('tokens_used', 0)}/{t.get('token_budget', 0)} tok){theme.ansi_reset}"
-            )
-
-    excerpt = reasoning_excerpt(res.reasoning_content, max_chars=220)
-    if excerpt:
-        print(f"{theme.ansi_dim}{theme.ansi_muted}  Thought: {excerpt}{theme.ansi_reset}")
-
-    if res.rolled_back:
-        print(f"{theme.ansi_error}  [rolled back] {', '.join(res.rolled_back)}{theme.ansi_reset}")
-
-    eval_flags = getattr(res, "eval_flags", None) or []
-    if eval_flags:
-        eval_score = float(getattr(res, "eval_score", 1.0))
-        print(f"{theme.ansi_warn}  [eval {eval_score:.2f}] {', '.join(eval_flags)}{theme.ansi_reset}")
-
-    if not skip_content:
-        try:
-            from rich.console import Console
-            from rich.markdown import Markdown
-
-            Console().print(Markdown(res.content))
-        except ImportError:
-            print(f"\n{res.content}\n")
-
-    footer = format_status_footer(res, include_voc=True)
-    rule_len = max(6, 76 - len(footer))
-    color = theme.ansi_muted if res.verified else theme.ansi_error
-    print(f"{color}{footer} {'─' * rule_len}{theme.ansi_reset}\n")
-
-
-def _cli_confirm_tool(req: dict[str, Any], theme: Any = None) -> str:
-    tool_name = str(req.get("tool") or "tool")
-    target = str(req.get("target") or "").strip()
-    label = f"{tool_name} {target}".strip()
-    accent = getattr(theme, "ansi_warn", AMBER)
-    reset = getattr(theme, "ansi_reset", RESET)
+def _render_headless_turn(res: Any) -> None:
     try:
-        ans = input(f"\n{accent}[approve?] {label} · [y] once / [a] always / [N] deny: {reset}").strip().lower()
-    except EOFError:
-        return "deny"
-    if ans in {"y", "yes"}:
-        return "once"
-    if ans in {"a", "always", "all"}:
-        return "always"
-    return "deny"
+        from rich.console import Console
+        from rich.markdown import Markdown
 
-
-def _prompt_pending_proposals(vault: NinaVault) -> None:
-    pending = vault.list_proposals(status="pending")
-    if not pending:
-        return
-    for p in pending[:3]:
-        print(f"{AMBER}[Evolution Proposal] {p['title']} ({p['expected_delta']}){RESET}")
-        print(f"{GREEN}+ {p['proposed_value']}{RESET}")
-        ans = input("Commit to Vault? [y/N]: ").strip().lower()
-        decision = "approved" if ans in {"y", "yes"} else "rejected"
-        vault.resolve_proposal(p["id"], decision)
-        print(f"{SLATE}Proposal {decision}.{RESET}\n")
+        Console().print(Markdown(res.content))
+    except ImportError:
+        print(f"\n{res.content}\n")
+    print(f"{SLATE}{format_status_footer(res, include_voc=True)}{RESET}\n")
 
 
 def cmd_setup() -> int:
@@ -236,6 +149,29 @@ def cmd_model() -> int:
     return 0
 
 
+def cmd_theme(name: str = "") -> int:
+    cfg = load_config()
+    raw = (name or "").strip().lower()
+    if not raw:
+        current = normalize_theme_name(getattr(cfg, "theme", "night"))
+        theme = get_theme(current)
+        print(f"\n{BOLD}Nina Theme{RESET}: {theme.display_name} ({current})")
+        print(f"{SLATE}Available: {', '.join(THEMES.keys())}{RESET}\n")
+        return 0
+    if raw == "cycle":
+        chosen = cycle_theme(getattr(cfg, "theme", "night"))
+    else:
+        if raw not in {"night", "day", "warm", "dark", "light", "white", "bright", "sepia", "amber", "ink", "black"}:
+            print(f"{RED}Unknown theme '{name}'. Choose from: night, day, warm.{RESET}")
+            return 1
+        chosen = normalize_theme_name(raw)
+    cfg.theme = chosen
+    save_config(cfg)
+    theme = get_theme(chosen)
+    print(f"{GREEN}Theme set to {theme.display_name}{RESET} ({chosen})")
+    return 0
+
+
 def cmd_doctor(ping_chat: bool = True) -> int:
     cfg = load_config()
     vault = NinaVault()
@@ -320,10 +256,15 @@ def cmd_test(live: bool = False) -> int:
         return 1
 
     if live:
-        print(f"\nRunning live {cfg.provider} kernel tool-calling smoke test...")
-        kernel = NinaKernel(cfg, workdir=workdir, session_id="live_smoke")
-        res = kernel.run_turn("Use fs_glob to list Python files in nina_pkg/nina and summarize in one sentence.")
-        _render_turn(res)
+        print(f"\nRunning live {cfg.provider} core tool-calling smoke test...")
+        res = run_headless_turn(
+            "Use fs_glob to list Python files in nina_pkg/nina and summarize in one sentence.",
+            cfg=cfg,
+            workdir=workdir,
+            session_id="live_smoke",
+            surface="cli",
+        )
+        _render_headless_turn(res)
         if not res.tools:
             print(f"{RED}Live smoke test failed: model did not invoke any tools.{RESET}")
             return 1
@@ -557,8 +498,7 @@ def build_telegram_handlers(cfg: NinaConfig, vault: NinaVault):
             if slash_res.handled:
                 return slash_res.text, slash_res.emoji, slash_res.keyboard
 
-        kernel = NinaKernel(cfg, vault=vault, session_id=session_id)
-        res = kernel.run_turn(text, surface="telegram")
+        res = run_headless_turn(text, cfg=cfg, vault=vault, session_id=session_id, surface="telegram")
         kb = None
         if res.proposed_ids:
             pid = res.proposed_ids[0]
@@ -566,7 +506,8 @@ def build_telegram_handlers(cfg: NinaConfig, vault: NinaVault):
                 {"text": "Approve", "callback_data": f"evolve:approved:{pid}"},
                 {"text": "Reject", "callback_data": f"evolve:rejected:{pid}"},
             ]]
-        emoji = "🔥" if (res.verified and len(res.tools) >= 2) else ("👍" if res.verified else "❌")
+        turn_ok = (res.stop == "final") and (res.verified is not False)
+        emoji = "🔥" if (turn_ok and len(res.tools) >= 2) else ("👍" if turn_ok else "❌")
         return format_telegram_turn(res), emoji, kb
 
     def handle_cb(data: str) -> str:
@@ -600,191 +541,9 @@ def cmd_telegram() -> int:
     return 0
 
 
-def _get_prompt_fn():
-    try:
-        from prompt_toolkit import PromptSession
-        from prompt_toolkit.completion import Completer, Completion
-        from prompt_toolkit.filters import Condition
-
-        specs = list(SLASH_SPECS) + [{"cmd": "/exit", "description": "Exit Nina"}]
-
-        class _ReplSlashCompleter(Completer):
-            def get_completions(self, document, complete_event):
-                txt = document.text_before_cursor.lstrip()
-                if not txt.startswith("/") or " " in txt:
-                    return
-                for spec in specs:
-                    cmd = spec["cmd"]
-                    if cmd.startswith(txt.lower()):
-                        yield Completion(
-                            cmd,
-                            start_position=-len(txt),
-                            display=cmd,
-                            display_meta=spec.get("description", ""),
-                        )
-
-        session = PromptSession(
-            completer=_ReplSlashCompleter(),
-            complete_while_typing=True,
-        )
-        return lambda: session.prompt("❯ ")
-    except ImportError:
-        return lambda: input("❯ ")
-
-
-def cmd_theme(name: str = "") -> int:
-    cfg = load_config()
-    if name:
-        target = normalize_theme_name(name)
-        cfg.theme = target
-        save_config(cfg)
-        theme = get_theme(target)
-        print(f"{theme.ansi_ok}Nina theme set to {theme.display_name}.{theme.ansi_reset}")
-        return 0
-    theme = get_theme(cfg.theme)
-    print(f"\nCurrent theme: {theme.ansi_accent}{theme.display_name}{theme.ansi_reset}")
-    print(f"Available themes: {', '.join(THEMES.keys())}")
-    try:
-        pick = input("Select theme [night/day/warm] (or press Enter to cycle): ").strip()
-    except EOFError:
-        pick = ""
-    if pick:
-        target = normalize_theme_name(pick)
-    else:
-        target = cycle_theme(cfg.theme)
-    cfg.theme = target
-    save_config(cfg)
-    new_theme = get_theme(target)
-    print(f"{new_theme.ansi_ok}Theme switched to {new_theme.display_name}.{new_theme.ansi_reset}\n")
-    return 0
-
-
-def run_repl(session_id: str = "cli_main") -> int:
-    cfg = load_config()
-    vault = NinaVault()
-    current_session = session_id
-    kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
-    _print_banner(f"standalone ({kernel.workdir.name}) · session={current_session}", cfg, vault)
-
-    prompt_fn = _get_prompt_fn()
-    while True:
-        theme = get_theme(cfg.theme)
-        try:
-            line = prompt_fn().strip()
-        except EOFError:
-            print()
-            break
-        except KeyboardInterrupt:
-            print(f"\n{theme.ansi_muted}Tip: type /exit to quit, /restart to reset session, or press Ctrl+D.{theme.ansi_reset}")
-            continue
-        if not line:
-            continue
-        if line in {"/exit", "/quit", "exit", "quit"}:
-            break
-        if line == "/doctor":
-            cmd_doctor()
-            continue
-        if line == "/pulse":
-            cmd_pulse(force=True)
-            continue
-        if line == "/model":
-            cmd_model()
-            cfg = load_config()
-            kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
-            continue
-        if line == "/evolve":
-            _prompt_pending_proposals(vault)
-            continue
-
-        if line.startswith("/"):
-            slash_res = dispatch_slash_command(
-                line,
-                cfg=cfg,
-                vault=vault,
-                surface="cli",
-                session_id=current_session,
-            )
-            if slash_res.handled:
-                if slash_res.data.get("theme"):
-                    cfg = load_config()
-                    kernel.cfg.theme = cfg.theme
-                    theme = get_theme(cfg.theme)
-                if slash_res.data.get("approval_mode"):
-                    cfg = load_config()
-                    kernel.cfg.approval_mode = cfg.approval_mode
-                if slash_res.session_id and slash_res.session_id != current_session:
-                    current_session = slash_res.session_id
-                    kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
-                elif slash_res.cleared or line.startswith("/provider ") or line.startswith("/model "):
-                    cfg = load_config()
-                    kernel = NinaKernel(cfg, vault=vault, session_id=current_session)
-                color = theme.ansi_ok if slash_res.ok else theme.ansi_error
-                print(f"\n{color}{slash_res.text}{theme.ansi_reset}\n")
-                continue
-
-        try:
-            print(f"{theme.ansi_accent}you  {theme.ansi_reset}{line}\n")
-            tools_printed: list[dict[str, Any]] = []
-            stream_buf: list[str] = []
-            in_stream_line = [False]
-
-            def _flush_stream_line() -> None:
-                if in_stream_line[0]:
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
-                    in_stream_line[0] = False
-
-            def on_status(msg: str) -> None:
-                _flush_stream_line()
-                print(f"{theme.ansi_muted}  [{msg}]{theme.ansi_reset}")
-
-            def on_tool(trace: dict[str, Any]) -> None:
-                _flush_stream_line()
-                stream_buf.clear()
-                tools_printed.append(trace)
-                color = theme.ansi_ok if trace.get("ok") else theme.ansi_error
-                print(f"  {color}{format_tool_line(trace)}{theme.ansi_reset}")
-
-            def on_token(delta: str) -> None:
-                stream_buf.append(delta)
-                sys.stdout.write(delta)
-                sys.stdout.flush()
-                in_stream_line[0] = not delta.endswith("\n")
-
-            def on_confirm(req: dict[str, Any]) -> str:
-                _flush_stream_line()
-                return _cli_confirm_tool(req, theme)
-
-            res = kernel.run_turn(
-                line,
-                surface="cli",
-                on_status=on_status,
-                on_tool_finish=on_tool,
-                on_token=on_token if sys.stdout.isatty() else None,
-                on_confirm=on_confirm if sys.stdin.isatty() else None,
-                approval_mode=getattr(cfg, "approval_mode", "auto"),
-            )
-            _flush_stream_line()
-            streamed_exact = bool(stream_buf) and ("".join(stream_buf).strip() == (res.content or "").strip())
-            _render_turn(
-                res,
-                is_first=False,
-                cfg=cfg,
-                skip_tools=bool(tools_printed),
-                skip_content=streamed_exact,
-            )
-            if res.proposed_ids:
-                _prompt_pending_proposals(vault)
-        except KeyboardInterrupt:
-            print(f"\n{theme.ansi_warn}[Interrupted via Ctrl+C — active turn stopped, unverified edits rolled back, session '{current_session}' preserved]{theme.ansi_reset}\n")
-        except Exception as err:
-            print(f"{theme.ansi_error}Error: {err}{theme.ansi_reset}")
-    return 0
-
-
 def run_core(argv: list[str]) -> int:
-    """Default turn entry: delegate to the small core runtime."""
-    from .core.__main__ import main as core_main
+    """Unified interactive & headless runtime entry point."""
+    from .agent.runner import main as core_main
 
     return core_main(argv)
 
@@ -831,9 +590,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workdir", help="Override working directory for file & check tools")
     parser.add_argument("--session", default="cli_main", help="Session ID for conversation memory")
     parser.add_argument("--approve", default="", help="Override tool approval mode (auto, prompt, or read-only plan)")
-    parser.add_argument("--repl", action="store_true", help="Inline REPL (default; kept for compatibility)")
-    parser.add_argument("--tui", action="store_true", help="Opt in to the legacy full-screen TUI")
-    parser.add_argument("--legacy", action="store_true", help="Opt in to the retired legacy kernel for turns")
     parser.add_argument("--json", action="store_true", help="JSONL events on stdout (core runtime)")
     parser.add_argument("--home", default=None, help="Nina home directory (default: NINA_HOME or ~/.nina)")
     parser.add_argument("--model", default=None, help="Model id, or 'auto' (core runtime)")
@@ -912,8 +668,6 @@ def main(argv: list[str] | None = None) -> int:
     # Accept the old spelling after global flags without advertising it.
     sub.metavar = "COMMAND"
     chat_p = sub.add_parser("chat")
-    chat_p.add_argument("--repl", action="store_true", default=argparse.SUPPRESS)
-    chat_p.add_argument("--tui", action="store_true", default=argparse.SUPPRESS)
 
     args = parser.parse_args(argv)
     if args.version:
@@ -925,7 +679,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["NINA_APPROVAL_MODE"] = str(args.approve)
 
     try:
-        if args.command in (None, "chat") and not (args.legacy or args.tui):
+        if args.command in (None, "chat"):
             return run_core(_core_argv(args))
 
         if args.command == "theme":
@@ -966,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{GREEN}Vault snapshot restored:{RESET} {counts}")
             return 0
         if args.command == "kb":
-            from .legacy.providers import embed_text
+            from .providers import embed_text
             from .storage_backends import reindex_kb_embeddings
 
             cfg = load_config()
@@ -998,7 +752,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "mcp":
             from .presets import install_preset, list_presets
-            from .legacy.tools import ToolContext, tool_external_call
 
             cfg = load_config()
             if args.mcp_action == "list":
@@ -1015,8 +768,7 @@ def main(argv: list[str] | None = None) -> int:
                 if res.get("env_hint"):
                     print(f"  Remember to set {res['env_hint']} in ~/.nina/.env")
                 return 0
-            ctx = ToolContext(workdir=cfg.resolved_workdir(), vault=NinaVault(), cfg=cfg)
-            probe = tool_external_call(ctx, target=args.target, action="tools/list")
+            probe = external_call_target(cfg, target=args.target, action="tools/list")
             print(json.dumps(probe, indent=2))
             return 0 if "error" not in probe else 1
         if args.command == "service":
@@ -1071,30 +823,7 @@ def main(argv: list[str] | None = None) -> int:
             print(out.get("content", ""))
             return 0
 
-        if args.prompt:
-            cfg = load_config()
-            kernel = NinaKernel(cfg, session_id=args.session)
-            try:
-                res = kernel.run_turn(args.prompt, surface="cli")
-                _render_turn(res)
-                return 0 if res.verified else 1
-            except Exception as err:
-                print(f"{RED}Error: {err}{RESET}")
-                return 1
-
-        if args.tui and sys.stdin.isatty() and sys.stdout.isatty():
-            try:
-                import prompt_toolkit  # noqa: F401
-                from .legacy.tui import NinaTui  # noqa: PLC0415
-
-                cfg = load_config()
-                vault = NinaVault()
-                kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
-                return NinaTui(kernel, vault, session_id=args.session).run()
-            except (ImportError, EOFError, OSError):
-                pass
-
-        return run_repl(session_id=args.session)
+        return run_core(_core_argv(args))
     except KeyboardInterrupt:
         print(f"\n{SLATE}Interrupted (Ctrl+C).{RESET}")
         return 130

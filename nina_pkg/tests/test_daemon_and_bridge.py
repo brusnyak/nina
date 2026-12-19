@@ -12,31 +12,14 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from nina.agent.goals import GoalStore
+from nina.agent.runner import run_headless_turn
+from nina.agent.web import check_url, web_fetch, web_search
 from nina.bridge import main as bridge_main
 from nina.config import NinaConfig
-from nina.daemon import run_pulse_sweep
-from nina.legacy.kernel import NinaKernel
-from nina.legacy.tools import tool_web_fetch, tool_web_search, validate_public_url
+from nina.core.types import ToolCtx
+from nina.daemon import run_idle_cycle, run_pulse_sweep
 from nina.vault import NinaVault
-
-
-class _FakeHttpResponse:
-    def __init__(self, body: str, url: str = "https://example.com/page", ctype: str = "text/html") -> None:
-        self._body = body.encode("utf-8")
-        self._url = url
-        self.headers = {"Content-Type": ctype}
-
-    def read(self, _n: int = -1) -> bytes:
-        return self._body
-
-    def geturl(self) -> str:
-        return self._url
-
-    def __enter__(self) -> "_FakeHttpResponse":
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        return None
 
 
 class TestDaemonAndBridge(unittest.TestCase):
@@ -82,6 +65,47 @@ class TestDaemonAndBridge(unittest.TestCase):
             self.assertFalse(bool(second[0]["dispatched"]))
             self.assertLess(second[0]["evi_score"], 0.0)
 
+    def test_daemon_run_idle_cycle_executes_goals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home_dir = Path(tmp) / "home"
+            work_dir = Path(tmp) / "work"
+            home_dir.mkdir()
+            work_dir.mkdir()
+            old_home = os.environ.get("NINA_HOME")
+            os.environ["NINA_HOME"] = str(home_dir)
+            try:
+                vault = NinaVault(home_dir / "vault.db")
+                for w in vault.list_watchers():
+                    if w["kind"] != "local_checks":
+                        vault.toggle_watcher(w["id"])
+                store = GoalStore(home_dir / "goals.db")
+                store.add(title="Verify local checks", acceptance="cmd: python3 --version", provenance="owner")
+                cfg = NinaConfig(workdir=str(work_dir), model="mock-model")
+
+                fake_reply = {
+                    "provider": "nim",
+                    "model": "mock-model",
+                    "content": "Goal verified cleanly.",
+                    "reasoning_content": "",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 35},
+                    "raw_message": {"role": "assistant", "content": "Goal verified cleanly."},
+                }
+                with (
+                    patch.dict(os.environ, {"NVIDIA_API_KEY": "nvapi-test-key"}, clear=False),
+                    patch("nina.daemon.run_repo_checks", return_value={"ok": True, "stage": "compileall"}),
+                    patch("nina.providers.chat_completion", return_value=fake_reply),
+                ):
+                    rep = run_idle_cycle(cfg, vault, execute_goals=True)
+
+                self.assertTrue(rep["ran"])
+                self.assertEqual(rep["why"], "done")
+            finally:
+                if old_home is None:
+                    os.environ.pop("NINA_HOME", None)
+                else:
+                    os.environ["NINA_HOME"] = old_home
+
     def test_bridge_state_and_clear_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             old_home = os.environ.get("NINA_HOME")
@@ -97,6 +121,8 @@ class TestDaemonAndBridge(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 data = json.loads(buf.getvalue())
                 self.assertIn("sessions", data)
+                self.assertIn("goals", data)
+                self.assertIn("models_catalog", data)
 
                 buf2 = io.StringIO()
                 with redirect_stdout(buf2):
@@ -116,38 +142,39 @@ class TestDaemonAndBridge(unittest.TestCase):
             "http://169.254.169.254/latest/meta-data/",
             "file:///etc/passwd",
         ]:
-            with self.assertRaises(ValueError):
-                validate_public_url(bad_url)
+            self.assertIsNotNone(check_url(bad_url))
 
+        ctx = ToolCtx(workdir=Path("."), loaded=set(), emit=lambda _e: None)
         ddg_html = (
-            '<div class="result"><a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs">Example Docs</a>'
-            '<a class="result__snippet">Official documentation summary.</a></div>'
+            '<table><tr><td><a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs" class="result-link">Example Docs</a></td></tr>'
+            '<tr><td class="result-snippet">Official documentation summary.</td></tr></table>'
         )
-        with patch("nina.legacy.tools.urllib.request.urlopen", return_value=_FakeHttpResponse(ddg_html)):
-            res = tool_web_search("example docs", max_results=3)
+        with patch.dict(os.environ, {"NINA_NO_NET": "0"}, clear=False), patch("nina.agent.web._get", return_value=ddg_html):
+            res = web_search(ctx, {"query": "example docs", "max_results": 3})
+            self.assertTrue(res["ok"])
             self.assertEqual(len(res["results"]), 1)
             self.assertEqual(res["results"][0]["url"], "https://example.com/docs")
 
         sample_html = "<html><head><title>Nina Docs</title><script>evil()</script></head><body><p>Hello web!</p></body></html>"
-        with patch("nina.legacy.tools.validate_public_url", side_effect=lambda u: u):
-            with patch("nina.legacy.tools.urllib.request.build_opener") as mock_opener:
-                mock_opener.return_value.open.return_value = _FakeHttpResponse(sample_html)
-                fetched = tool_web_fetch("https://example.com/page")
-                self.assertEqual(fetched["title"], "Nina Docs")
-                self.assertIn("Hello web!", fetched["content"])
-                self.assertNotIn("evil()", fetched["content"])
+        with patch.dict(os.environ, {"NINA_NO_NET": "0"}, clear=False), patch("nina.agent.web.check_url", return_value=None):
+            with patch("nina.agent.web._get", return_value=(sample_html, "text/html", False)):
+                fetched = web_fetch(ctx, {"url": "https://example.com/page"})
+                self.assertTrue(fetched["ok"])
+                self.assertIn("Hello web!", fetched["text"])
+                self.assertNotIn("evil()", fetched["text"])
 
-    def test_kernel_ctrl_c_interrupt_rolls_back_unverified_edits(self) -> None:
+    def test_ctrl_c_interrupt_rolls_back_unverified_edits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "app.py"
+            root = Path(tmp)
+            target = root / "app.py"
             target.write_text("x = 1\n", encoding="utf-8")
-            vault = NinaVault(Path(tmp) / "vault.db")
-            cfg = NinaConfig(workdir=tmp)
-            kernel = NinaKernel(cfg, vault=vault, workdir=Path(tmp), session_id="ctrlc_test")
+            vault = NinaVault(root / "vault.db")
+            cfg = NinaConfig(workdir=tmp, model="mock-model")
 
             calls = [
                 {
-                    "model": "mock",
+                    "provider": "nim",
+                    "model": "mock-model",
                     "usage": {"total_tokens": 20},
                     "content": "",
                     "raw_message": {"role": "assistant", "content": ""},
@@ -166,9 +193,17 @@ class TestDaemonAndBridge(unittest.TestCase):
                     return calls.pop(0)
                 raise KeyboardInterrupt()
 
-            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
+            with patch("nina.providers.chat_completion", side_effect=fake_chat):
                 with self.assertRaises(KeyboardInterrupt):
-                    kernel.run_turn("edit app.py")
+                    run_headless_turn(
+                        "edit app.py",
+                        cfg=cfg,
+                        vault=vault,
+                        workdir=root,
+                        home=root,
+                        session_id="ctrlc_test",
+                        plan=False,
+                    )
 
             self.assertEqual(target.read_text(encoding="utf-8"), "x = 1\n")
 
@@ -257,7 +292,7 @@ class TestDaemonAndBridge(unittest.TestCase):
                     "usage": {"total_tokens": 8},
                     "raw_message": {"role": "assistant", "content": "Ready."},
                 }
-                with patch("nina.legacy.kernel.chat_completion", return_value=fake_reply):
+                with patch("nina.providers.chat_completion", return_value=fake_reply):
                     res = dispatch_envelope(env, cfg=cfg, vault=vault)
                 self.assertEqual(res.content, "Ready.")
                 msgs = vault.get_recent_messages("sms:+15550001111")
@@ -300,7 +335,7 @@ class TestDaemonAndBridge(unittest.TestCase):
             "tools": [{"name": "fs_read", "duration_ms": 14, "ok": True}],
             "tokens_used": 1240,
             "duration_ms": 3000,
-            "voc": {"tier": "LOW"},
+            "tier": "weak",
         }
         footer = format_status_footer(turn_dict, clock="22:41")
         self.assertIn("◇ nvidia/nemotron-3.5-super-vl-120b-a12b via gemini (failover from nim) in 3s", footer)
@@ -316,38 +351,46 @@ class TestDaemonAndBridge(unittest.TestCase):
         self.assertIn("◇ nvidia/nemotron-3.5-super-vl-120b-a12b via gemini", tg_text)
 
         with tempfile.TemporaryDirectory() as tmp:
-            vault = NinaVault(Path(tmp) / "vault.db")
-            cfg = NinaConfig(workdir=tmp, provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b")
+            old_home = os.environ.get("NINA_HOME")
+            os.environ["NINA_HOME"] = tmp
+            try:
+                vault = NinaVault(Path(tmp) / "vault.db")
+                cfg = NinaConfig(workdir=tmp, provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b")
 
-            for surf in ("cli", "tui", "telegram", "sms"):
-                r_vault = dispatch_slash_command("/vault", cfg=cfg, vault=vault, surface=surf, session_id=f"{surf}:1")
-                self.assertTrue(r_vault.handled)
-                self.assertIn("Facts:", r_vault.text)
+                for surf in ("cli", "telegram", "sms"):
+                    r_vault = dispatch_slash_command("/vault", cfg=cfg, vault=vault, surface=surf, session_id=f"{surf}:1")
+                    self.assertTrue(r_vault.handled)
+                    self.assertIn("Facts:", r_vault.text)
 
-                r_backlog = dispatch_slash_command("/backlog", cfg=cfg, vault=vault, surface=surf, session_id=f"{surf}:1")
-                self.assertTrue(r_backlog.handled)
-                self.assertIn("Research & Integration Backlog", r_backlog.text)
+                    r_backlog = dispatch_slash_command("/backlog", cfg=cfg, vault=vault, surface=surf, session_id=f"{surf}:1")
+                    self.assertTrue(r_backlog.handled)
+                    self.assertIn("Research & Integration Backlog", r_backlog.text)
 
-            handle_msg, _ = build_telegram_handlers(cfg, vault)
-            tg_backlog, emoji_b, _ = handle_msg(777, 1, "/backlog")
-            self.assertIn("Research & Integration Backlog", tg_backlog)
-            self.assertEqual(emoji_b, "👍")
+                handle_msg, _ = build_telegram_handlers(cfg, vault)
+                tg_backlog, emoji_b, _ = handle_msg(777, 1, "/backlog")
+                self.assertIn("Research & Integration Backlog", tg_backlog)
+                self.assertEqual(emoji_b, "👍")
 
-            fake_reply = {
-                "provider": "nim",
-                "model": cfg.model,
-                "content": "Done.",
-                "reasoning_content": "Quick check.",
-                "tool_calls": [],
-                "usage": {"total_tokens": 42},
-                "raw_message": {"role": "assistant", "content": "Done."},
-            }
-            with patch("nina.legacy.kernel.chat_completion", return_value=fake_reply):
-                tg_reply, emoji_r, _ = handle_msg(777, 2, "say hi")
-            self.assertIn("Done.", tg_reply)
-            self.assertIn("◇ nvidia/nemotron-3.5-lightning-30b-a3b via nvidia", tg_reply)
-            self.assertIn("42 tok", tg_reply)
-            self.assertEqual(emoji_r, "👍")
+                fake_reply = {
+                    "provider": "nim",
+                    "model": cfg.model,
+                    "content": "Done.",
+                    "reasoning_content": "Quick check.",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 42},
+                    "raw_message": {"role": "assistant", "content": "Done."},
+                }
+                with patch("nina.providers.chat_completion", return_value=fake_reply):
+                    tg_reply, emoji_r, _ = handle_msg(777, 2, "say hi")
+                self.assertIn("Done.", tg_reply)
+                self.assertIn("◇ nvidia/nemotron-3.5-lightning-30b-a3b via nvidia", tg_reply)
+                self.assertIn("42 tok", tg_reply)
+                self.assertEqual(emoji_r, "👍")
+            finally:
+                if old_home is None:
+                    os.environ.pop("NINA_HOME", None)
+                else:
+                    os.environ["NINA_HOME"] = old_home
 
     def test_bridge_turn_stream_emits_ndjson_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,7 +433,7 @@ class TestDaemonAndBridge(unittest.TestCase):
                 buf = io.StringIO()
                 with (
                     patch.dict(os.environ, {"NINA_WORKDIR": tmp}, clear=False),
-                    patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat),
+                    patch("nina.providers.chat_completion", side_effect=fake_chat),
                     redirect_stdout(buf),
                 ):
                     rc = bridge_main(["turn", "--prompt", "find txt", "--stream"])
@@ -398,10 +441,11 @@ class TestDaemonAndBridge(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
                 types = [ev["type"] for ev in events]
-                self.assertIn("status", types)
                 self.assertIn("tool", types)
+                self.assertIn("turn_end", types)
                 self.assertEqual(types[-1], "result")
                 self.assertEqual(events[-1]["data"]["content"], "Found hello.txt.")
+                self.assertIsNone(events[-1]["data"]["verified"])
             finally:
                 if old_home is None:
                     os.environ.pop("NINA_HOME", None)

@@ -6,44 +6,20 @@ import os
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from nina.agent.runner import run_headless_turn
 from nina.cli import cmd_eval
 from nina.config import NinaConfig, load_config, save_config
 from nina.daemon import _fetch_watcher_snapshot
 from nina.gateway import dispatch_slash_command
-from nina.legacy.kernel import NinaKernel, _evaluate_turn_quality
-from nina.legacy.providers import _http_sse_chat, chat_completion
-from nina.legacy.tui import NinaTui
+from nina.providers import _http_sse_chat, chat_completion
 from nina.vault import NinaVault
-
-
-class _FakeLoop:
-    def is_running(self) -> bool:
-        return True
-
-    def call_soon_threadsafe(self, fn) -> None:
-        fn()
-
-
-class _FakeApp:
-    def __init__(self) -> None:
-        self.loop = _FakeLoop()
-        self.invalidated = 0
-        self.style = None
-
-    def invalidate(self) -> None:
-        self.invalidated += 1
-
-    def exit(self) -> None:
-        return None
 
 
 class _FakeSSEResp:
@@ -106,7 +82,7 @@ class TestFoundations(unittest.TestCase):
         ]
         tokens: list[str] = []
         reasonings: list[str] = []
-        with patch("nina.legacy.providers.urllib.request.urlopen", return_value=_FakeSSEResp(chunks)):
+        with patch("nina.providers.urllib.request.urlopen", return_value=_FakeSSEResp(chunks)):
             parsed = _http_sse_chat(
                 "openai_compatible",
                 "m1",
@@ -125,7 +101,6 @@ class TestFoundations(unittest.TestCase):
         self.assertEqual(parsed["tool_calls"][0]["arguments"], {"path": "README.md"})
         self.assertEqual(parsed["usage"]["total_tokens"], 42)
 
-        # application/json non-SSE fallback still emits tokens cleanly
         json_fallback = json.dumps(
             {
                 "model": "m1",
@@ -135,7 +110,7 @@ class TestFoundations(unittest.TestCase):
         ).encode("utf-8")
         fb_tokens: list[str] = []
         with patch(
-            "nina.legacy.providers.urllib.request.urlopen",
+            "nina.providers.urllib.request.urlopen",
             return_value=_FakeSSEResp([json_fallback], content_type="application/json"),
         ):
             fb_parsed = _http_sse_chat(
@@ -149,7 +124,6 @@ class TestFoundations(unittest.TestCase):
         self.assertEqual(fb_tokens, ["Fallback ok"])
         self.assertEqual(fb_parsed["content"], "Fallback ok")
 
-        # Mid-stream cancel immediately raises KeyboardInterrupt and propagates out of chat_completion
         cancel_ev = threading.Event()
         partial_chunks = [
             b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n',
@@ -163,7 +137,7 @@ class TestFoundations(unittest.TestCase):
         cfg = NinaConfig(provider="openai_compatible", base_url="https://example.com/v1", model="m1")
         with (
             patch.dict(os.environ, {"OPENAI_COMPATIBLE_API_KEY": "test-key"}),
-            patch("nina.legacy.providers.urllib.request.urlopen", return_value=_FakeSSEResp(partial_chunks)),
+            patch("nina.providers.urllib.request.urlopen", return_value=_FakeSSEResp(partial_chunks)),
         ):
             with self.assertRaises(KeyboardInterrupt):
                 chat_completion(
@@ -174,45 +148,19 @@ class TestFoundations(unittest.TestCase):
                     cancel_event=cancel_ev,
                 )
 
-    def test_kernel_plan_prompt_hooks_episode_recall_and_eval(self) -> None:
+    def test_core_plan_mode_blocks_edits_and_auto_mode_verifies(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / ".nina").mkdir()
+            (root / ".nina" / "checks").write_text("python3 --version\n", encoding="utf-8")
             target_file = root / "note.txt"
             target_file.write_text("initial\n", encoding="utf-8")
             vault = NinaVault(root / "vault.db")
-            vault.add_episode(
-                goal="Update note file cleanly",
-                surface="cli",
-                voc_tier="LOW",
-                voc_score=0.2,
-                steps_count=1,
-                verified=True,
-                summary="Read note.txt and wrote verified update.",
-                tools_used=["fs_read", "fs_write"],
-                eval_score=1.0,
-                eval_flags=[],
-            )
+            vault.upsert_fact("note", "convention", "Keep note lowercase", source_surface="cli")
 
-            cfg = NinaConfig(
-                provider="nim",
-                model="nvidia/nemotron-3.5-lightning-30b-a3b",
-                workdir=tmp,
-                approval_mode="plan",
-            )
-            kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_found")
-
-            # System prompt recalls matching prior episode
-            from nina.legacy.voc import compute_voc_decision
-
-            voc = compute_voc_decision("Update note file", cfg, vault)
-            sys_prompt = kernel._build_system_prompt(voc, "Update note file", "cli", approval_mode="plan")
-            self.assertIn("PAST RELEVANT EPISODES", sys_prompt)
-            self.assertIn("plan (READ-ONLY", sys_prompt)
-
-            # Plan mode blocks fs_write before writing
             tool_reply = {
                 "provider": "nim",
-                "model": cfg.model,
+                "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
                 "content": "",
                 "reasoning_content": "",
                 "tool_calls": [
@@ -233,71 +181,42 @@ class TestFoundations(unittest.TestCase):
             }
             done_reply = {
                 "provider": "nim",
-                "model": cfg.model,
-                "content": "Plan: would update note.txt.",
+                "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "content": "Updated note.txt cleanly.",
                 "reasoning_content": "",
                 "tool_calls": [],
                 "usage": {"total_tokens": 8},
-                "raw_message": {"role": "assistant", "content": "Plan: would update note.txt."},
+                "raw_message": {"role": "assistant", "content": "Updated note.txt cleanly."},
             }
-            with patch("nina.legacy.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
-                res_plan = kernel.run_turn("Update note.txt", surface="cli", approval_mode="plan")
+
+            seen_systems: list[str] = []
+
+            def fake_plan(_cfg, msgs, **_kwargs):
+                if msgs and msgs[0].get("role") == "system":
+                    seen_systems.append(msgs[0]["content"])
+                return [tool_reply, done_reply].pop(0) if not getattr(fake_plan, "n", 0) else done_reply
+
+            # Plan mode blocks fs_write before writing
+            seq_plan = [tool_reply, done_reply]
+            with patch("nina.providers.chat_completion", side_effect=lambda _c, msgs, **kw: (seen_systems.append(msgs[0]["content"]), seq_plan.pop(0))[1]):
+                cfg_plan = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b", workdir=tmp, approval_mode="plan")
+                res_plan = run_headless_turn("Update note.txt", cfg=cfg_plan, vault=vault, workdir=root, home=root, session_id="t_plan", plan=False)
 
             self.assertEqual(target_file.read_text(encoding="utf-8"), "initial\n")
             self.assertEqual(res_plan.approval_mode, "plan")
-            self.assertIn("Plan: would update note.txt.", res_plan.content)
+            self.assertTrue(any("Keep note lowercase" in s for s in seen_systems))
 
-            # Prompt mode denies when declined, executes when approved once
-            with patch("nina.legacy.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
-                kernel.run_turn(
-                    "Update note.txt",
-                    surface="cli",
-                    approval_mode="prompt",
-                    on_confirm=lambda _req: "deny",
-                )
-            self.assertEqual(target_file.read_text(encoding="utf-8"), "initial\n")
+            # Auto mode allows write, runs auto_check, and records verified=True episode
+            seq_auto = [tool_reply, done_reply]
+            with patch("nina.providers.chat_completion", side_effect=lambda _c, _m, **kw: seq_auto.pop(0)):
+                cfg_auto = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b", workdir=tmp, approval_mode="auto")
+                res_auto = run_headless_turn("Update note.txt", cfg=cfg_auto, vault=vault, workdir=root, home=root, session_id="t_auto", plan=False)
 
-            seen_confirm: list[str] = []
-            with patch("nina.legacy.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
-                res_prompt = kernel.run_turn(
-                    "Update note.txt",
-                    surface="cli",
-                    approval_mode="prompt",
-                    on_confirm=lambda req: (seen_confirm.append(req["tool"]), "once")[1],
-                )
-            self.assertEqual(seen_confirm, ["fs_write"])
             self.assertEqual(target_file.read_text(encoding="utf-8"), "mutated")
-            self.assertTrue(res_prompt.verified)
-            self.assertEqual(res_prompt.eval_score, 1.0)
-
-            # pre_tool hook returning exit 2 blocks mutating tool in auto mode
-            hook_cfg = NinaConfig(
-                provider="nim",
-                model="nvidia/nemotron-3.5-lightning-30b-a3b",
-                workdir=tmp,
-                approval_mode="auto",
-                extra={"hooks": {"pre_tool": [f"{sys.executable} -c 'import sys; sys.exit(2)'"]}},
-            )
-            hook_kernel = NinaKernel(hook_cfg, vault=vault, workdir=root, session_id="t_hook")
-            target_file.write_text("before_hook\n", encoding="utf-8")
-            with patch("nina.legacy.kernel.chat_completion", side_effect=[tool_reply, done_reply]):
-                hook_kernel.run_turn("Update note.txt", surface="cli")
-            self.assertEqual(target_file.read_text(encoding="utf-8"), "before_hook\n")
+            self.assertTrue(res_auto.verified)
+            self.assertEqual(res_auto.eval_score, 1.0)
 
     def test_eval_scoring_drift_watcher_gateway_and_cli(self) -> None:
-        score, flags = _evaluate_turn_quality(
-            content="No response text returned.",
-            tool_trace=[{"name": "fs_patch", "ok": False}],
-            mutated_files={"a.py"},
-            verified=False,
-            rolled_back=["a.py"],
-            had_loop_breaker=True,
-        )
-        self.assertLessEqual(score, 0.25)
-        self.assertIn("EMPTY_ANSWER", flags)
-        self.assertIn("ROLLED_BACK", flags)
-        self.assertIn("TOOL_LOOP", flags)
-
         with tempfile.TemporaryDirectory() as tmp:
             old_home = os.environ.get("NINA_HOME")
             old_workdir = os.environ.get("NINA_WORKDIR")
@@ -367,73 +286,6 @@ class TestFoundations(unittest.TestCase):
                     os.environ.pop("NINA_WORKDIR", None)
                 else:
                     os.environ["NINA_WORKDIR"] = old_workdir
-
-    def test_tui_streaming_and_inline_confirm_resolution(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            vault = NinaVault(root / "vault.db")
-            cfg = NinaConfig(
-                provider="nim",
-                model="nvidia/nemotron-3.5-lightning-30b-a3b",
-                workdir=tmp,
-                approval_mode="prompt",
-            )
-            kernel = NinaKernel(cfg, vault=vault, workdir=root, session_id="t_tui_confirm")
-            tui = NinaTui(kernel, vault, session_id="t_tui_confirm")
-            tui._app = _FakeApp()
-            tui.input_buffer = SimpleNamespace(text="write hello")
-
-            def fake_chat(_cfg, _msgs, **kwargs):
-                if kwargs.get("on_token"):
-                    kwargs["on_token"]("Hello ")
-                    kwargs["on_token"]("world!")
-                if len(_msgs) <= 2:
-                    return {
-                        "provider": "nim",
-                        "model": cfg.model,
-                        "content": "",
-                        "reasoning_content": "",
-                        "tool_calls": [
-                            {"id": "c1", "name": "fs_write", "arguments": {"path": "out.txt", "content": "ok"}}
-                        ],
-                        "usage": {"total_tokens": 5},
-                        "raw_message": {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "c1",
-                                    "type": "function",
-                                    "function": {"name": "fs_write", "arguments": '{"path":"out.txt","content":"ok"}'},
-                                }
-                            ],
-                        },
-                    }
-                return {
-                    "provider": "nim",
-                    "model": cfg.model,
-                    "content": "Hello world!",
-                    "reasoning_content": "",
-                    "tool_calls": [],
-                    "usage": {"total_tokens": 7},
-                    "raw_message": {"role": "assistant", "content": "Hello world!"},
-                }
-
-            with patch("nina.legacy.kernel.chat_completion", side_effect=fake_chat):
-                tui._submit()
-                deadline = time.monotonic() + 3.0
-                while tui._pending_confirm is None and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertIsNotNone(tui._pending_confirm)
-                tui._resolve_confirm("once")
-                if tui.worker_thread is not None:
-                    tui.worker_thread.join(timeout=5.0)
-
-            self.assertFalse(tui.busy)
-            self.assertEqual((root / "out.txt").read_text(encoding="utf-8"), "ok")
-            rendered = "".join(txt for _, txt in tui.frags)
-            self.assertEqual(rendered.count("Hello world!"), 1)
-            self.assertEqual(tui._streaming_text, "")
 
 
 if __name__ == "__main__":

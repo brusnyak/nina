@@ -12,7 +12,6 @@ GATE = "python3 -B -m pytest -q -p no:cacheprovider tests"
 
 
 def from_overseer(findings_path: str | Path, since: float = 0) -> list[dict]:
-    """Read JSONL findings; absent timestamps remain eligible and deduplicated."""
     path = Path(findings_path).expanduser()
     if ".env" in path.name:
         raise ValueError("environment files are not intake sources")
@@ -38,7 +37,7 @@ def from_overseer(findings_path: str | Path, since: float = 0) -> list[dict]:
                 if stamp < since:
                     continue
             if "/bench-" in row["session"] or row["check"] == "benchmark":
-                continue  # benchmark runs are measurements, not work to do
+                continue
             key = json.dumps([row["check"], row["session"]])
             if key in seen:
                 continue
@@ -54,7 +53,6 @@ def from_overseer(findings_path: str | Path, since: float = 0) -> list[dict]:
 
 
 def from_repo(path: str | Path) -> list[dict]:
-    """Run the fixed Python gate without shell, bytecode, or pytest cache writes."""
     root = Path(path).resolve()
     cwd = root / "nina_pkg" if (root / "nina_pkg" / "tests").is_dir() else root
     if not (cwd / "tests").is_dir():
@@ -80,7 +78,6 @@ def from_repo(path: str | Path) -> list[dict]:
 
 
 def collect(store, proposals) -> int:
-    """Apply the five-new and twenty-pending limits, including on repeated runs."""
     added = 0
     for proposal in proposals:
         if added >= 5:

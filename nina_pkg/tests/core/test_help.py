@@ -12,7 +12,7 @@ from nina.core.__main__ import help_text  # noqa: E402
 class TestHelp(unittest.TestCase):
     def test_help_text_lists_all_commands_with_descriptions(self) -> None:
         text = help_text()
-        from nina.core.commands import COMMANDS
+        from nina.agent.commands import COMMANDS
         for cmd in COMMANDS:
             self.assertIn("/" + cmd, text)
         # one non-empty description line per command

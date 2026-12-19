@@ -9,12 +9,59 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-from ..config import PROVIDER_DEFAULTS, NinaConfig, get_api_key_for_provider
-from ..vault import NinaVault
+from .config import PROVIDER_DEFAULTS, NinaConfig, get_api_key_for_provider, mask_secrets
+from .vault import NinaVault
 
 DEFAULT_FALLBACK_ORDER: tuple[str, ...] = ("nim", "gemini", "openrouter", "litellm", "openai_compatible")
 _COOLDOWN_LOCK = threading.Lock()
 _PROVIDER_COOLDOWNS: dict[str, tuple[float, str]] = {}
+
+NON_CHAT_PATTERNS = (
+    "embed",
+    "rerank",
+    "safety-guard",
+    "guard",
+    "video-detector",
+    "gliner",
+    "-pii",
+    "starcoder2",
+    "nvclip",
+    "bge-",
+    "whisper",
+    "tts",
+    "ocr",
+    "parse",
+    "deplot",
+    "paligemma",
+    "kosmos",
+    "shield",
+    "reward",
+    "calibration",
+    "decision-8b",
+)
+
+NIM_PREFERRED_ORDER = (
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "moonshotai/kimi-k3.1-pro",
+    "minimaxai/minimax-m3.1-flash",
+    "google/gemma-3-12b-it",
+)
+
+DEFAULT_EMBED_MODELS: dict[str, str] = {
+    "gemini": "text-embedding-004",
+    "nim": "nvidia/nv-embedqa-e5-v5",
+    "openrouter": "openai/text-embedding-3-small",
+    "litellm": "text-embedding-3-small",
+    "openai_compatible": "nomic-embed-text",
+}
+
+
+def _safe_url(url: str) -> str:
+    return url.split("?", 1)[0]
 
 
 def _vault_cooldown_store() -> NinaVault | None:
@@ -39,12 +86,13 @@ def clear_provider_cooldowns(provider: str | None = None) -> None:
 
 
 def mark_provider_cooldown(provider: str, reason: str, seconds: float = 60.0, model: str = "") -> None:
+    safe_reason = mask_secrets(reason)[:160]
     with _COOLDOWN_LOCK:
-        _PROVIDER_COOLDOWNS[provider] = (time.monotonic() + max(1.0, seconds), reason[:160])
+        _PROVIDER_COOLDOWNS[provider] = (time.monotonic() + max(1.0, seconds), safe_reason)
     vault = _vault_cooldown_store()
     if vault is not None:
         try:
-            vault.set_provider_cooldown(provider, reason, seconds=seconds, model=model)
+            vault.set_provider_cooldown(provider, safe_reason, seconds=seconds, model=model)
         except Exception:
             pass
 
@@ -93,42 +141,6 @@ def configured_fallback_chain(cfg: NinaConfig) -> list[str]:
     return chain
 
 
-NON_CHAT_PATTERNS = (
-    "embed",
-    "rerank",
-    "safety-guard",
-    "guard",
-    "video-detector",
-    "gliner",
-    "-pii",
-    "starcoder2",
-    "nvclip",
-    "bge-",
-    "whisper",
-    "tts",
-    "ocr",
-    "parse",
-    "deplot",
-    "paligemma",
-    "kosmos",
-    "shield",
-    "reward",
-    "calibration",
-    "decision-8b",
-)
-
-NIM_PREFERRED_ORDER = (
-    "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "nvidia/nemotron-3-ultra-550b-a55b",
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "nvidia/nemotron-3.5-bolt-e4b",
-    "moonshotai/kimi-k3.1-pro",
-    "minimaxai/minimax-m3.1-flash",
-    "google/gemma-3-12b-it",
-)
-
-
 def is_chat_model(model_id: str) -> bool:
     lower = model_id.strip().lower()
     if not lower:
@@ -144,7 +156,7 @@ def _http_json(
     timeout: float = 30.0,
     max_retries: int = 2,
 ) -> dict[str, Any]:
-    req_headers = {"Accept": "application/json", "User-Agent": "nina-agent/0.3"}
+    req_headers = {"Accept": "application/json", "User-Agent": "nina-agent/0.4"}
     if headers:
         req_headers.update(headers)
     data = None
@@ -152,6 +164,7 @@ def _http_json(
         data = json.dumps(payload).encode("utf-8")
         req_headers["Content-Type"] = "application/json"
 
+    safe_target = _safe_url(url)
     last_err: Exception | None = None
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
@@ -161,17 +174,17 @@ def _http_json(
             try:
                 parsed = json.loads(raw_text)
             except json.JSONDecodeError as err:
-                last_err = RuntimeError(f"Malformed JSON from {url}: {err}")
+                last_err = RuntimeError(f"Malformed JSON from {safe_target}: {err}")
                 if attempt < max_retries:
                     time.sleep(1.0 * (2**attempt))
                     continue
                 raise last_err from err
             if not isinstance(parsed, dict):
-                raise RuntimeError(f"Unexpected JSON type from {url}: {type(parsed).__name__}")
+                raise RuntimeError(f"Unexpected JSON type from {safe_target}: {type(parsed).__name__}")
             return parsed
         except urllib.error.HTTPError as err:
-            body = err.read().decode("utf-8", errors="replace")[:400]
-            last_err = RuntimeError(f"HTTP {err.code} from {url}: {body}")
+            body = mask_secrets(err.read().decode("utf-8", errors="replace")[:400])
+            last_err = RuntimeError(f"HTTP {err.code} from {safe_target}: {body}")
             if err.code in {429, 500, 502, 503, 504} and attempt < max_retries:
                 retry_after_raw = err.headers.get("Retry-After") if err.headers else None
                 delay = 1.0 * (2**attempt)
@@ -184,18 +197,58 @@ def _http_json(
                 continue
             raise last_err from err
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
-            last_err = RuntimeError(f"Network error contacting {url}: {err}")
+            last_err = RuntimeError(f"Network error contacting {safe_target}: {mask_secrets(str(err))}")
             if attempt < max_retries:
                 time.sleep(1.0 * (2**attempt))
                 continue
             raise last_err from err
 
-    raise last_err or RuntimeError(f"Request failed for {url}")
+    raise last_err or RuntimeError(f"Request failed for {safe_target}")
+
+
+def _parse_tool_calls(raw_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    parsed: list[dict[str, Any]] = []
+    for tc in raw_calls:
+        fn = tc.get("function") or {}
+        raw_args = fn.get("arguments")
+        parse_error = ""
+        if raw_args is None or raw_args == "":
+            args_dict: dict[str, Any] = {}
+            raw_args_str = "{}"
+        elif isinstance(raw_args, dict):
+            args_dict = raw_args
+            raw_args_str = json.dumps(raw_args)
+        else:
+            raw_args_str = str(raw_args)
+            try:
+                loaded = json.loads(raw_args_str)
+                if isinstance(loaded, dict):
+                    args_dict = loaded
+                else:
+                    args_dict = {}
+                    parse_error = f"Expected JSON object for tool arguments, got {type(loaded).__name__}."
+            except json.JSONDecodeError as err:
+                args_dict = {}
+                parse_error = f"Invalid JSON in tool arguments: {err}"
+        entry: dict[str, Any] = {
+            "id": str(tc.get("id") or f"call_{len(parsed)}"),
+            "type": "function",
+            "name": str(fn.get("name") or ""),
+            "arguments": args_dict,
+            "function": {
+                "name": str(fn.get("name") or ""),
+                "arguments": raw_args_str,
+            },
+        }
+        if parse_error:
+            entry["parse_error"] = parse_error
+        parsed.append(entry)
+    return parsed
 
 
 def _normalize_chat_response(provider: str, model: str, res: dict[str, Any]) -> dict[str, Any]:
     if res.get("error"):
-        raise RuntimeError(f"Provider error ({provider}): {res['error']}")
+        raise RuntimeError(f"Provider error ({provider}): {mask_secrets(str(res['error']))}")
     choices = res.get("choices")
     if not isinstance(choices, list) or not choices:
         raise RuntimeError(f"Provider ({provider}) returned no completion choices.")
@@ -256,6 +309,7 @@ def _http_sse_chat(
     stream_payload["stream"] = True
     data = json.dumps(stream_payload).encode("utf-8")
 
+    safe_target = _safe_url(url)
     last_err: Exception | None = None
     for attempt in range(max_retries + 1):
         if cancel_event is not None and cancel_event.is_set():
@@ -270,7 +324,7 @@ def _http_sse_chat(
                     raw_text = resp.read().decode("utf-8", errors="replace")
                     parsed = json.loads(raw_text)
                     if not isinstance(parsed, dict):
-                        raise RuntimeError(f"Unexpected JSON type from {url}: {type(parsed).__name__}")
+                        raise RuntimeError(f"Unexpected JSON type from {safe_target}: {type(parsed).__name__}")
                     normalized = _normalize_chat_response(provider, model, parsed)
                     if normalized.get("reasoning_content") and on_reasoning_token is not None:
                         on_reasoning_token(normalized["reasoning_content"])
@@ -293,7 +347,6 @@ def _http_sse_chat(
                     if not stripped or stripped.startswith(":") or stripped.startswith("event:"):
                         continue
                     if not stripped.startswith("data:"):
-                        # Handle fallback where server omits Content-Type and sends plain JSON
                         if not saw_choice and stripped.startswith("{"):
                             try:
                                 parsed = json.loads(stripped)
@@ -319,7 +372,7 @@ def _http_sse_chat(
                     if not isinstance(chunk, dict):
                         continue
                     if chunk.get("error"):
-                        raise RuntimeError(f"Provider error ({provider}): {chunk['error']}")
+                        raise RuntimeError(f"Provider error ({provider}): {mask_secrets(str(chunk['error']))}")
                     if chunk.get("model"):
                         resolved_model = str(chunk["model"])
                     if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
@@ -411,8 +464,8 @@ def _http_sse_chat(
         except KeyboardInterrupt:
             raise
         except urllib.error.HTTPError as err:
-            body = err.read().decode("utf-8", errors="replace")[:400]
-            last_err = RuntimeError(f"HTTP {err.code} from {url}: {body}")
+            body = mask_secrets(err.read().decode("utf-8", errors="replace")[:400])
+            last_err = RuntimeError(f"HTTP {err.code} from {safe_target}: {body}")
             if not tokens_started and err.code in {429, 500, 502, 503, 504} and attempt < max_retries:
                 retry_after_raw = err.headers.get("Retry-After") if err.headers else None
                 delay = 1.0 * (2**attempt)
@@ -425,13 +478,13 @@ def _http_sse_chat(
                 continue
             raise last_err from err
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
-            last_err = RuntimeError(f"Network error contacting {url}: {err}")
+            last_err = RuntimeError(f"Network error contacting {safe_target}: {mask_secrets(str(err))}")
             if not tokens_started and attempt < max_retries:
                 time.sleep(1.0 * (2**attempt))
                 continue
             raise last_err from err
 
-    raise last_err or RuntimeError(f"Request failed for {url}")
+    raise last_err or RuntimeError(f"Request failed for {safe_target}")
 
 
 def discover_models(cfg: NinaConfig, chat_only: bool = True) -> list[str]:
@@ -443,8 +496,11 @@ def discover_models(cfg: NinaConfig, chat_only: bool = True) -> list[str]:
     if provider == "gemini":
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is not set. Run `nina setup` or add it to ~/.nina/.env.")
-        url = f"{meta['models_url']}?key={api_key}"
-        data = _http_json(url, timeout=15.0)
+        data = _http_json(
+            str(meta["models_url"]),
+            headers={"x-goog-api-key": api_key},
+            timeout=15.0,
+        )
         models: list[str] = []
         for item in data.get("models", []):
             name = str(item.get("name", "")).replace("models/", "")
@@ -497,46 +553,6 @@ def resolve_model(cfg: NinaConfig, thinking_level: str = "low", model_override: 
     raise RuntimeError(f"No chat models discovered for provider `{cfg.provider}`.")
 
 
-def _parse_tool_calls(raw_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    parsed: list[dict[str, Any]] = []
-    for tc in raw_calls:
-        fn = tc.get("function") or {}
-        raw_args = fn.get("arguments")
-        parse_error = ""
-        if raw_args is None or raw_args == "":
-            args_dict: dict[str, Any] = {}
-            raw_args_str = "{}"
-        elif isinstance(raw_args, dict):
-            args_dict = raw_args
-            raw_args_str = json.dumps(raw_args)
-        else:
-            raw_args_str = str(raw_args)
-            try:
-                loaded = json.loads(raw_args_str)
-                if isinstance(loaded, dict):
-                    args_dict = loaded
-                else:
-                    args_dict = {}
-                    parse_error = f"Expected JSON object for tool arguments, got {type(loaded).__name__}."
-            except json.JSONDecodeError as err:
-                args_dict = {}
-                parse_error = f"Invalid JSON in tool arguments: {err}"
-        entry: dict[str, Any] = {
-            "id": str(tc.get("id") or f"call_{len(parsed)}"),
-            "type": "function",
-            "name": str(fn.get("name") or ""),
-            "arguments": args_dict,
-            "function": {
-                "name": str(fn.get("name") or ""),
-                "arguments": raw_args_str,
-            },
-        }
-        if parse_error:
-            entry["parse_error"] = parse_error
-        parsed.append(entry)
-    return parsed
-
-
 def _chat_completion_litellm(
     cfg: NinaConfig,
     messages: list[dict[str, Any]],
@@ -551,7 +567,7 @@ def _chat_completion_litellm(
     on_reasoning_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Optional OSS LiteLLM SDK backend (supports 100+ providers when `litellm` is installed)."""
+    """Optional LiteLLM backend when explicitly configured and `litellm` is installed."""
     import litellm  # type: ignore
 
     model = resolve_model(cfg, thinking_level=thinking_level, model_override=model_override)
@@ -635,12 +651,7 @@ def _chat_completion_litellm(
                 "role": "assistant",
                 "content": content,
                 **(
-                    {
-                        "tool_calls": [
-                            {"id": tc["id"], "type": "function", "function": tc["function"]}
-                            for tc in tool_calls
-                        ]
-                    }
+                    {"tool_calls": [{"id": tc["id"], "type": "function", "function": tc["function"]} for tc in tool_calls]}
                     if tool_calls
                     else {}
                 ),
@@ -678,12 +689,7 @@ def _chat_completion_litellm(
             "role": "assistant",
             "content": content,
             **(
-                {
-                    "tool_calls": [
-                        {"id": tc["id"], "type": "function", "function": tc["function"]}
-                        for tc in tool_calls
-                    ]
-                }
+                {"tool_calls": [{"id": tc["id"], "type": "function", "function": tc["function"]} for tc in tool_calls]}
                 if tool_calls
                 else {}
             ),
@@ -826,7 +832,7 @@ def chat_completion(
     on_reasoning_token: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Unified chat + function-calling call with LiteLLM-style fallback & cooldown circuit breaker."""
+    """Unified chat + function-calling call with fallback chain & cooldown circuit breaker."""
     failover_enabled = allow_failover and bool(
         cfg.extra.get("failover", True) if isinstance(cfg.extra, dict) else True
     )
@@ -878,21 +884,12 @@ def chat_completion(
         except KeyboardInterrupt:
             raise
         except Exception as err:
-            errors.append(f"{prov}: {err}")
+            errors.append(f"{prov}: {mask_secrets(str(err))}")
             if not failover_enabled or idx == len(ordered) - 1 or not _should_failover(err):
                 raise
             mark_provider_cooldown(prov, str(err), seconds=cooldown_seconds)
 
     raise RuntimeError(" ; ".join(errors) if errors else "No providers available.")
-
-
-DEFAULT_EMBED_MODELS: dict[str, str] = {
-    "gemini": "text-embedding-004",
-    "nim": "nvidia/nv-embedqa-e5-v5",
-    "openrouter": "openai/text-embedding-3-small",
-    "litellm": "text-embedding-3-small",
-    "openai_compatible": "nomic-embed-text",
-}
 
 
 def embed_text(
@@ -908,7 +905,6 @@ def embed_text(
         return None
     prov = cfg.provider
     if prov == "anthropic":
-        # Anthropic has no native embeddings endpoint; prefer Gemini/OpenRouter/NIM if keyed.
         for alt in ("gemini", "openrouter", "nim", "litellm"):
             if get_api_key_for_provider(alt):
                 prov = alt
@@ -947,4 +943,3 @@ def embed_text(
     except Exception:
         return None
     return None
-

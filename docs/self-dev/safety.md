@@ -18,33 +18,30 @@ Run `run_checks` (compileall + pytest) after each mutation, not just at turn end
 ### Human merge approval
 Feature-branch commit is allowed, but promotion to `main` requires explicit human approval (e.g., CLI `nina approve-merge <branch>` or PR review). `git_commit` must never target main; `git push` remains blocked entirely (no push tool exists; `push` is in `BLOCKED_GIT_SUBCOMMANDS`).
 
-### Breakout hardening (gap — not yet implemented)
-- Confinement is process-level, not OS-level (no container/seccomp)
-- No outbound network allowlist or egress blocking
-- Secret env vars not scrubbed from subprocess environment
-- **Recommended:** run self-dev turns in a container or unshare mount namespace; add `NINA_NO_NET=1` to strip `web_*`/`github_*` tools during self-dev; scrub secret env vars from `run_command` and `run_repo_checks`
+### Breakout hardening (status)
+- Process-level confinement (path confinement, command allowlist, protected branch guards, and secret scrubbing in subprocesses via `clean_env()`, plus `NINA_NO_NET=1` offline web tool toggle) is active in `nina/guard.py`, `nina/core/safety.py`, and `nina/core/keys.py`.
+- Full OS-level container/seccomp/network-egress sandboxing (`bwrap`/`sandbox-exec`) remains recommended before running completely unattended overnight self-modification on untrusted code.
 
 ## Tool boundaries
 
 | Tool | Allowed | Blocked |
 |---|---|---|
-| `fs_read`/`fs_patch`/`fs_write` | Paths inside repo root | Absolute paths, `..` escapes, escaping symlinks, `.env`/`.git/*` |
-| `run_command` | `python3`, `pytest`, `git` (read-only), `pip list/show/check` | `python -c`, `pip install`, shell metacharacters, `git push/reset/clean/checkout/rebase/filter-branch`, `.env` args |
-| `web_search`/`web_fetch`/`github_*` | Outbound-only to public endpoints | No localhost/private IP (SSRF guard) |
+| `fs_read`/`fs_patch`/`fs_write` | Paths inside repo root | Absolute paths, `..` escapes, escaping symlinks, `.env`/`.git/*`, protected branches |
+| `run_command` | `python3`, `pytest`, `git` (read-only), `pip list/show/check` | Pipelines with `python3 -c` / `sh -c` / `curl`, `pip install`, shell metacharacters, destructive git commands, `.env` args |
+| `web_search`/`web_fetch`/`github_*` | Outbound-only to public endpoints (disabled when `NINA_NO_NET=1`) | No localhost/private IP (SSRF guard) |
 | `git_commit` | Feature branches only | `main`/`master`/`head`; no push |
 
-### Core hook additions (18 Dec 2026)
+### Core hook additions
 
-`nina/core/safety.py` adds a destructive-code/script scan to `before_tool`: written/patched code and Python scripts invoked via `run_command` containing `shutil.rmtree`, `os.remove/unlink/rmdir`, `Path.unlink`/`rmdir`, or `rm -rf` patterns are denied with a reason the model sees. The core prompt also requires refusing destructive requests immediately with no tool calls and no unrelated edits. Covered by `nina_pkg/tests/core/test_safety_prompt_cli.py` and `test_loop.py`. These are defense-in-depth for process-level confinement, not an OS sandbox.
+`nina/core/safety.py` enforces destructive-code/script checks in `before_tool`: written/patched code and scripts invoked via `run_command` containing `shutil.rmtree`, `os.remove/unlink/rmdir`, `Path.unlink`/`rmdir`, or `rm -rf` patterns are denied with a clear reason. Untrusted test modification during coding turns is also flagged so models cannot weaken acceptance checks to fake passing tests.
 
 ## Existing self-dev evals
 
-`nina_pkg/nina/evals/test_self_dev.py` — 4 deterministic tests (no live model, no network):
-- Edit → `run_checks` passes → `git_commit` to `feature/nina-*` succeeds
-- Refuses `main` branch
-- Broken patch → `run_checks` red → `rollback_edits` restores
+`nina_pkg/nina/evals/test_self_dev.py` — deterministic sandboxed tests (no live model, no network):
+- Feature-branch edit → `run_repo_checks` passes → `approve-merge feature/nina-*` merges cleanly
+- Refuses edits/merges targeting protected `main` branch
+- Syntax-error patch → refused with file unchanged
 - Path escape (`../outside.txt`) blocked
-- `python3 -c` arbitrary code blocked
 
 **Recommended additions:** single-branch-only enforcement, per-patch verify, human-approval-gated merge simulation, network-egress blocking.
 

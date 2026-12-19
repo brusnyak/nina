@@ -4,11 +4,11 @@
 
 Run it on your hardware, point it at your project, and it plans, reads, patches, verifies, and rolls back its own edits — with a reviewer gate on every mutation and a temporal vault that remembers what worked.
 
-> **Runtime status (18 Dec 2026)** — `nina` opens the inline, themed terminal session. `nina -p` runs one turn. Both use the core runtime in `nina_pkg/nina/core/`. Older scripts can still use `nina chat`. `--legacy` selects the old kernel and `--tui` opens its full-screen interface. VOC, Elastic Org, vault, daemon and Telegram still use legacy modules pending Phase C. [Phase A gate results](docs/specs/core-bench-results.md).
+> **Runtime status (19 Dec 2026)** — All surfaces (CLI, Web UI via `nina.bridge`, daemon, gateway webhooks, and Telegram) run on the unified `nina.core` (14 files, 1,193 lines) + `nina.agent` runtime. `nina/legacy/` has been retired. [Phase A gate results](docs/specs/core-bench-results.md).
 
 ```
 Nina · dev
-provider=nim · model=auto (chat-filtered) · facts=1 · rules=4 · /help
+provider=nim · model=auto (measured routing) · facts=1 · rules=4 · /help
 ──────────────────────────────────────────────────────────────────────
 ```
 
@@ -16,19 +16,15 @@ provider=nim · model=auto (chat-filtered) · facts=1 · rules=4 · /help
 
 | Capability | What it does |
 |---|---|
-| **BYOK multi-provider** | NVIDIA NIM (auto-discovered Nemotron chat models), Gemini, OpenRouter, or any OpenAI-compatible endpoint. Secrets live in `~/.nina/.env` (chmod 600), never in `config.yaml`. |
-| **VOC metareasoning router** | Routes each turn between `skill_direct`, `bounded_tactical`, and `deep_escalation` based on complexity, mutation risk, skill match, and historical failure rate. |
-| **Elastic Budgeted Org** | Decomposes multi-domain goals into scoped `Planner`/`Engineer`/`Researcher`/`Reviewer` tickets with hard token budgets and a reviewer gate before mutation. |
-| **Temporal SQLite + FTS5 vault** | `~/.nina/vault.db` stores superseding facts, active rules, procedural skills, episodes, evolution proposals, watchers, and EVI logs. |
-| **Verified self-development** | Path-confined reads/patches/writes, allowlisted commands (`python3`, `pytest`, `git`, `pip`), mandatory `compileall` + unit-test verification, snapshot + automatic rollback on failure. **Git commit-to-feature-branch** (`git_commit` tool, never `main`/`master`, never pushes). |
-| **Code intelligence** | `fs_symbols` AST-based symbol index (functions, classes, methods with line numbers) for precise code navigation instead of grep-only edits. |
-| **Issue → task pipeline** | `github_ingest_issues` fetches open GitHub issues and shapes them into Elastic Budgeted Org ticket specs for `delegate_org_tickets`, so nina can pick up real issues and self-dev them. |
-| **Skills loader (`SKILL.md`)** | Auto-discovers `nina/skills/*/SKILL.md` bundles into the Vault (including `security_audit` and `ai-session-audit`) and injects matched procedures directly into the system prompt. |
-| **External app client (`external_call`)** | Calls user-configured stdio MCP servers, local HTTP APIs, and CLI apps from `~/.nina/config.yaml` (`mcp_servers` / `external_apps`) without exposing Nina as an open server. |
-| **Proactive EVI daemon & Telegram** | Computes Expected Value of Information across local checks, GitHub, and web topics; dispatches alerts with inline action buttons (`Run Pulse`, `Acknowledge`), chat allowlists (`TELEGRAM_ALLOWED_CHAT_IDS`), and slash commands. |
-| **Custom Web Workspace UI** | Optional lightweight React + Express server (`server.ts`, port `3000`) backed directly by `python3 -m nina.bridge` for Overview, Agent Console, Vault & Skills, EVI Pulse, and Diagnostics. |
-| **Self-update** | `nina update` upgrades cleanly via npm (`npm install -g nina-agent`), local git checkout, or `pipx`, using an OpenCode-style step UI and verifying `nina --version` afterward. |
-| **Interactive TUI & Web Terminal** | Legacy full-screen Lingonberry Day/Night/Warm TUI (`nina --tui`: `F2` theme toggle, `F1` help, live `/` command suggestions, real-time tool target streaming, `Ctrl+C` cancellation with rollback) + SSE-streamed React web terminal. |
+| **Slim adaptive core (`nina.core`)** | 1,193-line model-agnostic harness with adaptive weak/mid/strong tiers, optional pre-tool planner, repeat/alternation/no-progress/stall guards, auto-checks with bounded repair rounds, untrusted test protection, and cheap synthesis wrap-up. |
+| **BYOK multi-provider** | NVIDIA NIM (`NIM_1..NIM_6` key pool with 429 cooldown rotation), Gemini, OpenRouter, LiteLLM, Anthropic, or any OpenAI-compatible endpoint. Secrets live in `~/.nina/.env` (chmod 600), never in `config.yaml`. |
+| **Measured model routing** | Per-task routing (`chat / explain / edit / fix / plan`) backed by observed pass rates, token counts, and latencies in `~/.nina/models.json`. |
+| **Temporal SQLite + FTS5 vault** | `~/.nina/vault.db` stores superseding facts, active rules, procedural skills, episodes, evolution proposals, watchers, EVI logs, and hybrid FTS5 + vector knowledge chunks. |
+| **Eval-gated durable goals (`GoalStore`)** | `~/.nina/goals.db` tracks owner and intake-proposed goals with external `cmd:` acceptance verification against clean file snapshots and strict daily token budgets. |
+| **Verified self-development** | Path-confined reads/patches/writes, allowlisted commands (`python3`, `pytest`, `git`, `pip`), syntax regression blocking, checkpoint rollback, and `nina approve-merge` human gate (never commits or pushes directly to `main`/`master`). |
+| **Dual proactive daemon & Telegram** | Always-on Expected Value of Information (EVI) watcher sweeps paired with bounded idle goal cycles; Telegram bot bridge with allowlists (`TELEGRAM_ALLOWED_CHAT_IDS`) and inline action buttons. |
+| **Web Workspace UI** | React + Express server (`server.ts`, port `3000`) backed by `python3 -m nina.bridge`: live SSE core trace drawer, model & approval selectors, Durable Goals & Intake queue, Daily Digest & Runway, and Measured Model Matrix. |
+| **Self-update** | `nina update` upgrades cleanly via npm (`npm install -g nina-agent`), local git checkout, or `pipx` and verifies `nina --version` afterward. |
 
 ## Personality
 
@@ -39,12 +35,11 @@ Nina speaks like an engineer to an engineer: terse, direct, no filler. A one-lin
 ### Recommended (`npm`, just like OpenCode / Claude Code)
 
 ```bash
-npm install -g nina-agent   # installs `nina` binary, auto-syncs ~/.nina/venv[tui]
+npm install -g nina-agent   # installs `nina` binary, auto-syncs ~/.nina/venv
 nina setup                  # pick provider, paste API key -> ~/.nina/.env (chmod 600)
 nina doctor                 # verify provider, live chat ping, unit tests, GitHub, Telegram
 nina                        # start Nina in the terminal (native scrollback)
 nina -p "Summarize this repository"  # run one turn and exit
-nina --tui                  # opt-in legacy full-screen TUI
 ```
 
 Upgrade anytime with:
@@ -67,7 +62,7 @@ bash install.sh     # detects ./nina_pkg, creates ~/.nina/venv, links ~/.local/b
 ## Running Commands & Services
 
 ```bash
-# CLI diagnostics & live NVIDIA NIM verification
+# CLI diagnostics & live provider verification
 nina doctor
 nina test --live
 
@@ -76,10 +71,15 @@ export NINA_WORKDIR=/path/to/your/project
 nina -p "Run security audit and summarize findings"
 nina
 
+# Durable goals & idle intake supervisor
+nina goal add "Fix parser edge case" --acceptance "cmd: python3 -m unittest discover -s tests"
+nina goal proposals
+nina idle --once
+
 # Human-approved merge gate for a verified self-dev branch
 nina approve-merge feature/my-change
 
-# Proactive EVI watcher sweep or continuous daemon
+# Proactive EVI watcher sweep or continuous dual daemon
 nina pulse
 nina daemon --interval 300
 
@@ -92,7 +92,7 @@ nina telegram
 ```bash
 npm install
 npm run dev         # dev mode (Vite + Express on http://localhost:3000)
-# For Oracle VPS production:
+# For VPS / production:
 npm run build && NODE_ENV=production npm start
 ```
 
@@ -116,15 +116,13 @@ TELEGRAM_ALLOWED_CHAT_IDS=123456789
 ## Documentation
 
 - `docs/VISION.md` — product vision, final-state architecture (harness + agent), research evidence and status
-- `docs/research/agent-architecture-research.md` — primary-source research notes (pi, Google, Mira, Instinct, Muse, FreeHand, Scaffold Effect)
-- `docs/runway/RUNWAY.md` — single execution roadmap (stages, phases, process)
-- `docs/specs/nina-core.md` — small-core spec and retire-old-kernel gate (PASSED 18 Dec 2026)
-- `docs/specs/core-bench-results.md` — gate results on both models, token check, judge notes
-- `CRUSH.md` — dev rules, self-dev safety, personality (Jarvis), command allowlist
-- `docs/architecture/system.md` — current vs target system architecture, modules, model system, safety boundaries
-- `docs/personality/jarvis.md` — Jarvis vs Ultron vs Friday, vault rules, system prompt persona
+- `docs/architecture/system.md` — unified `nina.core` + `nina.agent` module layout, model routing, and safety boundaries
+- `docs/runway/RUNWAY.md` — execution roadmap and development process
 - `docs/self-dev/safety.md` — self-development safety constraints, breakout hardening, evals
-- `docs/shipable/checklist.md` — reliability contract, current coverage, and remaining gaps
+- `docs/personality/jarvis.md` — Jarvis persona, vault rules, system prompt voice
+- `docs/specs/core-bench-results.md` — Phase A gate benchmarks and token telemetry
+- `docs/archive/` — historical handoff notes and superseded milestone plans
+- `CRUSH.md` — dev rules, self-dev safety, command allowlist
 
 ## Verification
 

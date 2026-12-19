@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import NinaConfig
-from .legacy.providers import embed_text
+from .providers import embed_text
 from .vault import NinaVault
 
 

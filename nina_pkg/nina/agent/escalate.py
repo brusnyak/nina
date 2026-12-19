@@ -1,11 +1,4 @@
-"""escalate: Nina asks a stronger helper agent (Claude Code or Codex, headless, read-only) when she is stuck.
-
-She is meant to run standalone, so she must also know when she cannot: after two failed approaches, a stall or a
-budget stop, she calls this instead of guessing. The helper gets a bounded brief, runs in plan/read-only mode, and its
-answer is returned as text she applies herself. Every call is logged; a daily cap bounds the cost.
-
-Helper order (first found): NINA_HELPER env ("claude" | "codex" | "none"), else claude, else codex.
-Credentials never enter the model-visible environment: claude is started through `fnox exec --only CLAUDE_CODE_OAUTH_TOKEN`."""
+"""escalate: ask a stronger helper agent (Claude Code or Codex, headless, read-only) when stuck."""
 from __future__ import annotations
 
 import json
@@ -17,8 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .keys import clean_env, redact as _redact
-from .types import Tool, ToolCtx
+from ..core.keys import clean_env, redact as _redact
+from ..core.types import Event, Tool, ToolCtx
 
 _TOKEN = re.compile(r"(?i)\b(?:nvapi|sk|ghp|gho|ghs|github_pat|xox[abp]|hf|AKIA|AIza)[-_A-Za-z0-9]{16,}|bearer\s+[A-Za-z0-9._~+/=-]{16,}")
 DAILY_CAP = 6
@@ -30,7 +23,6 @@ BRIEF = ("You are helping Nina, a smaller autonomous coding agent that got stuck
 
 
 def redact(text: str) -> str:
-    """Known env secret values plus token-shaped strings (the helper and the log are outside Nina's trust boundary)."""
     return _TOKEN.sub("[REDACTED]", _redact(text))
 
 
@@ -117,13 +109,8 @@ RESCUE_STOPS = frozenset({"stalled", "budget", "max_steps"})
 
 
 def rescue(turn: Any, prompt: str, ctx: ToolCtx, run_again: Any) -> Any:
-    """After a stalled/budget/max_steps stop, ask the helper once and run one more turn on its advice.
-
-    `run_again(text)` runs a follow-up turn and returns a Turn. Returns the original turn when no rescue applies or the
-    helper is unavailable; otherwise the follow-up turn with tokens/steps summed. Off with NINA_AUTO_ESCALATE=0."""
     import dataclasses
 
-    from .types import Event
     if getattr(turn, "stop", None) not in RESCUE_STOPS or os.environ.get("NINA_AUTO_ESCALATE", "1") == "0":
         return turn
     advice = escalate(ctx, {"question": f"Task: {prompt[:1500]}\nI stopped ({turn.stop}). My own status report:\n{str(turn.text)[:2000]}\n"

@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from nina.core.goals import GoalStore
+from nina.agent.goals import GoalStore
 
 NOW = 1000.0
 

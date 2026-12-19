@@ -1,6 +1,4 @@
-"""Built-in web access, stdlib only: web_search (DuckDuckGo Lite, Wikipedia fallback) and web_fetch (guarded).
-
-No external binary or API key is needed, so a bare VM has the same reach as a laptop."""
+"""Built-in web access, stdlib only: web_search (DuckDuckGo Lite, Wikipedia fallback) and web_fetch (guarded)."""
 from __future__ import annotations
 
 import html
@@ -18,7 +16,7 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Any
 
-from .types import Tool, ToolCtx
+from ..core.types import Tool, ToolCtx
 
 UA = "Mozilla/5.0 (compatible; NinaAgent/1.0)"
 MAX_BYTES = 400_000
@@ -53,7 +51,7 @@ def check_url(url: str) -> str | None:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a: Any, **k: Any) -> None:  # we follow redirects ourselves so each hop is checked
+    def redirect_request(self, *a: Any, **k: Any) -> None:
         return None
 
 
@@ -66,11 +64,10 @@ def _addr_refusal(ip_text: str) -> str | None:
 
 _tl = threading.local()
 DNS_SECONDS = 5.0
-_dns_slots = threading.BoundedSemaphore(8)  # a stuck resolver cannot pile up threads: at most 8 lookups outstanding
+_dns_slots = threading.BoundedSemaphore(8)
 
 
 def _resolve(host: str, port: int) -> list[Any]:
-    """getaddrinfo cannot be interrupted, so run it on a daemon thread and stop waiting after DNS_SECONDS."""
     box: dict[str, Any] = {}
     if not _dns_slots.acquire(blocking=False):
         raise OSError("too many DNS lookups are stuck; try again later")
@@ -81,7 +78,7 @@ def _resolve(host: str, port: int) -> list[Any]:
         except OSError as err:
             box["e"] = err
         finally:
-            _dns_slots.release()  # held until the lookup really finishes, not until we stop waiting
+            _dns_slots.release()
 
     t = threading.Thread(target=work, daemon=True)
     t.start()
@@ -94,7 +91,6 @@ def _resolve(host: str, port: int) -> list[Any]:
 
 
 def _connect_checked(host: str, port: int, timeout: float) -> socket.socket:
-    """Resolve once, validate the addresses actually used, and connect to one of them (defeats DNS rebinding)."""
     last: Exception = OSError(f"cannot resolve {host}")
     for fam, kind, proto, _, sa in _resolve(host, port):
         if not _allow_private():
@@ -121,7 +117,6 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
     def connect(self) -> None:
         sock = _connect_checked(self.host, self.port, self.timeout)
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)  # type: ignore[attr-defined]
-        # TLS wrapping detaches the raw socket; the deadline must shut down the live socket.
         getattr(_tl, "socks", []).append(self.sock)
 
 
@@ -136,15 +131,13 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def _get(url: str, timeout: float = 10.0, want_type: bool = False) -> Any:
-    """GET with no proxy, no auto-redirect, connect-time address validation, a byte cap and a total deadline."""
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,application/json;q=0.9,*/*;q=0.5"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _HTTPHandler, _HTTPSHandler)
     deadline = time.monotonic() + TOTAL_SECONDS
-    truncated = False
     socks: list[socket.socket] = []
     _tl.socks = socks
 
-    def _kill() -> None:  # a trickling server cannot hold the tool past the deadline
+    def _kill() -> None:
         for sk in socks:
             try:
                 sk.shutdown(socket.SHUT_RDWR)
@@ -172,7 +165,7 @@ def _read_body(resp: Any, deadline: float, want_type: bool) -> Any:
         try:
             chunk = resp.read(16384)
         except OSError:
-            truncated = True  # connection killed by the deadline: keep what arrived
+            truncated = True
             break
         if not chunk:
             break
@@ -241,12 +234,13 @@ def parse_ddg(page: str) -> list[dict[str, str]]:
     links, snips = _LINK.findall(page), _SNIP.findall(page)
     out = []
     for i, (href, title) in enumerate(links):
-        out.append({"title": _clean(title), "url": _real_url(href), "snippet": _clean(snips[i]) if i < len(snips) else "",
-                    "source": "duckduckgo"})
+        out.append({"title": _clean(title), "url": _real_url(href), "snippet": _clean(snips[i]) if i < len(snips) else "", "source": "duckduckgo"})
     return out
 
 
 def web_search(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
+    if os.environ.get("NINA_NO_NET") == "1":
+        return {"ok": False, "error": "Network disabled (NINA_NO_NET=1)."}
     q = str(a.get("query") or "").strip()
     if not q:
         return {"ok": False, "error": "query is required"}
@@ -273,6 +267,8 @@ def web_search(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
 
 
 def web_fetch(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
+    if os.environ.get("NINA_NO_NET") == "1":
+        return {"ok": False, "error": "Network disabled (NINA_NO_NET=1)."}
     url = str(a.get("url") or "").strip()
     limit = max(500, min(20000, int(a.get("max_chars") or 8000)))
     for _ in range(MAX_REDIRECTS + 1):

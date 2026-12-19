@@ -14,15 +14,17 @@ from .config import (
     normalize_approval_mode,
     save_config,
 )
+from .agent.checks import run_repo_checks
+from .agent.runner import HeadlessTurnResult, run_headless_turn
 from .daemon import run_pulse_sweep
-from .legacy.kernel import AgentTurnResult, NinaKernel
-from .legacy.providers import (
+from .providers import (
+    clear_provider_cooldowns,
     configured_fallback_chain,
     discover_models,
+    embed_text,
     get_provider_cooldowns,
     resolve_model,
 )
-from .legacy.tools import run_repo_checks
 from .vault import NinaVault
 
 SLASH_SPECS: list[dict[str, str]] = [
@@ -130,16 +132,17 @@ def dispatch_envelope(
     envelope: ChannelEnvelope,
     cfg: NinaConfig | None = None,
     vault: NinaVault | None = None,
-) -> AgentTurnResult:
-    """Route any normalized channel message through the single canonical Nina kernel."""
+) -> HeadlessTurnResult:
+    """Route any normalized channel message through the unified nina.core runtime."""
     active_cfg = cfg or load_config()
     active_vault = vault or NinaVault()
-    kernel = NinaKernel(
-        active_cfg,
+    return run_headless_turn(
+        envelope.text,
+        cfg=active_cfg,
         vault=active_vault,
         session_id=envelope.resolved_session_id(),
+        surface=envelope.channel,
     )
-    return kernel.run_turn(envelope.text, surface=envelope.channel)
 
 
 def dispatch_slash_command(
@@ -390,8 +393,6 @@ def dispatch_slash_command(
 
     if cmd == "/kb":
         import os
-        from .legacy.providers import embed_text
-        from .storage_backends import reindex_kb_embeddings
 
         if not arg:
             return SlashResult(
@@ -403,6 +404,8 @@ def dispatch_slash_command(
                 session_id=session_id,
             )
         if arg.strip().lower() == "reindex":
+            from .storage_backends import reindex_kb_embeddings
+
             res = reindex_kb_embeddings(active_vault, active_cfg)
             return SlashResult(
                 handled=True,
@@ -585,8 +588,6 @@ def dispatch_slash_command(
         )
 
     if cmd == "/cooldowns":
-        from .legacy.providers import clear_provider_cooldowns
-
         if arg.lower() == "clear":
             clear_provider_cooldowns()
             return SlashResult(

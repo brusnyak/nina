@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
-import { Play, Plus, RotateCcw, Search } from "lucide-react";
+import { Check, Play, Plus, RotateCcw, Search, X } from "lucide-react";
 import type {
   BacklogItem,
   DigestParseResponse,
   DigestRunResponse,
+  GoalItem,
   NinaStateResponse,
 } from "../types";
 
@@ -55,8 +56,21 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [search, setSearch] = useState("");
 
+  const [goalTitle, setGoalTitle] = useState("");
+  const [goalAcceptance, setGoalAcceptance] = useState("");
+  const [goalPriority, setGoalPriority] = useState("1");
+  const [addingGoal, setAddingGoal] = useState(false);
+  const [runningIdle, setRunningIdle] = useState(false);
+  const [goalNotice, setGoalNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [outboundChecks, setOutboundChecks] = useState<Record<number, boolean>>({});
+  const [rejectReasons, setRejectReasons] = useState<Record<number, string>>({});
+  const [actingGoalId, setActingGoalId] = useState<number | null>(null);
+
   const backlog = state?.backlog ?? [];
   const digests = state?.digests ?? [];
+  const goals = state?.goals ?? [];
+  const goalProposals = state?.goal_proposals ?? [];
+  const budget = state?.daily_budget;
 
   const counts = useMemo(() => {
     const out = { all: backlog.length, queued: 0, in_progress: 0, done: 0, blocked: 0 };
@@ -182,6 +196,116 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
     }
   }
 
+  async function handleAddGoal(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanTitle = goalTitle.trim();
+    const cleanAcc = goalAcceptance.trim();
+    if (!cleanTitle || !cleanAcc || addingGoal) return;
+    setAddingGoal(true);
+    setGoalNotice(null);
+    try {
+      const res = await fetch("/api/goals/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: cleanTitle,
+          acceptance: cleanAcc,
+          priority: Number(goalPriority) || 0,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; goal_id?: number; error?: string };
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || "Failed to add durable goal");
+      }
+      setGoalTitle("");
+      setGoalAcceptance("");
+      setGoalNotice({ ok: true, text: `Added durable goal #${data.goal_id ?? ""}.` });
+      await onRefreshState();
+    } catch (err) {
+      setGoalNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setAddingGoal(false);
+    }
+  }
+
+  async function handleApproveGoal(g: GoalItem) {
+    if (actingGoalId !== null) return;
+    setActingGoalId(g.id);
+    setGoalNotice(null);
+    try {
+      const res = await fetch(`/api/goals/${g.id}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ yes_outbound: Boolean(outboundChecks[g.id]) }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || "Failed to approve goal proposal");
+      }
+      setGoalNotice({ ok: true, text: `Approved goal #${g.id} for idle execution.` });
+      await onRefreshState();
+    } catch (err) {
+      setGoalNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setActingGoalId(null);
+    }
+  }
+
+  async function handleRejectGoal(g: GoalItem) {
+    if (actingGoalId !== null) return;
+    const reason = (rejectReasons[g.id] || "declined by owner").trim();
+    setActingGoalId(g.id);
+    setGoalNotice(null);
+    try {
+      const res = await fetch(`/api/goals/${g.id}/reject`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || "Failed to reject goal proposal");
+      }
+      setGoalNotice({ ok: true, text: `Rejected proposal #${g.id}.` });
+      await onRefreshState();
+    } catch (err) {
+      setGoalNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setActingGoalId(null);
+    }
+  }
+
+  async function handleRunIdleCycle() {
+    if (runningIdle) return;
+    setRunningIdle(true);
+    setGoalNotice(null);
+    try {
+      const res = await fetch("/api/goals/idle-once", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        report?: { ran?: boolean; why?: string; goal_id?: number; new_proposals?: number };
+        error?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || "Idle cycle failed");
+      }
+      const rep = data.report;
+      setGoalNotice({
+        ok: true,
+        text: `Idle cycle complete: why=${rep?.why || "idle"}${rep?.goal_id ? ` · goal #${rep.goal_id}` : ""} · new proposals=${rep?.new_proposals ?? 0}.`,
+      });
+      await onRefreshState();
+    } catch (err) {
+      setGoalNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setRunningIdle(false);
+    }
+  }
+
   const filterTabs: Array<{ id: StatusFilter; label: string; count: number }> = [
     { id: "all", label: "All", count: counts.all },
     { id: "queued", label: "Queued", count: counts.queued },
@@ -190,6 +314,8 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
     { id: "blocked", label: "Blocked", count: counts.blocked },
   ];
 
+  const budgetPct = budget && budget.cap > 0 ? Math.min(100, Math.round((budget.used / budget.cap) * 100)) : 0;
+
   return (
     <div className="flex-1 overflow-y-auto font-sans">
       <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
@@ -197,13 +323,21 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
         <div className="flex flex-wrap items-end justify-between gap-4 pb-5 border-b" style={{ borderColor: "var(--term-rule)" }}>
           <div>
             <h1 className="font-display text-2xl font-semibold tracking-tight" style={{ textWrap: "balance" }}>
-              Daily Digest &amp; Runway Queue
+              Goals, Daily Digest &amp; Runway
             </h1>
             <p className="mt-1 text-sm" style={{ color: "var(--term-muted)" }}>
-              Ingest raw daily thoughts into the Knowledge Vault, extract prioritized tickets, and execute bounded work with verification.
+              Review eval-gated durable goals, approve proactive intake proposals, and execute Runway tickets with verification.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums">
+            <div>
+              <span style={{ color: "var(--term-muted)" }}>Goals </span>
+              <span className="font-semibold">{goals.length}</span>
+            </div>
+            <div>
+              <span style={{ color: "var(--term-muted)" }}>Proposals </span>
+              <span className="font-semibold" style={{ color: "var(--term-warn)" }}>{goalProposals.length}</span>
+            </div>
             <div>
               <span style={{ color: "var(--term-muted)" }}>Queued </span>
               <span className="font-semibold">{counts.queued}</span>
@@ -212,11 +346,21 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
               <span style={{ color: "var(--term-muted)" }}>Done </span>
               <span className="font-semibold" style={{ color: "var(--term-ok)" }}>{counts.done}</span>
             </div>
-            <div>
-              <span style={{ color: "var(--term-muted)" }}>KB Chunks </span>
-              <span className="font-semibold">{state?.stats?.kb_chunks ?? 0}</span>
-            </div>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={runningIdle}
+                onClick={() => void handleRunIdleCycle()}
+                className="inline-flex items-center gap-1.5 border px-3 py-2 font-sans text-xs font-medium whitespace-nowrap shrink-0 transition-opacity disabled:opacity-45"
+                style={{
+                  backgroundColor: "var(--term-surface)",
+                  borderColor: "var(--term-rule)",
+                  color: "var(--term-fg)",
+                }}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                {runningIdle ? "Running Idle..." : "Run Idle Cycle"}
+              </button>
               <button
                 type="button"
                 disabled={Boolean(runningId) || counts.queued + counts.in_progress === 0}
@@ -247,6 +391,224 @@ export function RunwayView({ state, onRefreshState }: RunwayViewProps) {
             </div>
           </div>
         </div>
+
+        {/* Durable Goals & Intake Proposals */}
+        <section
+          className="mt-6 border p-5 space-y-4"
+          style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b" style={{ borderColor: "var(--term-rule)" }}>
+            <div>
+              <h2 className="font-display text-base font-semibold">Durable Goals &amp; Intake Proposals</h2>
+              <p className="text-xs" style={{ color: "var(--term-muted)" }}>
+                Supervisor verifies every cmd: acceptance criterion externally against a clean file snapshot.
+              </p>
+            </div>
+            {budget && (
+              <div className="min-w-[240px] space-y-1 font-mono text-[11px] tabular-nums">
+                <div className="flex items-center justify-between gap-4">
+                  <span style={{ color: "var(--term-muted)" }}>Daily Budget ({budget.day})</span>
+                  <span>
+                    {budget.used.toLocaleString()} / {budget.cap.toLocaleString()} tok ({budget.remaining.toLocaleString()} left)
+                  </span>
+                </div>
+                <div className="h-1.5 w-full border" style={{ backgroundColor: "var(--term-bg)", borderColor: "var(--term-rule)" }}>
+                  <div
+                    className="h-full"
+                    style={{
+                      width: `${budgetPct}%`,
+                      backgroundColor: budgetPct > 85 ? "var(--term-warn)" : "var(--term-accent)",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {goalNotice && (
+            <p className="text-xs" style={{ color: goalNotice.ok ? "var(--term-ok)" : "var(--term-err)" }}>
+              {goalNotice.text}
+            </p>
+          )}
+
+          <form onSubmit={handleAddGoal} className="grid grid-cols-1 gap-3 md:grid-cols-12 items-end">
+            <div className="md:col-span-4 space-y-1">
+              <label htmlFor="goal-title" className="block text-xs font-medium" style={{ color: "var(--term-muted)" }}>
+                Goal Title
+              </label>
+              <input
+                id="goal-title"
+                type="text"
+                value={goalTitle}
+                onChange={(e) => setGoalTitle(e.target.value)}
+                placeholder="Fix parser edge case"
+                maxLength={200}
+                className="w-full border px-3 py-1.5 text-xs focus:outline-none"
+                style={{ backgroundColor: "var(--term-bg)", borderColor: "var(--term-rule)", color: "var(--term-fg)" }}
+              />
+            </div>
+            <div className="md:col-span-5 space-y-1">
+              <label htmlFor="goal-acceptance" className="block text-xs font-medium" style={{ color: "var(--term-muted)" }}>
+                Acceptance Criterion
+              </label>
+              <input
+                id="goal-acceptance"
+                type="text"
+                value={goalAcceptance}
+                onChange={(e) => setGoalAcceptance(e.target.value)}
+                placeholder="cmd: python3 -m unittest discover -s nina_pkg/tests"
+                maxLength={500}
+                className="w-full border px-3 py-1.5 font-mono text-xs focus:outline-none"
+                style={{ backgroundColor: "var(--term-bg)", borderColor: "var(--term-rule)", color: "var(--term-fg)" }}
+              />
+            </div>
+            <div className="md:col-span-1 space-y-1">
+              <label htmlFor="goal-priority" className="block text-xs font-medium" style={{ color: "var(--term-muted)" }}>
+                Priority
+              </label>
+              <input
+                id="goal-priority"
+                type="number"
+                min={-10}
+                max={100}
+                value={goalPriority}
+                onChange={(e) => setGoalPriority(e.target.value)}
+                className="w-full border px-2 py-1.5 font-mono text-xs tabular-nums focus:outline-none"
+                style={{ backgroundColor: "var(--term-bg)", borderColor: "var(--term-rule)", color: "var(--term-fg)" }}
+              />
+            </div>
+            <div className="md:col-span-2">
+              <button
+                type="submit"
+                disabled={addingGoal || !goalTitle.trim() || !goalAcceptance.trim()}
+                className="w-full inline-flex items-center justify-center gap-1.5 border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-45"
+                style={{ backgroundColor: "var(--term-bg)", borderColor: "var(--term-fg)", color: "var(--term-fg)" }}
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                {addingGoal ? "Adding..." : "Add Goal"}
+              </button>
+            </div>
+          </form>
+
+          {goalProposals.length > 0 && (
+            <div className="pt-3 border-t space-y-2" style={{ borderColor: "var(--term-rule)" }}>
+              <div className="text-xs font-medium" style={{ color: "var(--term-warn)" }}>
+                Intake Proposals Awaiting Sign-Off ({goalProposals.length})
+              </div>
+              <div className="divide-y" style={{ borderColor: "var(--term-rule)" }}>
+                {goalProposals.map((g) => (
+                  <div key={g.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-medium">
+                        #{g.id} {g.title}
+                        <span className="ml-2 font-mono text-[11px]" style={{ color: "var(--term-muted)" }}>
+                          {g.provenance} · p{g.priority}
+                          {g.needs_owner ? " · outbound action" : ""}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[11px] truncate" style={{ color: "var(--term-muted)" }}>
+                        {g.acceptance}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {g.needs_owner === 1 && (
+                        <label className="inline-flex items-center gap-1 text-[11px]" style={{ color: "var(--term-warn)" }}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(outboundChecks[g.id])}
+                            onChange={(e) => setOutboundChecks((prev) => ({ ...prev, [g.id]: e.target.checked }))}
+                          />
+                          outbound ok
+                        </label>
+                      )}
+                      <input
+                        type="text"
+                        value={rejectReasons[g.id] ?? ""}
+                        onChange={(e) => setRejectReasons((prev) => ({ ...prev, [g.id]: e.target.value }))}
+                        placeholder="reject reason"
+                        aria-label={`Reject reason for goal ${g.id}`}
+                        className="w-32 border px-2 py-1 text-[11px] focus:outline-none"
+                        style={{ backgroundColor: "var(--term-bg)", borderColor: "var(--term-rule)", color: "var(--term-fg)" }}
+                      />
+                      <button
+                        type="button"
+                        disabled={actingGoalId !== null || (g.needs_owner === 1 && !outboundChecks[g.id])}
+                        onClick={() => void handleApproveGoal(g)}
+                        className="inline-flex items-center gap-1 border px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-45"
+                        style={{ borderColor: "var(--term-ok)", color: "var(--term-ok)" }}
+                      >
+                        <Check className="h-3 w-3" aria-hidden="true" />
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actingGoalId !== null}
+                        onClick={() => void handleRejectGoal(g)}
+                        className="inline-flex items-center gap-1 border px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-45"
+                        style={{ borderColor: "var(--term-err)", color: "var(--term-err)" }}
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {goals.length === 0 ? (
+            <p className="text-xs pt-1" style={{ color: "var(--term-muted)" }}>
+              No durable goals queued yet. Add a goal above or run an idle intake cycle.
+            </p>
+          ) : (
+            <div className="overflow-x-auto border-t pt-2" style={{ borderColor: "var(--term-rule)" }}>
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b font-mono text-[11px]" style={{ borderColor: "var(--term-rule)", color: "var(--term-muted)" }}>
+                    <th className="py-2 pr-3 font-medium">ID</th>
+                    <th className="py-2 pr-3 font-medium">Status</th>
+                    <th className="py-2 pr-3 font-medium">Title &amp; Acceptance</th>
+                    <th className="py-2 pr-3 font-medium">Source</th>
+                    <th className="py-2 text-right font-medium">Attempts</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y" style={{ borderColor: "var(--term-rule)" }}>
+                  {goals.slice(0, 12).map((g) => (
+                    <tr key={g.id}>
+                      <td className="py-2 pr-3 font-mono tabular-nums">#{g.id}</td>
+                      <td
+                        className="py-2 pr-3 font-mono whitespace-nowrap"
+                        style={{
+                          color:
+                            g.status === "done"
+                              ? "var(--term-ok)"
+                              : g.status === "blocked"
+                                ? "var(--term-err)"
+                                : "var(--term-warn)",
+                        }}
+                      >
+                        {g.status}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <div className="font-medium">{g.title}</div>
+                        <div className="font-mono text-[11px] truncate max-w-xl" style={{ color: "var(--term-muted)" }}>
+                          {g.acceptance}
+                          {g.evidence ? ` · ✓ ${g.evidence.slice(0, 120)}` : ""}
+                          {g.blocker ? ` · blocker: ${g.blocker.slice(0, 120)}` : ""}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap" style={{ color: "var(--term-muted)" }}>
+                        {g.provenance} · p{g.priority}
+                      </td>
+                      <td className="py-2 text-right font-mono tabular-nums">{g.attempts}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
 
         {/* Two-column Runway workspace */}
         <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">

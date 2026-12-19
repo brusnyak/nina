@@ -1,11 +1,4 @@
-"""api_call: authenticated HTTP to services the owner has allowlisted (local app APIs, SaaS REST), stdlib only.
-
-web_fetch stays the anonymous public-web GET. This is the other half of "reach any app": POST/PUT/PATCH/DELETE with JSON,
-secrets by env-var NAME only (never values in args or output), host allowlist, bounded response. It is an exec-risk tool,
-so every call goes through before_tool.
-
-Allowlist: NINA_API_HOSTS (comma list of host or host:port) plus <NINA_HOME>/api_hosts.json (a JSON list). Loopback is NOT
-implicitly allowed: a local app must be listed so the owner chose it."""
+"""api_call: authenticated HTTP to allowlisted services (local app APIs, SaaS REST), stdlib only."""
 from __future__ import annotations
 
 import json
@@ -17,8 +10,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .keys import KEY_NAME, redact
-from .types import Tool, ToolCtx
+from ..core.keys import KEY_NAME, redact
+from ..core.types import Tool, ToolCtx
 
 METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
 MAX_BYTES = 20_000
@@ -39,7 +32,7 @@ def allowed_hosts() -> set[str]:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a, **k):  # a redirect could carry the credential to another host
+    def redirect_request(self, *a, **k):
         return None
 
 

@@ -12,13 +12,7 @@ from typing import TextIO
 
 
 class StdinSteer:
-    """One-shot daemon reader. Deactivate before handing the stream to the REPL.
-
-    Descriptor reads consume one byte at a time so TextIO buffering cannot steal
-    later prompt lines. StringIO is supported for callers without a descriptor;
-    arbitrary blocking streams without a descriptor cannot be stopped safely.
-    The caller owns the stream: stop() joins the thread but never closes stdin.
-    """
+    """One-shot daemon reader. Deactivate before handing the stream to the REPL."""
 
     def __init__(self, stream: TextIO | None = None) -> None:
         self._stream = sys.stdin if stream is None else stream
@@ -74,7 +68,6 @@ class StdinSteer:
                 if self._fd is not None and not select.select([self._fd], [], [], 0.05)[0]:
                     continue
                 with self._condition:
-                    # set_active(False) waits for any current read to finish.
                     if self._stopped:
                         return
                     if not self._active:

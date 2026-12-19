@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from nina.core.commands import COMMANDS, ReplState, handle, help_text  # noqa: E402
+from nina.agent.commands import COMMANDS, ReplState, handle, help_text  # noqa: E402
 
 
 def mk(tmp: str) -> ReplState:

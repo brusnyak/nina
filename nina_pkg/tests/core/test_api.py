@@ -12,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from nina.core.api import api_call  # noqa: E402
+from nina.agent.api import api_call  # noqa: E402
 from nina.core.types import ToolCtx  # noqa: E402
 
 SEEN: list[dict] = []

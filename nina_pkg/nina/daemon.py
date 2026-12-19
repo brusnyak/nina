@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import NinaConfig, get_api_key_for_provider
-from .legacy.providers import chat_completion
+from .agent.checks import run_repo_checks
+from .agent.web import web_search
+from .config import NinaConfig, core_home, get_api_key_for_provider, mask_secrets
+from .core.types import ToolCtx
+from .providers import chat_completion
 from .telegram_bridge import TelegramBotBridge
-from .legacy.tools import run_repo_checks, tool_web_search
 from .vault import NinaVault
 
 
@@ -51,7 +53,7 @@ def _fetch_watcher_snapshot(
         return (digest[:280], None, urgent)
 
     if kind == "ai_topic" and target.strip():
-        search_res = tool_web_search(target, max_results=3)
+        search_res = web_search(ToolCtx(workdir=workdir), {"query": target, "max_results": 3})
         items = search_res.get("results") or []
         if items:
             top = items[0]
@@ -60,7 +62,7 @@ def _fetch_watcher_snapshot(
         return None
 
     if kind == "github_repo" and "/" in target:
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "nina-evi-daemon/0.3"}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "nina-evi-daemon/0.4"}
         gh_tok = os.environ.get("GITHUB_TOKEN", "").strip()
         if gh_tok:
             headers["Authorization"] = f"Bearer {gh_tok}"
@@ -262,18 +264,66 @@ def run_pulse_sweep(
     return logs
 
 
+def run_idle_cycle(
+    cfg: NinaConfig,
+    vault: NinaVault | None = None,
+    *,
+    daily_tokens: int = 300_000,
+    execute_goals: bool = True,
+) -> dict[str, Any]:
+    """Run proactive goal intake (to proposals) and at most one bounded GoalStore step."""
+    from .agent.goals import GoalStore
+    from .agent.idle import make_verifier, run_once
+    from .agent.intake import run_intake
+    from .agent.runner import run_headless_turn
+
+    home = core_home()
+    workdir = cfg.resolved_workdir()
+    store = GoalStore(home / "goals.db")
+    proposed = run_intake(store, workdir)
+    if not execute_goals or not get_api_key_for_provider(cfg.provider):
+        return {"ran": False, "why": "intake_only" if execute_goals else "skipped", "new_proposals": proposed}
+
+    def goal_turn(g: dict[str, Any]) -> tuple[str, int]:
+        prompt = (
+            f"Work on this goal. Title: {g['title']}\n"
+            f"Acceptance (checked by supervisor, not by you): {g['acceptance']}\n"
+            f"Next action hint: {g.get('next_action') or 'none'}\n"
+            "Do the work with your tools, then report in 3 lines."
+        )
+        res = run_headless_turn(
+            prompt,
+            cfg=cfg,
+            vault=vault,
+            workdir=workdir,
+            home=home,
+            session_id=f"goal-{g['id']}",
+            surface="daemon",
+            token_budget=60_000,
+        )
+        return res.content, res.tokens_used
+
+    rep = run_once(store, time.time(), daily_tokens, time.strftime("%Y-%m-%d"), goal_turn, make_verifier(workdir))
+    rep["new_proposals"] = proposed
+    return rep
+
+
 def run_daemon_loop(cfg: NinaConfig, vault: NinaVault, interval_seconds: int = 300) -> None:
-    print(f"Nina proactive EVI daemon active (interval={interval_seconds}s, threshold={cfg.evi_threshold}). Ctrl+C to stop.")
+    print(f"Nina proactive EVI + Goal daemon active (interval={interval_seconds}s, threshold={cfg.evi_threshold}). Ctrl+C to stop.")
     while True:
         try:
             logs = run_pulse_sweep(cfg, vault, force=False, notify_telegram=True)
             dispatched = sum(1 for item in logs if item.get("dispatched"))
-            if logs:
-                print(f"[{datetime.now().strftime('%H:%M:%S')}] Checked {len(logs)} watcher(s), dispatched {dispatched} alert(s).")
+            idle_rep = run_idle_cycle(cfg, vault, execute_goals=True)
+            if logs or idle_rep.get("ran") or idle_rep.get("new_proposals"):
+                print(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] Checked {len(logs)} watcher(s), "
+                    f"dispatched {dispatched} alert(s), idle={idle_rep.get('why')}."
+                )
             time.sleep(max(15, interval_seconds))
         except KeyboardInterrupt:
             print("\nNina daemon stopped.")
             break
         except Exception as err:
-            print(f"[daemon retry] {err}")
+            print(f"[daemon retry] {mask_secrets(str(err))}")
             time.sleep(10)

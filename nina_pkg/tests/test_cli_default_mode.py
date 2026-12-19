@@ -14,42 +14,36 @@ from nina import cli
 
 
 class TestDefaultMode(unittest.TestCase):
-    """Default turns route to the core runtime; legacy kernel/TUI are explicit opt-in."""
+    """All default and chat invocations route cleanly to the unified core runtime."""
 
-    def _run(self, argv: list[str]) -> tuple[int, int, int]:
+    def _run(self, argv: list[str]) -> int:
         with tempfile.TemporaryDirectory() as home, patch.dict("os.environ", {"NINA_HOME": home}):
             with patch.object(cli, "run_core", return_value=0) as core, \
-                 patch.object(cli, "run_repl", return_value=0) as repl, \
-                 patch("nina.legacy.tui.NinaTui") as tui, \
                  patch.object(sys.stdin, "isatty", return_value=True), \
                  patch.object(sys.stdout, "isatty", return_value=True):
                 cli.main(argv)
-                return core.call_count, repl.call_count, tui.call_count
+                return core.call_count
 
     def test_bare_nina_uses_core(self) -> None:
-        self.assertEqual(self._run([]), (1, 0, 0))
+        self.assertEqual(self._run([]), 1)
 
     def test_chat_uses_core(self) -> None:
-        self.assertEqual(self._run(["chat"]), (1, 0, 0))
-        self.assertEqual(self._run(["chat", "-p", "ping"]), (1, 0, 0))
+        self.assertEqual(self._run(["chat"]), 1)
+        self.assertEqual(self._run(["chat", "-p", "ping"]), 1)
 
-    def test_help_advertises_plain_nina(self) -> None:
+    def test_help_advertises_unified_core(self) -> None:
         output = StringIO()
         with redirect_stdout(output), self.assertRaises(SystemExit) as exc:
             cli.main(["--help"])
         self.assertEqual(exc.exception.code, 0)
-        self.assertNotIn(",chat,", output.getvalue())
-        self.assertNotIn("Launch interactive Nina CLI", output.getvalue())
+        text = output.getvalue()
+        self.assertNotIn("--legacy", text)
+        self.assertNotIn("--tui", text)
+        self.assertNotIn("--repl", text)
+        self.assertIn("Nina Standalone Autonomous Agent CLI", text)
 
     def test_prompt_uses_core(self) -> None:
-        self.assertEqual(self._run(["-p", "ping"]), (1, 0, 0))
-
-    def test_tui_flag_opts_in_to_legacy(self) -> None:
-        self.assertEqual(self._run(["--tui"]), (0, 0, 1))
-        self.assertEqual(self._run(["chat", "--tui"]), (0, 0, 1))
-
-    def test_legacy_flag_opts_in_to_old_kernel(self) -> None:
-        self.assertEqual(self._run(["--legacy"]), (0, 1, 0))
+        self.assertEqual(self._run(["-p", "ping"]), 1)
 
     def test_core_args_are_forwarded(self) -> None:
         calls: list[list[str]] = []

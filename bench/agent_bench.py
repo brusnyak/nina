@@ -80,7 +80,7 @@ def agent_cmd(name: str, prompt: str, cwd: Path, model: str, home: Path, key: st
             f'model:\n  provider: "nim"\n  default: "{model}"\n  base_url: ""\nworkdir: ""\nmax_steps: 16\n', encoding="utf-8"
         )
         env.update(NINA_HOME=str(home), PYTHONPATH=str(ROOT / "nina_pkg"))
-        return [sys.executable, "-m", "nina.cli", "--legacy", "--workdir", str(cwd), "-p", prompt], env
+        return [sys.executable, "-m", "nina.cli", "--workdir", str(cwd), "-p", prompt], env
     if name == "core":
         env["PYTHONPATH"] = str(ROOT / "nina_pkg")
         return [sys.executable, "-m", "nina.core", "--workdir", str(cwd), "--home", str(home), "--model", model,

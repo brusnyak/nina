@@ -12,7 +12,10 @@ const PORT = 3000;
 const ROOT_DIR = process.cwd();
 const NINA_PKG_DIR = path.resolve(ROOT_DIR, "nina_pkg");
 const ALLOWED_PROVIDERS = new Set(["", "nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"]);
+const ALLOWED_APPROVALS = new Set(["", "auto", "prompt", "plan"]);
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,64}$/;
+const SAFE_MODEL_RE = /^[a-zA-Z0-9_./:-]{1,128}$/;
+const INT_ID_RE = /^\d{1,12}$/;
 
 function resolveBackupsDir(): string {
   const ninaHome = process.env.NINA_HOME
@@ -388,7 +391,106 @@ async function startServer() {
       const data = await runBridge(args, 20_000);
       res.json(data);
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.get("/api/models/catalog", async (_req, res) => {
+    try {
+      const data = await runBridge(["models-catalog"], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.get("/api/goals", async (_req, res) => {
+    try {
+      const data = await runBridge(["goals-list"], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.post("/api/goals/add", async (req, res) => {
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    const acceptance = typeof req.body?.acceptance === "string" ? req.body.acceptance.trim() : "";
+    const provenance = typeof req.body?.provenance === "string" && req.body.provenance.trim()
+      ? req.body.provenance.trim().slice(0, 120)
+      : "web";
+    const rawPriority = Number(req.body?.priority ?? 0);
+    const priority = Number.isFinite(rawPriority) ? Math.max(-10, Math.min(100, Math.round(rawPriority))) : 0;
+    if (!title || title.length > 200) {
+      res.status(400).json({ error: "Goal title must be between 1 and 200 characters." });
+      return;
+    }
+    if (!acceptance || acceptance.length > 500) {
+      res.status(400).json({ error: "Goal acceptance criteria must be between 1 and 500 characters." });
+      return;
+    }
+    try {
+      const data = await runBridge(
+        ["goal-add", "--title", title, "--acceptance", acceptance, "--provenance", provenance, "--priority", String(priority)],
+        15_000,
+      );
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.post("/api/goals/:id/approve", async (req, res) => {
+    const id = String(req.params.id || "").trim();
+    const yesOutbound = Boolean(req.body?.yes_outbound);
+    if (!INT_ID_RE.test(id)) {
+      res.status(400).json({ error: "Invalid goal identifier." });
+      return;
+    }
+    try {
+      const args = ["goal-approve", "--id", id];
+      if (yesOutbound) args.push("--yes-outbound");
+      const data = await runBridge(args, 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.post("/api/goals/:id/reject", async (req, res) => {
+    const id = String(req.params.id || "").trim();
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+    if (!INT_ID_RE.test(id)) {
+      res.status(400).json({ error: "Invalid goal identifier." });
+      return;
+    }
+    if (!reason || reason.length > 300) {
+      res.status(400).json({ error: "Rejection reason must be between 1 and 300 characters." });
+      return;
+    }
+    try {
+      const data = await runBridge(["goal-reject", "--id", id, "--reason", reason], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.post("/api/goals/idle-once", async (req, res) => {
+    const provider = typeof req.body?.provider === "string" ? req.body.provider.trim() : "";
+    const rawTokens = Number(req.body?.daily_tokens ?? 300_000);
+    const dailyTokens = Number.isFinite(rawTokens) ? Math.max(1000, Math.min(2_000_000, Math.round(rawTokens))) : 300_000;
+    if (!ALLOWED_PROVIDERS.has(provider)) {
+      res.status(400).json({ error: "Unsupported provider selection." });
+      return;
+    }
+    try {
+      const args = ["idle-once", "--daily-tokens", String(dailyTokens)];
+      if (provider) args.push("--provider", provider);
+      const data = await runBridge(args, 120_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
     }
   });
 
@@ -474,6 +576,8 @@ async function startServer() {
   app.post("/api/turn", async (req, res) => {
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
     const provider = typeof req.body?.provider === "string" ? req.body.provider.trim() : "";
+    const model = typeof req.body?.model === "string" ? req.body.model.trim() : "";
+    const approve = typeof req.body?.approve === "string" ? req.body.approve.trim() : "";
     const session = typeof req.body?.session === "string" ? req.body.session.trim() : "studio_main";
     if (!prompt || prompt.length > 8000) {
       res.status(400).json({ error: "Prompt must be between 1 and 8000 characters." });
@@ -481,6 +585,14 @@ async function startServer() {
     }
     if (!ALLOWED_PROVIDERS.has(provider)) {
       res.status(400).json({ error: "Unsupported provider selection." });
+      return;
+    }
+    if (model && !SAFE_MODEL_RE.test(model)) {
+      res.status(400).json({ error: "Invalid model identifier." });
+      return;
+    }
+    if (!ALLOWED_APPROVALS.has(approve)) {
+      res.status(400).json({ error: "Unsupported approval mode." });
       return;
     }
     if (!SAFE_ID_RE.test(session)) {
@@ -490,16 +602,20 @@ async function startServer() {
     try {
       const args = ["turn", "--prompt", prompt, "--surface", "terminal", "--session", session];
       if (provider) args.push("--provider", provider);
+      if (model) args.push("--model", model);
+      if (approve) args.push("--approve", approve);
       const data = await runBridge(args, 120_000);
       res.json(data);
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
     }
   });
 
   app.post("/api/turn/stream", (req, res) => {
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
     const provider = typeof req.body?.provider === "string" ? req.body.provider.trim() : "";
+    const model = typeof req.body?.model === "string" ? req.body.model.trim() : "";
+    const approve = typeof req.body?.approve === "string" ? req.body.approve.trim() : "";
     const session = typeof req.body?.session === "string" ? req.body.session.trim() : "studio_main";
     if (!prompt || prompt.length > 8000) {
       res.status(400).json({ error: "Prompt must be between 1 and 8000 characters." });
@@ -507,6 +623,14 @@ async function startServer() {
     }
     if (!ALLOWED_PROVIDERS.has(provider)) {
       res.status(400).json({ error: "Unsupported provider selection." });
+      return;
+    }
+    if (model && !SAFE_MODEL_RE.test(model)) {
+      res.status(400).json({ error: "Invalid model identifier." });
+      return;
+    }
+    if (!ALLOWED_APPROVALS.has(approve)) {
+      res.status(400).json({ error: "Unsupported approval mode." });
       return;
     }
     if (!SAFE_ID_RE.test(session)) {
@@ -530,6 +654,8 @@ async function startServer() {
 
     const args = ["-u", "-m", "nina.bridge", "turn", "--prompt", prompt, "--surface", "terminal", "--session", session, "--stream"];
     if (provider) args.push("--provider", provider);
+    if (model) args.push("--model", model);
+    if (approve) args.push("--approve", approve);
 
     const child = spawn("python3", args, {
       cwd: ROOT_DIR,

@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 
-from .types import Tool
+from ..core.types import Tool
 
 LOG = logging.getLogger(__name__)
 MAX_WIRE = 4 * 1024 * 1024
@@ -104,7 +104,6 @@ class _Server:
         wire = json.dumps(message).encode() + b"\n"
         if len(wire) > MAX_WIRE:
             raise MCPError("MCP request too large")
-        # Nonblocking writes share the request deadline, including unresponsive readers.
         fd = self.process.stdin.fileno()
         os.set_blocking(fd, False)
         deadline = time.monotonic() + self.timeout
@@ -138,7 +137,7 @@ class _Server:
                             raise MCPError("MCP timeout")
                         continue
                     if "error" in message:
-                        raise MCPError("MCP RPC error")  # peer error text may contain secrets
+                        raise MCPError("MCP RPC error")
                     result = message.get("result")
                     if not isinstance(result, dict):
                         raise MCPError("invalid MCP result")

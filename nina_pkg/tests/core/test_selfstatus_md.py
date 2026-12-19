@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from nina.core.mdrender import render_md  # noqa: E402
+from nina.agent.mdrender import render_md  # noqa: E402
 from nina.core.tools_core import self_status_tool  # noqa: E402
 from nina.core.types import ToolCtx  # noqa: E402
 from nina.core import models  # noqa: E402

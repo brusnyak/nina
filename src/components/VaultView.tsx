@@ -3,8 +3,17 @@ import { Download, RefreshCw, RotateCcw, Search, ShieldCheck } from "lucide-reac
 import type {
   BackupResponse,
   KbChunkItem,
+  ModelTaskStats,
   NinaStateResponse,
 } from "../types";
+
+const MODEL_TASK_CLASSES = ["chat", "explain", "edit", "fix", "plan"] as const;
+
+function formatTaskStat(st?: ModelTaskStats): string {
+  if (!st || !st.runs) return "—";
+  const avgTok = st.tok_n > 0 ? Math.round(st.tok_sum / st.tok_n) : 0;
+  return `${st.ok}/${st.runs}${avgTok > 0 ? ` · ~${avgTok}t` : ""}`;
+}
 
 interface VaultViewProps {
   state: NinaStateResponse | null;
@@ -176,6 +185,14 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
   const pendingProposals = (state?.proposals ?? []).filter((p) => p.status === "pending");
   const checkpoints = state?.checkpoints ?? [];
   const watchers = state?.watchers ?? [];
+  const eviLogs = state?.evi_logs ?? [];
+  const catalog = state?.models_catalog;
+  const catalogRows = Object.values(catalog?.models ?? {}).sort((a, b) => {
+    const aRuns = Object.values(a.stats || {}).reduce((acc, s) => acc + (s?.runs || 0), 0);
+    const bRuns = Object.values(b.stats || {}).reduce((acc, s) => acc + (s?.runs || 0), 0);
+    if (bRuns !== aRuns) return bRuns - aRuns;
+    return a.id.localeCompare(b.id);
+  });
 
   const providerKeys = [
     { name: "NVIDIA NIM", active: Boolean(state?.has_nvidia_key) },
@@ -395,6 +412,77 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
                 </div>
               )}
             </section>
+
+            {/* Measured Model Matrix */}
+            <section
+              className="border p-5 space-y-3"
+              style={{ backgroundColor: "var(--term-surface)", borderColor: "var(--term-rule)" }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: "var(--term-rule)" }}>
+                <div>
+                  <h2 className="font-display text-base font-semibold">Measured Model Routing Matrix</h2>
+                  <p className="text-xs" style={{ color: "var(--term-muted)" }}>
+                    Per-task pass rate and token efficiency persisted in models.json (default: {catalog?.default || state?.model || "auto"}).
+                  </p>
+                </div>
+                <span className="font-mono text-xs tabular-nums" style={{ color: "var(--term-muted)" }}>
+                  {catalogRows.length} models
+                </span>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b font-mono text-[11px]" style={{ borderColor: "var(--term-rule)", color: "var(--term-muted)" }}>
+                      <th className="py-2 pr-3 font-medium">Model</th>
+                      <th className="py-2 pr-2 font-medium">Tools</th>
+                      {MODEL_TASK_CLASSES.map((cls) => (
+                        <th key={cls} className="py-2 px-2 text-right font-medium uppercase">
+                          {cls}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y font-mono text-[11px] tabular-nums" style={{ borderColor: "var(--term-rule)" }}>
+                    {catalogRows.map((m) => {
+                      const isDef = catalog?.default === m.id;
+                      return (
+                        <tr key={m.id}>
+                          <td className="py-2 pr-3 font-medium">
+                            <span style={{ color: isDef ? "var(--term-accent)" : "var(--term-fg)" }}>
+                              {m.id}
+                            </span>
+                            {isDef && (
+                              <span className="ml-2" style={{ color: "var(--term-muted)" }}>
+                                (default)
+                              </span>
+                            )}
+                          </td>
+                          <td
+                            className="py-2 pr-2"
+                            style={{
+                              color:
+                                m.tools === true
+                                  ? "var(--term-ok)"
+                                  : m.tools === false
+                                    ? "var(--term-err)"
+                                    : "var(--term-muted)",
+                            }}
+                          >
+                            {m.tools === true ? "yes" : m.tools === false ? "no" : "?"}
+                          </td>
+                          {MODEL_TASK_CLASSES.map((cls) => (
+                            <td key={cls} className="py-2 px-2 text-right whitespace-nowrap" style={{ color: m.stats?.[cls]?.runs ? "var(--term-fg)" : "var(--term-muted)" }}>
+                              {formatTaskStat(m.stats?.[cls])}
+                            </td>
+                          ))}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </div>
 
           {/* Right Column: Provider Failover, Checkpoints, Watchers */}
@@ -558,6 +646,23 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
                   </div>
                 ))}
               </div>
+              {eviLogs.length > 0 && (
+                <div className="pt-3 border-t space-y-1.5" style={{ borderColor: "var(--term-rule)" }}>
+                  <div className="text-xs font-medium" style={{ color: "var(--term-muted)" }}>
+                    Recent EVI Decisions
+                  </div>
+                  {eviLogs.slice(0, 5).map((log) => (
+                    <div key={log.id} className="flex items-start justify-between gap-2 text-[11px] font-mono tabular-nums">
+                      <span className="truncate" style={{ color: log.dispatched ? "var(--term-warn)" : "var(--term-muted)" }}>
+                        [{log.evi_score.toFixed(2)}] {log.watcher_label}: {log.summary}
+                      </span>
+                      <span className="shrink-0" style={{ color: "var(--term-muted)" }}>
+                        {formatShortTime(log.timestamp)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
 
             {/* Channel & Daemon Readiness */}

@@ -1,4 +1,4 @@
-"""Tiny Markdown-to-terminal renderer (stdlib only). Headings, bold, inline code, bullets, fenced code, tables."""
+"""Tiny Markdown-to-terminal renderer (stdlib only)."""
 from __future__ import annotations
 
 import re

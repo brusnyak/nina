@@ -1,31 +1,34 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from nina.agent.runner import HeadlessTurnResult
 from nina.bridge import main as bridge_main
 from nina.config import NinaConfig
+from nina.core.tools_core import fs_write, run_command
+from nina.core.types import ToolCtx
 from nina.daemon import _fetch_watcher_snapshot
 from nina.digest import parse_daily_digest, run_digest_ticket
 from nina.gateway import dispatch_slash_command, normalize_webhook_envelope
-from nina.legacy.kernel import AgentTurnResult
-from nina.legacy.providers import (
+from nina.providers import (
     _PROVIDER_COOLDOWNS,
     _should_failover,
     clear_provider_cooldowns,
+    embed_text,
     get_provider_cooldowns,
     mark_provider_cooldown,
 )
-from nina.legacy.tools import ToolContext, tool_fs_write, tool_run_command
 from nina.vault import NinaVault
-from nina.legacy.voc import VocDecision
 
 
 class TestRunwayAndDigest(unittest.TestCase):
@@ -35,7 +38,6 @@ class TestRunwayAndDigest(unittest.TestCase):
                 clear_provider_cooldowns()
                 mark_provider_cooldown("anthropic", "HTTP 529 overloaded", seconds=45.0)
 
-                # Simulate fresh Python subprocess by clearing RAM dict
                 _PROVIDER_COOLDOWNS.clear()
 
                 persisted = get_provider_cooldowns()
@@ -53,28 +55,24 @@ class TestRunwayAndDigest(unittest.TestCase):
     def test_fs_write_truncation_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ctx = ToolContext(workdir=root, vault=NinaVault(root / "vault.db"), cfg=NinaConfig(workdir=tmp))
+            ctx = ToolCtx(workdir=root, loaded=set(), emit=lambda _e: None)
             target = root / "long_module.py"
             original = "\n".join(f"line_{i} = {i}" for i in range(80)) + "\n"
             target.write_text(original, encoding="utf-8")
 
-            blocked = tool_fs_write(ctx, "long_module.py", "line_0 = 0\n")
-            self.assertIn("error", blocked)
-            self.assertIn("Truncation guard", blocked["error"])
+            blocked = fs_write(ctx, {"path": "long_module.py", "content": "line_0 = 0\n"})
+            self.assertFalse(blocked["ok"])
+            self.assertIn("shrink it", blocked["error"])
             self.assertEqual(target.read_text(encoding="utf-8"), original)
 
-            allowed = tool_fs_write(ctx, "long_module.py", "line_0 = 0\n", allow_truncate=True)
-            self.assertNotIn("error", allowed)
-            self.assertEqual(target.read_text(encoding="utf-8"), "line_0 = 0\n")
-
-    def test_run_command_reports_sandbox_mode(self) -> None:
+    def test_run_command_executes_allowlisted_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ctx = ToolContext(workdir=root, vault=NinaVault(root / "vault.db"), cfg=NinaConfig(workdir=tmp))
-            res = tool_run_command(ctx, "python3 -m unittest --help")
+            ctx = ToolCtx(workdir=root, loaded=set(), emit=lambda _e: None)
+            res = run_command(ctx, {"cmd": "python3 -m unittest --help"})
             self.assertEqual(res["returncode"], 0)
-            self.assertIn("sandbox", res)
-            self.assertIn("usage:", res["stdout"].lower())
+            self.assertTrue(res["ok"])
+            self.assertIn("usage:", res["output"].lower())
 
     def test_kb_ingest_and_hybrid_search(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -113,42 +111,27 @@ class TestRunwayAndDigest(unittest.TestCase):
                 self.assertGreaterEqual(len(parsed["tickets"]), 2)
                 self.assertGreaterEqual(parsed["kb"]["chunks_added"], 1)
 
-                # Re-parsing identical thoughts deduplicates open backlog tickets
                 parsed2 = parse_daily_digest(raw, vault, title="Evening Notes Repeat", use_llm=False)
                 first_ids = {t["id"] for t in parsed["tickets"]}
                 second_ids = {t["id"] for t in parsed2["tickets"]}
                 self.assertEqual(first_ids, second_ids)
 
                 target_id = parsed["tickets"][0]["id"]
-                mock_turn = AgentTurnResult(
+                mock_turn = HeadlessTurnResult(
                     content="Verified LiteLLM routing configuration.",
                     reasoning_content="",
                     model="gemini-2.5-flash",
                     provider_used="gemini",
-                    fallback_from="",
-                    voc=VocDecision(
-                        tier="low",
-                        thinking_level="low",
-                        provider="gemini",
-                        model="gemini-2.5-flash",
-                        voc_score=0.3,
-                        ambiguity=0.1,
-                        mutation_risk=0.1,
-                        skill_match_score=0.0,
-                        matched_skill_name=None,
-                        rationale="test",
-                    ),
-                    tools=[],
+                    tier="weak",
+                    stop="final",
                     verified=True,
                     verification_note="tests passed",
-                    rolled_back=[],
-                    proposed_ids=[],
-                    org_run=None,
+                    tools=[],
                     tokens_used=140,
                     duration_ms=250,
                 )
                 cfg = NinaConfig(provider="gemini", workdir=tmp)
-                with patch("nina.digest.NinaKernel.run_turn", return_value=mock_turn):
+                with patch("nina.digest.run_headless_turn", return_value=mock_turn):
                     run_out = run_digest_ticket(cfg, vault, ticket_id=target_id, workdir=Path(tmp))
 
                 self.assertTrue(run_out["ok"])
@@ -205,7 +188,7 @@ class TestRunwayAndDigest(unittest.TestCase):
                 self.assertIsNotNone(watcher_snap)
                 self.assertIn("Open Runway items", watcher_snap[0])
 
-    def test_bridge_digest_kb_and_cooldown_actions(self) -> None:
+    def test_bridge_digest_kb_goals_and_cooldown_actions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             nina_home = Path(tmp) / ".nina"
             with patch.dict(os.environ, {"NINA_HOME": str(nina_home)}, clear=False):
@@ -215,8 +198,20 @@ class TestRunwayAndDigest(unittest.TestCase):
                 self.assertEqual(rc2, 0)
                 rc3 = bridge_main(["clear-cooldowns"])
                 self.assertEqual(rc3, 0)
-                snap_files = list((nina_home / "backups").glob("*.json")) if (nina_home / "backups").exists() else []
-                self.assertEqual(snap_files, [])
+
+                buf_goals = io.StringIO()
+                with redirect_stdout(buf_goals):
+                    rc4 = bridge_main(["goal-add", "--title", "Verify tests", "--acceptance", "cmd: python3 --version", "--provenance", "owner"])
+                self.assertEqual(rc4, 0)
+                goals_payload = json.loads(buf_goals.getvalue())
+                self.assertTrue(goals_payload["ok"])
+                self.assertEqual(len(goals_payload["goals"]), 1)
+
+                buf_cat = io.StringIO()
+                with redirect_stdout(buf_cat):
+                    rc5 = bridge_main(["models-catalog"])
+                self.assertEqual(rc5, 0)
+                self.assertIsInstance(json.loads(buf_cat.getvalue()), dict)
 
                 vault = NinaVault(nina_home / "vault.db")
                 snap = vault.export_snapshot()
@@ -226,10 +221,8 @@ class TestRunwayAndDigest(unittest.TestCase):
                 self.assertIn("kb_chunks", data["tables"])
 
     def test_perform_self_update_git_checkout_and_cli_version(self) -> None:
-        import io
         import shutil
         import subprocess
-        from contextlib import redirect_stdout
         from nina import __version__
         from nina.cli import cmd_update, main as cli_main
         from nina.updater import perform_self_update
@@ -250,9 +243,8 @@ class TestRunwayAndDigest(unittest.TestCase):
             local = root / "local"
             subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
             subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
-            for p in (seed,):
-                subprocess.run(["git", "config", "user.email", "test@nina.local"], cwd=str(p), check=True)
-                subprocess.run(["git", "config", "user.name", "Nina Test"], cwd=str(p), check=True)
+            subprocess.run(["git", "config", "user.email", "test@nina.local"], cwd=str(seed), check=True)
+            subprocess.run(["git", "config", "user.name", "Nina Test"], cwd=str(seed), check=True)
 
             pkg_dir = seed / "nina_pkg" / "nina"
             pkg_dir.mkdir(parents=True)
@@ -263,7 +255,6 @@ class TestRunwayAndDigest(unittest.TestCase):
 
             subprocess.run(["git", "clone", str(bare), str(local)], check=True, capture_output=True)
 
-            # Push a second commit from seed to simulate a remote update after `git push`
             (pkg_dir / "marker.py").write_text("UPDATED_MARKER = True\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=str(seed), check=True)
             subprocess.run(["git", "commit", "-m", "update"], cwd=str(seed), check=True, capture_output=True)
@@ -290,21 +281,18 @@ class TestRunwayAndDigest(unittest.TestCase):
         ):
             self.assertEqual(cmd_update(), 0)
 
-    def test_embed_text_and_kernel_kb_auto_injection(self) -> None:
-        from nina.legacy.kernel import NinaKernel
-        from nina.legacy.providers import embed_text
-
+    def test_embed_text_and_kb_search_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"NINA_HOME": tmp, "GEMINI_API_KEY": "test-gem-key"}, clear=False):
                 cfg = NinaConfig(provider="gemini", workdir=tmp)
                 with patch(
-                    "nina.legacy.providers._http_json",
+                    "nina.providers._http_json",
                     return_value={"data": [{"embedding": [0.25, 0.75, 0.5]}]},
                 ):
                     vec = embed_text(cfg, "hybrid pgvector retrieval", input_type="query")
                     self.assertEqual(vec, [0.25, 0.75, 0.5])
 
-                with patch("nina.legacy.providers._http_json", side_effect=RuntimeError("offline")):
+                with patch("nina.providers._http_json", side_effect=RuntimeError("offline")):
                     self.assertIsNone(embed_text(cfg, "offline test"))
 
                 vault = NinaVault(Path(tmp) / "vault.db")
@@ -313,73 +301,40 @@ class TestRunwayAndDigest(unittest.TestCase):
                     title="Postgres Runway Note",
                     text="Postgres pgvector handles long-term multi-surface vector recall.",
                 )
-                kernel = NinaKernel(cfg, vault=vault, workdir=Path(tmp))
-                voc = VocDecision(
-                    tier="low",
-                    thinking_level="low",
-                    provider="gemini",
-                    model="gemini-2.5-flash",
-                    voc_score=0.2,
-                    ambiguity=0.1,
-                    mutation_risk=0.1,
-                    skill_match_score=0.0,
-                    matched_skill_name=None,
-                    rationale="test",
-                )
-                sys_prompt = kernel._build_system_prompt(voc, "Postgres pgvector recall", "cli")
-                self.assertIn("RELEVANT KNOWLEDGE BASE:", sys_prompt)
-                self.assertIn("Postgres Runway Note", sys_prompt)
+                hits = vault.search_kb("Postgres pgvector recall", limit=3)
+                self.assertTrue(hits)
+                self.assertEqual(hits[0]["title"], "Postgres Runway Note")
 
-    def test_run_digest_all_and_sandbox_auto_default(self) -> None:
+    def test_run_digest_all_executes_queued_tickets(self) -> None:
         from nina.digest import run_digest_all
 
         with tempfile.TemporaryDirectory() as tmp:
             nina_home = Path(tmp) / ".nina"
             clean_env = dict(os.environ)
             clean_env["NINA_HOME"] = str(nina_home)
-            clean_env.pop("NINA_OS_SANDBOX", None)
             with patch.dict(os.environ, clean_env, clear=True):
                 vault = NinaVault(nina_home / "vault.db")
-                ctx = ToolContext(workdir=Path(tmp), vault=vault, cfg=NinaConfig(workdir=tmp))
-                cmd_res = tool_run_command(ctx, "python3 -m unittest --help")
-                self.assertEqual(cmd_res["returncode"], 0)
-                self.assertIn(cmd_res["sandbox"], {"bwrap", "sandbox-exec", "process"})
-
                 parse_daily_digest(
                     "- Configure LiteLLM cooldown persistence.\n- Build multi-surface Viber gateway tests.\n",
                     vault,
                     title="Batch Test",
                     use_llm=False,
                 )
-                mock_turn = AgentTurnResult(
+                mock_turn = HeadlessTurnResult(
                     content="Verified batch ticket.",
                     reasoning_content="",
                     model="gemini-2.5-flash",
                     provider_used="gemini",
-                    fallback_from="",
-                    voc=VocDecision(
-                        tier="low",
-                        thinking_level="low",
-                        provider="gemini",
-                        model="gemini-2.5-flash",
-                        voc_score=0.3,
-                        ambiguity=0.1,
-                        mutation_risk=0.1,
-                        skill_match_score=0.0,
-                        matched_skill_name=None,
-                        rationale="test",
-                    ),
-                    tools=[],
+                    tier="weak",
+                    stop="final",
                     verified=True,
                     verification_note="tests passed",
-                    rolled_back=[],
-                    proposed_ids=[],
-                    org_run=None,
+                    tools=[],
                     tokens_used=120,
                     duration_ms=150,
                 )
                 cfg = NinaConfig(provider="gemini", workdir=tmp)
-                with patch("nina.digest.NinaKernel.run_turn", return_value=mock_turn):
+                with patch("nina.digest.run_headless_turn", return_value=mock_turn):
                     batch = run_digest_all(cfg, vault, max_tickets=5, workdir=Path(tmp))
                 self.assertTrue(batch["ok"])
                 self.assertGreaterEqual(batch["completed"], 2)

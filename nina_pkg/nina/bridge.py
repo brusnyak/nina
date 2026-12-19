@@ -1,21 +1,27 @@
-"""JSON bridge entrypoint allowing external UIs/servers to execute the canonical Python Nina kernel."""
+"""JSON bridge entrypoint allowing external UIs/servers to execute the unified nina.core runtime."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from . import get_version_info
-from .config import get_api_key_for_provider, load_config, save_config
-from .daemon import run_pulse_sweep
+from .agent.checks import run_repo_checks
+from .agent.goals import GoalStore
+from .agent.runner import run_headless_turn
+from .config import core_home, get_api_key_for_provider, load_config, mask_secrets
+from .core.models import load_catalog
+from .core.types import Event
+from .daemon import run_idle_cycle, run_pulse_sweep
 from .gateway import SLASH_SPECS, dispatch_slash_command
-from .legacy.kernel import NinaKernel
 from .presenter import turn_presentation_meta
-from .legacy.providers import (
+from .providers import (
     chat_completion,
+    clear_provider_cooldowns,
     configured_fallback_chain,
     discover_models,
     embed_text,
@@ -23,13 +29,30 @@ from .legacy.providers import (
     resolve_model,
 )
 from .telegram_bridge import TelegramBotBridge
-from .legacy.tools import run_repo_checks
 from .vault import NinaVault
+
+_PROVIDERS = {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}
+
+
+def _goal_state_payload(daily_cap: int = 300_000) -> dict[str, Any]:
+    store = GoalStore(core_home() / "goals.db")
+    day = time.strftime("%Y-%m-%d")
+    remaining = store.remaining(day, daily_cap)
+    return {
+        "goals": store.list_goals(),
+        "goal_proposals": store.proposals(),
+        "daily_budget": {
+            "day": day,
+            "cap": daily_cap,
+            "remaining": remaining,
+            "used": max(0, daily_cap - remaining),
+        },
+    }
 
 
 def _run_doctor_json(provider_override: str = "") -> dict[str, Any]:
     cfg = load_config()
-    if provider_override in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
+    if provider_override in _PROVIDERS:
         cfg.provider = provider_override
     vault = NinaVault()
     workdir = cfg.resolved_workdir()
@@ -54,7 +77,7 @@ def _run_doctor_json(provider_override: str = "") -> dict[str, Any]:
             chat_ok = True
             chat_sample = (ping.get("content") or ping.get("reasoning_content") or "responded").strip()[:120]
         except Exception as err:
-            provider_err = str(err)
+            provider_err = mask_secrets(str(err))
 
     checks = run_repo_checks(workdir, include_tests=True)
     return {
@@ -79,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     turn_p.add_argument("--prompt", required=True)
     turn_p.add_argument("--surface", default="terminal")
     turn_p.add_argument("--provider", default="")
+    turn_p.add_argument("--model", default="")
     turn_p.add_argument("--session", default="studio_main")
     turn_p.add_argument("--approve", choices=["auto", "prompt", "plan"], default="")
     turn_p.add_argument("--stream", action="store_true")
@@ -142,6 +166,23 @@ def main(argv: list[str] | None = None) -> int:
     wh_p.add_argument("--send-reply", action="store_true")
     models_p = sub.add_parser("models")
     models_p.add_argument("--provider", default="")
+    sub.add_parser("models-catalog")
+
+    sub.add_parser("goals-list")
+    ga_p = sub.add_parser("goal-add")
+    ga_p.add_argument("--title", required=True)
+    ga_p.add_argument("--acceptance", required=True)
+    ga_p.add_argument("--provenance", default="web")
+    ga_p.add_argument("--priority", type=int, default=0)
+    gap_p = sub.add_parser("goal-approve")
+    gap_p.add_argument("--id", type=int, required=True)
+    gap_p.add_argument("--yes-outbound", action="store_true")
+    grj_p = sub.add_parser("goal-reject")
+    grj_p.add_argument("--id", type=int, required=True)
+    grj_p.add_argument("--reason", required=True)
+    idle_p = sub.add_parser("idle-once")
+    idle_p.add_argument("--daily-tokens", type=int, default=300_000)
+    idle_p.add_argument("--provider", default="")
 
     slash_p = sub.add_parser("slash")
     slash_p.add_argument("--command", required=True)
@@ -157,15 +198,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "test":
         cfg = load_config()
-        if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
+        if args.provider in _PROVIDERS:
             cfg.provider = args.provider
         workdir = cfg.resolved_workdir()
         checks = run_repo_checks(workdir, include_tests=True)
         payload: dict[str, Any] = {"provider": cfg.provider, "checks": checks}
         if args.live and checks.get("ok"):
-            kernel = NinaKernel(cfg, workdir=workdir, session_id="studio_live_test")
-            res = kernel.run_turn(
+            res = run_headless_turn(
                 "Use fs_glob to list Python files in nina_pkg/nina and summarize in one sentence.",
+                cfg=cfg,
+                workdir=workdir,
+                session_id="studio_live_test",
                 surface="cli",
             )
             payload["live"] = {
@@ -173,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
                 "content": res.content,
                 "tools": res.tools,
                 "verified": res.verified,
+                "tier": res.tier,
+                "stop": res.stop,
                 "tokens_used": res.tokens_used,
                 "duration_ms": res.duration_ms,
             }
@@ -262,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         except Exception as err:
-            print(json.dumps({"configured": True, "ok": False, "error": str(err), "chat_id_set": chat_id_set}))
+            print(json.dumps({"configured": True, "ok": False, "error": mask_secrets(str(err)), "chat_id_set": chat_id_set}))
         return 0
 
     if args.action == "backup":
@@ -282,8 +327,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "clear-cooldowns":
-        from .legacy.providers import clear_provider_cooldowns
-
         clear_provider_cooldowns()
         print(json.dumps({"ok": True}))
         return 0
@@ -301,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         from .digest import run_digest_all, run_digest_ticket
 
         cfg = load_config()
-        if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
+        if args.provider in _PROVIDERS:
             cfg.provider = args.provider
         vault = NinaVault()
         if getattr(args, "all", False):
@@ -340,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         from .gateway import normalize_webhook_envelope
 
         cfg = load_config()
-        if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
+        if args.provider in _PROVIDERS:
             cfg.provider = args.provider
         try:
             headers = json.loads(args.headers_json) if args.headers_json else {}
@@ -390,8 +433,7 @@ def main(argv: list[str] | None = None) -> int:
                 "text": slash_res.text,
             }
         else:
-            kernel = NinaKernel(cfg, vault=vault, session_id=session)
-            res = kernel.run_turn(clean_text, surface=env.channel)
+            res = run_headless_turn(clean_text, cfg=cfg, vault=vault, session_id=session, surface=env.channel)
             reply_text = res.content
             out_payload = {
                 "ok": True,
@@ -400,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
                 "signature": sig_res,
                 "content": res.content,
                 "verified": res.verified,
+                "tier": res.tier,
+                "stop": res.stop,
                 "model": res.model,
                 "provider_used": res.provider_used or cfg.provider,
                 "tokens_used": res.tokens_used,
@@ -409,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 out_payload["outbound"] = send_channel_reply(env.channel, env.peer_id, reply_text, metadata=env.metadata)
             except Exception as err:
-                out_payload["outbound"] = {"sent": False, "error": str(err)}
+                out_payload["outbound"] = {"sent": False, "error": mask_secrets(str(err))}
 
         print(json.dumps(out_payload))
         return 0
@@ -434,18 +478,70 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "models":
         cfg = load_config()
-        if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
+        if args.provider in _PROVIDERS:
             cfg.provider = args.provider
         try:
             models = discover_models(cfg, chat_only=True)
             print(json.dumps({"ok": True, "provider": cfg.provider, "models": models[:30]}))
         except Exception as err:
-            print(json.dumps({"ok": False, "provider": cfg.provider, "models": [], "error": str(err)}))
+            print(json.dumps({"ok": False, "provider": cfg.provider, "models": [], "error": mask_secrets(str(err))}))
+        return 0
+
+    if args.action == "models-catalog":
+        print(json.dumps(load_catalog(core_home())))
+        return 0
+
+    if args.action == "goals-list":
+        print(json.dumps({"ok": True, **_goal_state_payload()}))
+        return 0
+
+    if args.action == "goal-add":
+        store = GoalStore(core_home() / "goals.db")
+        try:
+            gid = store.add(
+                title=args.title,
+                acceptance=args.acceptance,
+                provenance=args.provenance,
+                priority=int(args.priority),
+            )
+            print(json.dumps({"ok": True, "goal_id": gid, **_goal_state_payload()}))
+            return 0
+        except ValueError as err:
+            print(json.dumps({"ok": False, "error": str(err)}))
+            return 1
+
+    if args.action == "goal-approve":
+        store = GoalStore(core_home() / "goals.db")
+        try:
+            store.approve(int(args.id), yes_outbound=bool(args.yes_outbound))
+            print(json.dumps({"ok": True, **_goal_state_payload()}))
+            return 0
+        except ValueError as err:
+            print(json.dumps({"ok": False, "error": str(err)}))
+            return 1
+
+    if args.action == "goal-reject":
+        store = GoalStore(core_home() / "goals.db")
+        try:
+            store.reject(int(args.id), args.reason)
+            print(json.dumps({"ok": True, **_goal_state_payload()}))
+            return 0
+        except ValueError as err:
+            print(json.dumps({"ok": False, "error": str(err)}))
+            return 1
+
+    if args.action == "idle-once":
+        cfg = load_config()
+        if args.provider in _PROVIDERS:
+            cfg.provider = args.provider
+        vault = NinaVault()
+        rep = run_idle_cycle(cfg, vault, daily_tokens=max(1000, int(args.daily_tokens)), execute_goals=True)
+        print(json.dumps({"ok": True, "report": rep, **_goal_state_payload(max(1000, int(args.daily_tokens)))}))
         return 0
 
     if args.action == "slash":
         cfg = load_config()
-        if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
+        if args.provider in _PROVIDERS:
             cfg.provider = args.provider
         vault = NinaVault()
         res = dispatch_slash_command(
@@ -509,40 +605,70 @@ def main(argv: list[str] | None = None) -> int:
                     "backlog": vault.list_backlog(),
                     "digests": vault.list_digests(limit=10),
                     "checkpoints": vault.list_checkpoints(limit=10),
+                    "models_catalog": load_catalog(core_home()),
+                    **_goal_state_payload(),
                 }
             )
         )
         return 0
 
     if args.action == "turn":
-        from .config import mask_secrets
-
         cfg = load_config()
-        if args.provider in {"nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"}:
+        if args.provider in _PROVIDERS:
             cfg.provider = args.provider
+        if getattr(args, "model", ""):
+            cfg.model = args.model
         if getattr(args, "approve", ""):
             cfg.approval_mode = args.approve
         vault = NinaVault()
-        kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
         stream_mode = bool(getattr(args, "stream", False))
 
         def _emit_stream(ev: dict[str, Any]) -> None:
             print(json.dumps(ev), flush=True)
 
-        on_status = (lambda msg: _emit_stream({"type": "status", "message": msg})) if stream_mode else None
-        on_tool = (lambda tr: _emit_stream({"type": "tool", "trace": tr})) if stream_mode else None
-        on_token = (lambda d: _emit_stream({"type": "token", "delta": d})) if stream_mode else None
-        on_reasoning = (lambda d: _emit_stream({"type": "reasoning", "delta": d})) if stream_mode else None
+        tool_starts: dict[str, float] = {}
+        tool_targets: dict[str, str] = {}
+
+        def _on_core_event(ev: Event) -> None:
+            if not stream_mode:
+                return
+            k, d = ev.kind, ev.data
+            if k == "planner_decision":
+                _emit_stream({"type": "planner_decision", **d})
+                _emit_stream({"type": "status", "message": f"tier={d.get('tier', 'mid')} · plan={d.get('planned')}"})
+            elif k == "plan":
+                _emit_stream({"type": "plan", **d})
+            elif k == "reasoning":
+                _emit_stream({"type": "reasoning", "delta": str(d.get("text") or "")})
+            elif k == "text_delta":
+                _emit_stream({"type": "token", "delta": str(d.get("text") or "")})
+            elif k == "tool_start":
+                cid = str(d.get("id") or "")
+                tool_starts[cid] = time.perf_counter()
+                a = d.get("args") or {}
+                tool_targets[cid] = str(a.get("path") or a.get("cmd") or a.get("query") or a.get("url") or a.get("pattern") or "")[:80]
+                _emit_stream({"type": "tool_start", **d})
+            elif k == "tool_end":
+                cid = str(d.get("id") or "")
+                dur = int(round((time.perf_counter() - tool_starts.pop(cid, time.perf_counter())) * 1000))
+                tr = {"name": str(d.get("name") or "?"), "target": tool_targets.pop(cid, ""), "ok": bool(d.get("ok", False)), "duration_ms": dur}
+                _emit_stream({"type": "tool", "trace": tr})
+                _emit_stream({"type": "tool_end", **d})
+            elif k in {"checkpoint", "auto_check", "repair_round", "budget_extension", "verification", "turn_end"}:
+                _emit_stream({"type": k, **d})
+
+        if stream_mode:
+            _emit_stream({"type": "status", "message": f"running core turn ({cfg.provider})"})
 
         try:
-            res = kernel.run_turn(
+            res = run_headless_turn(
                 args.prompt,
+                cfg=cfg,
+                vault=vault,
+                session_id=args.session,
                 surface=args.surface,
-                on_status=on_status,
-                on_tool_finish=on_tool,
-                on_token=on_token,
-                on_reasoning_token=on_reasoning,
-                approval_mode=getattr(cfg, "approval_mode", "auto"),
+                requested_model=getattr(args, "model", "") or None,
+                on_event=_on_core_event if stream_mode else None,
             )
         except KeyboardInterrupt:
             if stream_mode:
@@ -557,6 +683,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(json.dumps({"error": err_msg}))
             return 1
+
         new_proposals = [
             p for p in vault.list_proposals(status="pending") if p.get("id") in set(res.proposed_ids)
         ]
@@ -567,8 +694,12 @@ def main(argv: list[str] | None = None) -> int:
             "model": res.model,
             "provider_used": res.provider_used or cfg.provider,
             "fallback_from": res.fallback_from,
+            "tier": res.tier,
+            "stop": res.stop,
             "verified": res.verified,
             "verification_note": res.verification_note,
+            "edited": res.edited,
+            "steps": res.steps,
             "rolled_back": res.rolled_back,
             "proposed_ids": res.proposed_ids,
             "new_proposals": new_proposals,
@@ -576,22 +707,11 @@ def main(argv: list[str] | None = None) -> int:
             "tokens_used": res.tokens_used,
             "duration_ms": res.duration_ms,
             "tools": res.tools,
-            "eval_score": getattr(res, "eval_score", 1.0),
-            "eval_flags": list(getattr(res, "eval_flags", None) or []),
-            "approval_mode": getattr(res, "approval_mode", getattr(cfg, "approval_mode", "auto")),
+            "trace": res.trace,
+            "eval_score": res.eval_score,
+            "eval_flags": res.eval_flags,
+            "approval_mode": res.approval_mode,
             **pres,
-            "voc": {
-                "tier": res.voc.tier,
-                "thinking_level": res.voc.thinking_level,
-                "provider": "nvidia" if res.voc.provider == "nim" else res.voc.provider,
-                "model": res.voc.model,
-                "voc_score": res.voc.voc_score,
-                "ambiguity": res.voc.ambiguity,
-                "mutation_risk": res.voc.mutation_risk,
-                "skill_match_score": res.voc.skill_match_score,
-                "matched_skill_name": res.voc.matched_skill_name,
-                "rationale": res.voc.rationale,
-            },
         }
         if stream_mode:
             _emit_stream({"type": "result", "data": out})

@@ -16,7 +16,7 @@ from nina.config import (
     save_config,
     save_env_key,
 )
-from nina.legacy.providers import is_chat_model, resolve_model
+from nina.providers import is_chat_model, resolve_model
 
 
 class TestConfigAndProviders(unittest.TestCase):
@@ -61,7 +61,7 @@ class TestConfigAndProviders(unittest.TestCase):
     def test_resolve_model_prefers_tier_default(self) -> None:
         cfg = NinaConfig(provider="nim", model="")
         with patch(
-            "nina.legacy.providers.discover_models",
+            "nina.providers.discover_models",
             return_value=[
                 "google/gemma-3-12b-it",
                 "nvidia/nemotron-3.5-lightning-30b-a3b",
@@ -112,7 +112,7 @@ class TestConfigAndProviders(unittest.TestCase):
         import io
         import json
         import urllib.error
-        from nina.legacy.providers import _http_json, chat_completion
+        from nina.providers import _http_json, chat_completion
 
         class _OkResp:
             def __init__(self, body: str) -> None:
@@ -138,25 +138,25 @@ class TestConfigAndProviders(unittest.TestCase):
                 raise nxt
             return nxt
 
-        with patch("nina.legacy.providers.urllib.request.urlopen", side_effect=fake_open), patch("nina.legacy.providers.time.sleep"):
+        with patch("nina.providers.urllib.request.urlopen", side_effect=fake_open), patch("nina.providers.time.sleep"):
             out = _http_json("https://example.com/v1/models", max_retries=2)
             self.assertEqual(out, {"ok": True})
 
         cfg = NinaConfig(provider="nim", model="nvidia/nemotron-3.5-lightning-30b-a3b")
         with (
-            patch("nina.legacy.providers.get_api_key_for_provider", return_value="nvapi-test-key"),
-            patch("nina.legacy.providers._http_json", return_value={"choices": []}),
+            patch("nina.providers.get_api_key_for_provider", return_value="nvapi-test-key"),
+            patch("nina.providers._http_json", return_value={"choices": []}),
         ):
             with self.assertRaises(RuntimeError):
                 chat_completion(cfg, [{"role": "user", "content": "hi"}], allow_failover=False)
 
     def tearDown(self) -> None:
-        from nina.legacy.providers import clear_provider_cooldowns
+        from nina.providers import clear_provider_cooldowns
 
         clear_provider_cooldowns()
 
     def test_provider_failover_and_cooldown_circuit_breaker(self) -> None:
-        from nina.legacy.providers import (
+        from nina.providers import (
             chat_completion,
             clear_provider_cooldowns,
             is_provider_in_cooldown,
@@ -186,8 +186,8 @@ class TestConfigAndProviders(unittest.TestCase):
             }
 
         with (
-            patch("nina.legacy.providers.get_api_key_for_provider", side_effect=fake_key),
-            patch("nina.legacy.providers._chat_completion_single", side_effect=fake_single),
+            patch("nina.providers.get_api_key_for_provider", side_effect=fake_key),
+            patch("nina.providers._chat_completion_single", side_effect=fake_single),
         ):
             res1 = chat_completion(cfg, [{"role": "user", "content": "ping"}], cooldown_seconds=30.0)
             self.assertEqual(res1["provider"], "gemini")

@@ -1,9 +1,4 @@
-"""delegate: hand a bounded task to a separate worker agent (J Code on NVIDIA NIM, via lbx) and get its result back.
-
-The worker runs in an isolated git worktree with one of several NIM keys (lbx spreads load), so Nina can multitask and have
-her own work checked by an independent agent. A change is applied to the repo only if the gate command passes; the gate must
-be one allowlisted command (same rules as run_command) and must not write files. Read-only review: omit the gate and say so in the task.
-Every delegation is logged to <NINA_HOME>/delegations.jsonl; daily cap NINA_DELEGATE_DAILY (default 12)."""
+"""delegate: hand a bounded task to a separate worker agent (via lbx) and get its result back."""
 from __future__ import annotations
 
 import json
@@ -11,14 +6,13 @@ import os
 import shlex
 import shutil
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from .keys import clean_env
-from .tools_core import _safe, command_refusal
-from .types import Tool, ToolCtx
+from ..core.keys import clean_env
+from ..core.tools_core import _safe, command_refusal
+from ..core.types import Tool, ToolCtx
 
 DAILY_CAP = 12
 TIMEOUT = 1800

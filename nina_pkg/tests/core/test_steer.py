@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 
-from nina.core.steer import StdinSteer
+from nina.agent.steer import StdinSteer
 
 
 class TestStdinSteer(unittest.TestCase):

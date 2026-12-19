@@ -10,9 +10,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from nina.core import idle
-from nina.core.goals import GoalStore
-from nina.core.idle import make_verifier, run_once
+from nina.agent import idle
+from nina.agent.goals import GoalStore
+from nina.agent.idle import make_verifier, run_once
 
 NOW = 1000.0
 DAY = "2026-12-19"
@@ -285,7 +285,7 @@ class TestVerifierAllowlist(unittest.TestCase):
     def test_disallowed_command_is_refused_and_never_run(self) -> None:
         import tempfile
         from pathlib import Path as P
-        from nina.core.idle import make_verifier
+        from nina.agent.idle import make_verifier
         with tempfile.TemporaryDirectory() as d:
             victim = P(d) / "keep.txt"
             victim.write_text("x")
@@ -299,7 +299,7 @@ class TestVerifierAllowlist(unittest.TestCase):
         import sys
         import tempfile
         from pathlib import Path as P
-        from nina.core.idle import make_verifier
+        from nina.agent.idle import make_verifier
         with tempfile.TemporaryDirectory() as d:
             ok, _ = make_verifier(P(d))({"acceptance": "cmd: python3 --version"})
             self.assertTrue(ok)

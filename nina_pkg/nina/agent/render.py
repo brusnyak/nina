@@ -1,20 +1,17 @@
+"""Terminal sink and /trace formatter for interactive CLI sessions."""
 from __future__ import annotations
 
 import json
 import sys
 from typing import Callable
 
-from .keys import redact
-from .types import Event
+from ..core.keys import redact
+from ..core.types import Event
 
-DIM, OFF = "\033[2m", "\033[0m"
-REASONING_PREVIEW = 160
+DIM, OFF, REASONING_PREVIEW = "\033[2m", "\033[0m", 160
 
 
 def make_sink(as_json: bool) -> Callable[[Event], None]:
-    """Event sink for the terminal. Everything that is not the answer goes to stderr, dim and prefixed with '·'.
-
-    The sink keeps the full detail of the current turn in `sink.trace` so `/trace` can expand it on demand."""
     trace: list[dict] = []
 
     def sink(e: Event) -> None:
@@ -47,7 +44,6 @@ def make_sink(as_json: bool) -> Callable[[Event], None]:
 
 
 def format_trace(trace: list[dict], limit: int = 3000) -> str:
-    """Full detail of the last turn: plan, reasoning, every tool call with its arguments and result."""
     if not trace:
         return "nothing to show yet"
     out: list[str] = []
@@ -65,6 +61,5 @@ def format_trace(trace: list[dict], limit: int = 3000) -> str:
         elif k == "tool_end":
             args = json.dumps(started.get(str(ev.get("id")), {}).get("args", {}), ensure_ascii=False, default=str)
             res = json.dumps(ev.get("result", {}), ensure_ascii=False, default=str)
-            mark = "ok" if ev.get("ok") else "FAILED"
-            out.append(f"TOOL {ev.get('name')} [{mark}]\n  args: {args[:limit]}\n  result: {res[:limit]}")
+            out.append(f"TOOL {ev.get('name')} [{'ok' if ev.get('ok') else 'FAILED'}]\n  args: {args[:limit]}\n  result: {res[:limit]}")
     return redact("\n\n".join(out))

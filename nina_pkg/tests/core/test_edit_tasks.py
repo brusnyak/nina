@@ -130,6 +130,7 @@ class TestSolve(unittest.TestCase):
 
 
 class TestCheckMode(unittest.TestCase):
+    @unittest.skipIf(importlib.util.find_spec("pytest") is None, "pytest not installed")
     def test_check_mode_is_red_at_baseline_and_green_after_solve_for_all_16(self) -> None:
         proc = subprocess.run(
             [sys.executable, str(BENCH), "--check"],

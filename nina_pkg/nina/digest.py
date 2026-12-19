@@ -6,9 +6,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .config import NinaConfig, get_api_key_for_provider
-from .legacy.kernel import NinaKernel
-from .legacy.providers import chat_completion
+from .agent.runner import run_headless_turn
+from .config import NinaConfig, get_api_key_for_provider, mask_secrets
+from .providers import chat_completion, embed_text
 from .vault import NinaVault
 
 PILLAR_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -171,7 +171,6 @@ def parse_daily_digest(
 ) -> dict[str, Any]:
     """Ingest raw thoughts into Knowledge Base, extract structured backlog tickets, and record digest."""
     import os
-    from .legacy.providers import embed_text
 
     clean = (raw_text or "").strip()
     if not clean:
@@ -254,18 +253,26 @@ def run_digest_ticket(
         f"and if editing code commit to feature/{target['id']} (never main). Report exact verified evidence."
     )
 
-    kernel = NinaKernel(cfg, vault=vault, workdir=workdir, session_id=f"digest_{target['id']}")
+    resolved_wd = (workdir or cfg.resolved_workdir()).resolve()
     try:
-        res = kernel.run_turn(prompt, surface=surface)
+        res = run_headless_turn(
+            prompt,
+            cfg=cfg,
+            vault=vault,
+            workdir=resolved_wd,
+            session_id=f"digest_{target['id']}",
+            surface=surface,
+        )
     except Exception as err:
-        vault.update_backlog_ticket(target["id"], status="blocked", verification_evidence=f"Error: {err}"[:400])
-        return {"ok": False, "ticket_id": target["id"], "error": str(err)}
+        err_msg = mask_secrets(str(err))
+        vault.update_backlog_ticket(target["id"], status="blocked", verification_evidence=f"Error: {err_msg}"[:400])
+        return {"ok": False, "ticket_id": target["id"], "error": err_msg}
 
     branch_name = None
     try:
         br = subprocess.run(
             ["git", "symbolic-ref", "--short", "HEAD"],
-            cwd=str(kernel.workdir),
+            cwd=str(resolved_wd),
             capture_output=True,
             text=True,
             timeout=5,
@@ -277,9 +284,9 @@ def run_digest_ticket(
     except Exception:
         branch_name = None
 
-    passed = bool(res.verified) and not res.rolled_back and bool(res.content.strip())
+    passed = (res.stop == "final") and (res.verified is not False) and not res.rolled_back and bool(res.content.strip())
     new_status = "done" if passed else "blocked"
-    evidence = f"{res.verification_note} | {res.content[:260]}"
+    evidence = f"{res.verification_note or res.stop} | {res.content[:260]}"
     updated = vault.update_backlog_ticket(
         target["id"],
         status=new_status,
@@ -298,6 +305,8 @@ def run_digest_ticket(
         "duration_ms": res.duration_ms,
         "model": res.model,
         "provider_used": res.provider_used,
+        "tier": res.tier,
+        "stop": res.stop,
     }
 
 

@@ -1,13 +1,13 @@
-"""REPL slash commands as data: name -> (usage, description, handler). Local only: they never reach the model."""
+"""REPL slash commands as data: name -> (usage, description, handler). Local only."""
 from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import models
+from ..core import models
 from .render import format_trace
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
@@ -18,9 +18,9 @@ TIERS = ("weak", "mid", "strong")
 class ReplState:
     home: Path
     workdir: Path
-    model: str | None  # None = config/auto; "auto" = route by measured results; else a model id
+    model: str | None
     session: str
-    tier: str | None  # None = adaptive
+    tier: str | None
     system: str
     trace: Callable[[], list]
     info: Callable[[], dict[str, Any]]
@@ -139,7 +139,6 @@ def help_text() -> str:
 
 
 def handle(line: str, st: ReplState) -> Result | None:
-    """None when `line` is not a slash command (send it to the model)."""
     m = re.match(r"^/([A-Za-z]+)(?:\s+(.*))?$", line.strip())
     if not m:
         return None

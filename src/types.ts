@@ -150,6 +150,76 @@ export interface EvalSummary {
   consecutive_failures: number;
 }
 
+export interface GoalItem {
+  id: number;
+  title: string;
+  acceptance: string;
+  status: string;
+  priority: number;
+  provenance: string;
+  next_action: string | null;
+  attempts: number;
+  blocker: string | null;
+  due_ts: number | null;
+  lease_until: number | null;
+  evidence: string | null;
+  dedupe_key: string | null;
+  needs_owner: number;
+}
+
+export interface DailyBudget {
+  day: string;
+  cap: number;
+  remaining: number;
+  used: number;
+}
+
+export interface ModelTaskStats {
+  runs: number;
+  ok: number;
+  tok_sum: number;
+  tok_n: number;
+  sec_sum: number;
+  sec_n: number;
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  tools: boolean | null;
+  stats: Record<string, ModelTaskStats>;
+}
+
+export interface ModelsCatalog {
+  version: number;
+  default: string;
+  models: Record<string, ModelCatalogEntry>;
+}
+
+export interface TraceEvent {
+  type: string;
+  tier?: string;
+  planned?: boolean;
+  steps?: string[] | number;
+  name?: string;
+  id?: string;
+  ok?: boolean;
+  args?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  checkpoint?: string;
+  attempt?: number;
+  round?: number;
+  passed?: boolean;
+  max_tokens?: number;
+  stop?: string;
+  edited?: string[];
+  error?: string;
+  note?: string;
+  reason?: string;
+  message?: string;
+  delta?: string;
+  trace?: ToolTraceItem;
+}
+
 export interface NinaStateResponse {
   version?: string;
   provider: string;
@@ -193,6 +263,10 @@ export interface NinaStateResponse {
   backlog?: BacklogItem[];
   digests?: DigestItem[];
   checkpoints?: CheckpointItem[];
+  models_catalog?: ModelsCatalog;
+  goals?: GoalItem[];
+  goal_proposals?: GoalItem[];
+  daily_budget?: DailyBudget;
 }
 
 export interface TelegramStatusResponse {
@@ -214,7 +288,7 @@ export interface SessionMessage {
 export interface ToolTraceItem {
   name: string;
   target?: string;
-  mode: string;
+  mode?: string;
   duration_ms: number;
   ok: boolean;
 }
@@ -236,8 +310,12 @@ export interface TurnResponse {
   model: string;
   provider_used?: string;
   fallback_from?: string;
-  verified: boolean;
+  tier?: string;
+  stop?: string;
+  verified: boolean | null;
   verification_note: string;
+  edited?: string[];
+  steps?: number;
   rolled_back: string[];
   proposed_ids: string[];
   new_proposals: ProposalItem[];
@@ -257,10 +335,11 @@ export interface TurnResponse {
   reasoning_excerpt?: string;
   tool_lines?: string[];
   tools: ToolTraceItem[];
+  trace?: TraceEvent[];
   eval_score?: number;
   eval_flags?: string[];
   approval_mode?: string;
-  voc: {
+  voc?: {
     tier: string;
     thinking_level: string;
     provider: string;

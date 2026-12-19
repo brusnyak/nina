@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from nina.core import escalate as E  # noqa: E402
+from nina.agent import escalate as E  # noqa: E402
 from nina.core.types import ToolCtx  # noqa: E402
 
 

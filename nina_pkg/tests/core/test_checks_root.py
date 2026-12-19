@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import sys
 import tempfile
 import unittest
@@ -40,6 +41,7 @@ class TestChecksRoot(unittest.TestCase):
         self.assertEqual(_check_args(self.ctx, ["notes.md"]), {})
         self.assertEqual(_check_args(self.ctx, []), {})
 
+    @unittest.skipIf(importlib.util.find_spec("pytest") is None, "pytest not installed")
     def test_run_checks_in_the_nested_project_ignores_parent_noise(self) -> None:
         good = run_checks(self.ctx, {"path": "self/pkg"})
         self.assertTrue(good["ok"], good)

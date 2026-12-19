@@ -205,28 +205,103 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
     except ImportError:
         pass
 
-    result: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, result)]
+    lines: list[tuple[int, str]] = []
     for raw in text.splitlines():
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if ":" not in stripped:
-            continue
         indent = len(raw) - len(raw.lstrip(" "))
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1]
-        key, val = stripped.split(":", 1)
-        key = key.strip()
-        val_raw = val.strip()
-        if val_raw == "":
-            child: dict[str, Any] = {}
-            parent[key] = child
-            stack.append((indent, child))
-        else:
-            parent[key] = _coerce_scalar(val_raw)
-    return result
+        lines.append((indent, stripped))
+
+    def _is_seq_item(s: str) -> bool:
+        return s == "-" or s.startswith("- ")
+
+    def _split_kv(s: str) -> tuple[str, str] | None:
+        in_quote: str | None = None
+        for idx, ch in enumerate(s):
+            if ch in ('"', "'"):
+                if in_quote == ch:
+                    in_quote = None
+                elif in_quote is None:
+                    in_quote = ch
+            elif ch == ":" and in_quote is None:
+                if idx + 1 == len(s) or s[idx + 1] == " ":
+                    return s[:idx].strip().strip('"').strip("'"), s[idx + 1 :].strip()
+        return None
+
+    def _parse_block(pos: int, min_indent: int) -> tuple[Any, int]:
+        if pos >= len(lines):
+            return {}, pos
+        base_indent, first = lines[pos]
+        if base_indent < min_indent:
+            return {}, pos
+        if _is_seq_item(first):
+            return _parse_seq(pos, base_indent)
+        return _parse_map(pos, base_indent)
+
+    def _parse_seq(pos: int, seq_indent: int) -> tuple[list[Any], int]:
+        items: list[Any] = []
+        while pos < len(lines):
+            indent, s = lines[pos]
+            if indent < seq_indent or indent != seq_indent or not _is_seq_item(s):
+                break
+            rest = s[1:].lstrip()
+            pos += 1
+            if not rest:
+                if pos < len(lines) and lines[pos][0] > seq_indent:
+                    val, pos = _parse_block(pos, seq_indent + 1)
+                else:
+                    val = None
+                items.append(val)
+                continue
+            kv = _split_kv(rest)
+            if kv is not None:
+                item: dict[str, Any] = {}
+                k, v_raw = kv
+                if v_raw == "":
+                    if pos < len(lines) and lines[pos][0] > seq_indent + 2:
+                        item[k], pos = _parse_block(pos, seq_indent + 3)
+                    else:
+                        item[k] = {}
+                else:
+                    item[k] = _coerce_scalar(v_raw)
+                if pos < len(lines) and lines[pos][0] > seq_indent and not _is_seq_item(lines[pos][1]):
+                    extra_map, pos = _parse_map(pos, lines[pos][0])
+                    item.update(extra_map)
+                items.append(item)
+            else:
+                items.append(_coerce_scalar(rest))
+        return items, pos
+
+    def _parse_map(pos: int, map_indent: int) -> tuple[dict[str, Any], int]:
+        out: dict[str, Any] = {}
+        while pos < len(lines):
+            indent, s = lines[pos]
+            if indent < map_indent or _is_seq_item(s):
+                break
+            if indent > map_indent:
+                pos += 1
+                continue
+            kv = _split_kv(s)
+            pos += 1
+            if kv is None:
+                continue
+            k, v_raw = kv
+            if v_raw == "":
+                if pos < len(lines) and (
+                    lines[pos][0] > map_indent
+                    or (lines[pos][0] == map_indent and _is_seq_item(lines[pos][1]))
+                ):
+                    out[k], pos = _parse_block(pos, lines[pos][0])
+                else:
+                    out[k] = {}
+            else:
+                out[k] = _coerce_scalar(v_raw)
+        return out, pos
+
+    parsed, _ = _parse_map(0, lines[0][0]) if lines else ({}, 0)
+    return parsed
+
 
 
 def _detect_default_provider() -> str:
@@ -489,7 +564,7 @@ def get_api_key_for_provider(provider: str) -> str | None:
 
 def read_mcp_servers(home: Path) -> list[dict[str, Any]]:
     """Read only explicitly configured MCP servers; never discover or install commands."""
-    from .core.mcp import validate_servers
+    from .agent.mcp import validate_servers
 
     path = Path(home) / "config.yaml"
     data = _parse_simple_yaml(path.read_text(encoding="utf-8")) if path.is_file() else {}

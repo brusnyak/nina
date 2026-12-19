@@ -11,7 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from nina.core import keys, models  # noqa: E402
-from nina.core.render import format_trace  # noqa: E402
+from nina.agent.render import format_trace  # noqa: E402
 from nina.core.tools_core import _run, self_status_tool  # noqa: E402
 from nina.core.types import ToolCtx  # noqa: E402
 
