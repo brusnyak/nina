@@ -112,6 +112,10 @@ def _exit(st: ReplState, arg: str) -> Result:
     return Result(exit=True)
 
 
+def _version(st: ReplState, arg: str) -> Result:
+    return Result("nina 0.1.0")
+
+
 COMMANDS: dict[str, tuple[str, str, Callable[[ReplState, str], Result]]] = {
     "help": ("", "list commands", lambda st, a: Result(help_text())),
     "model": ("[id|auto]", "show or set the model for the next turns", _model),
@@ -126,6 +130,7 @@ COMMANDS: dict[str, tuple[str, str, Callable[[ReplState, str], Result]]] = {
     "trace": ("", "expand the last turn's tool trace", _trace),
     "exit": ("", "leave the REPL", _exit),
     "quit": ("", "leave the REPL", _exit),
+    "version": ("", "show version", _version),
 }
 
 

@@ -25,6 +25,42 @@ class TestEscapedQuotes(unittest.TestCase):
             self.assertEqual(f.read_text(), 'X = {\n    "a": 1,\n    "b": 2,\n}\n')
 
 
+class TestNotFoundHint(unittest.TestCase):
+    def test_mixed_escaping_still_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.py"
+            f.write_text('D = {\n    "t": ("", "x", _t),\n    "e": ("", "y", _e),\n}\n')
+            old = '"t": (\\"\\", \\"x\\", _t),\n    "e\\": (\\"\\", \\"y\\", _e),'
+            r = fs_patch(ctx(d), {"path": "a.py", "old": old, "new": '"t": ("", "x", _t),'})
+            self.assertTrue(r["ok"], r)
+
+    def test_not_found_error_shows_the_closest_real_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "a.py").write_text("def alpha():\n    return 1\n\ndef beta():\n    return 2\n")
+            r = fs_patch(ctx(d), {"path": "a.py", "old": "def betaa():\n    return 22", "new": "x"})
+            self.assertFalse(r["ok"])
+            self.assertIn("def beta():", r["error"])
+            self.assertIn("line 5", r["error"])
+
+
+class TestSyntaxGuard(unittest.TestCase):
+    def test_patch_that_breaks_python_syntax_is_refused_and_file_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.py"
+            f.write_text("x = 1\ny = 2\n")
+            r = fs_patch(ctx(d), {"path": "a.py", "old": "y = 2", "new": 'y = "'})
+            self.assertFalse(r["ok"])
+            self.assertIn("SyntaxError", r["error"])
+            self.assertEqual(f.read_text(), "x = 1\ny = 2\n")
+
+    def test_already_broken_file_and_non_python_are_not_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "b.py").write_text("x = (\n")
+            self.assertTrue(fs_patch(ctx(d), {"path": "b.py", "old": "x = (", "new": "x = (("})["ok"])
+            (Path(d) / "c.txt").write_text("a\n")
+            self.assertTrue(fs_patch(ctx(d), {"path": "c.txt", "old": "a", "new": '"'})["ok"])
+
+
 class TestFsWriteGuard(unittest.TestCase):
     def test_overwriting_existing_file_with_far_less_content_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as d:

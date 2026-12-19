@@ -133,6 +133,38 @@ def _fuzzy_replace(text: str, old: str, new: str) -> str | None:
     return "\n".join(lines[:i] + new.strip("\n").split("\n") + lines[i + n:])
 
 
+def _closest(text: str, old: str) -> str:
+    """Point at the real lines most like `old` so the model can copy them instead of guessing."""
+    import difflib
+    lines = text.split("\n")
+    want = [ln for ln in old.split("\n") if ln.strip()]
+    if not want or not lines:
+        return "re-read the file and copy the exact text."
+    key = max(want, key=len).strip()
+    best = difflib.get_close_matches(key, [ln.strip() for ln in lines], n=1, cutoff=0.5)
+    if not best:
+        return "no similar line found; re-read the file and copy the exact text."
+    i = next(k for k, ln in enumerate(lines) if ln.strip() == best[0])
+    lo, hi = max(0, i - 2), min(len(lines), i + 3)
+    block = "\n".join(lines[lo:hi])
+    return f"closest text is at line {i + 1}; copy it exactly:\n{block}"
+
+
+def _syntax_regression(path: Path, before: str, after: str) -> str | None:
+    """For .py files: an edit must not turn valid code into a SyntaxError. Returns the message, else None."""
+    if path.suffix != ".py":
+        return None
+    try:
+        compile(before, str(path), "exec")
+    except (SyntaxError, ValueError):
+        return None  # already broken: do not block repairs
+    try:
+        compile(after, str(path), "exec")
+    except SyntaxError as e:
+        return f"edit refused, file unchanged: it would introduce SyntaxError ({e.msg}) at line {e.lineno}. Fix your replacement text and retry."
+    return None
+
+
 def fs_patch(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
     full = _safe(ctx, a.get("path", ""))
     if isinstance(full, dict):
@@ -144,17 +176,26 @@ def fs_patch(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
         return _err("'old' must be a non-empty exact snippet")
     text = full.read_text(encoding="utf-8")
     n = text.count(old)
-    if n == 0 and '\\"' in old:  # models sometimes double-escape quotes inside JSON arguments
-        old, new = old.replace('\\"', '"'), new.replace('\\"', '"')
-        n = text.count(old)
+    if n == 0 and "\\" in old:  # models sometimes (double-)escape quotes inside JSON arguments
+        unesc = re.sub(r'\\+(["\'])', r"\1", old)
+        if unesc != old:
+            old, new = unesc, re.sub(r'\\+(["\'])', r"\1", new)
+            n = text.count(old)
     if n == 0:
         fixed = _fuzzy_replace(text, old, new)
         if fixed is not None:
+            bad = _syntax_regression(full, text, fixed)
+            if bad:
+                return _err(bad)
             full.write_text(fixed, encoding="utf-8")
             return {"ok": True, "path": a["path"], "note": "matched ignoring whitespace/quote differences"}
     if n != 1:
-        return _err(f"'old' matched {n} times; it must match exactly once. Add surrounding lines to make it unique." if n else "'old' not found; re-read the file and copy the exact text.")
-    full.write_text(text.replace(old, new, 1), encoding="utf-8")
+        return _err(f"'old' matched {n} times; it must match exactly once. Add surrounding lines to make it unique." if n else "'old' not found. " + _closest(text, old))
+    after = text.replace(old, new, 1)
+    bad = _syntax_regression(full, text, after)
+    if bad:
+        return _err(bad)
+    full.write_text(after, encoding="utf-8")
     return {"ok": True, "path": a["path"]}
 
 
