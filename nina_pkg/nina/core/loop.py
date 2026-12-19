@@ -48,7 +48,7 @@ NO_PROGRESS = ("[no progress] You keep reading without touching new files or mak
                "Make the edit now, or state what is blocking you. Three more read-only steps without progress will stop this turn.")
 
 REPEAT_RESULT = {"ok": False, "error": "repeat blocked: this exact call already ran twice this turn with no change in between. "
-                 "Use a different tool or arguments, or report what you have."}
+                 "Use a different tool or arguments, or report what you have.", "repeat": True}
 
 BeforeTool = Callable[[str, dict[str, Any]], tuple[bool, str]]
 
@@ -371,7 +371,8 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
         for c, res in zip(calls, results):
             tool = registry.get(c.name)
             ok = bool(res.get("ok", True))
-            fail_streak = 0 if ok else fail_streak + 1
+            if not res.get("repeat"):  # a guard refusal is not a tool failure; other guards bound the repetition
+                fail_streak = 0 if ok else fail_streak + 1
             if tool is not None and tool.risk == "write" and ok and res.get("changed", True):
                 wrote = True
                 dirty, verified = True, False

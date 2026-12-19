@@ -85,6 +85,15 @@ class TestVerifyAndRepair(unittest.TestCase):
         self.assertEqual((t.stop, t.verified), ("final", True))
 
 
+class TestRepeatBlockIsNotAFailure(unittest.TestCase):
+    def test_blocked_repeats_do_not_trip_the_failure_stall(self) -> None:
+        reads = [call("fs_read", {"path": "a"}, cid=f"c{i}") for i in range(6)]
+        e = Env([tool("fs_read", "read", {"ok": True, "content": "x"})])
+        t = e.run(FakeLLM(reads + [say("done")]))
+        self.assertNotIn("in a row failed", t.text)
+        self.assertNotEqual(t.stop, "stalled") if "failed" in t.text else None
+
+
 class TestLoop(unittest.TestCase):
     def test_plain_answer_one_step(self) -> None:
         e = Env()
