@@ -182,3 +182,98 @@ class TestKeyPoolRotation(unittest.TestCase):
         from nina.core.llm import KeyPool
         firsts = {KeyPool(["a", "b", "c", "d", "e", "f"]).acquire()[0] for _ in range(60)}
         self.assertGreater(len(firsts), 1)
+
+
+class _FakeStreamResponse:
+    """Fake urllib response: context manager, iterable of SSE byte lines, read() -> joined bytes."""
+
+    def __init__(self, lines: list[bytes]) -> None:
+        self._lines = list(lines)
+        self._body = b"".join(self._lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def read(self):
+        return self._body
+
+
+class TestStreamingChat(unittest.TestCase):
+    def _llm(self):
+        return LLM("http://127.0.0.1:9/v1", "m", keys=["k"], sleep=lambda s: None)
+
+    def test_streams_content_deltas_in_order_and_captures_usage(self):
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"lo"}}]}\n',
+            b'data: {"choices":[{"delta":{}}], "usage":{"total_tokens":9}}\n',
+            b"data: [DONE]\n",
+        ]
+        with patch("nina.core.llm.urllib.request.urlopen") as mock:
+            mock.return_value = _FakeStreamResponse(lines)
+            received = []
+            r = self._llm().chat([{"role": "user", "content": "hi"}], tools=None, on_text=received.append)
+            body = json.loads(mock.call_args.args[0].data)
+        self.assertEqual(received, ["Hel", "lo"])
+        self.assertEqual(r.text, "Hello")
+        self.assertEqual(r.usage, {"total_tokens": 9})
+        self.assertTrue(body["stream"])
+
+    def test_streams_tool_call_fragments_into_tool_calls(self):
+        chunk1 = {
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "t1",
+                        "function": {"name": "fs_read", "arguments": '{"path": "'}
+                    }]
+                }
+            }]
+        }
+        chunk2 = {
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": {"arguments": 'a.py"}'}
+                    }]
+                }
+            }]
+        }
+        lines = [b"data: " + json.dumps(c).encode() + b"\n" for c in (chunk1, chunk2)] + [b"data: [DONE]\n"]
+        with patch("nina.core.llm.urllib.request.urlopen") as mock:
+            mock.return_value = _FakeStreamResponse(lines)
+            r = self._llm().chat([{"role": "user", "content": "hi"}], tools=None, on_text=lambda d: None)
+        self.assertEqual([(tc.id, tc.name, tc.args) for tc in r.tool_calls], [("t1", "fs_read", {"path": "a.py"})])
+
+    def test_plain_json_response_still_yields_reply(self):
+        payload = {"choices": [{"message": {"role": "assistant", "content": "plain answer"}}], "usage": {"total_tokens": 3}}
+        lines = [json.dumps(payload).encode()]
+        with patch("nina.core.llm.urllib.request.urlopen") as mock:
+            mock.return_value = _FakeStreamResponse(lines)
+            r = self._llm().chat([{"role": "user", "content": "hi"}], tools=None, on_text=lambda d: None)
+        self.assertEqual(r.text, "plain answer")
+        self.assertEqual(r.usage, {"total_tokens": 3})
+        self.assertEqual(r.reasoning, "")
+
+    def test_reasoning_content_deltas_land_in_reasoning(self):
+        lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n',
+            b'data: {"choices":[{"delta":{"reasoning_content":"ing"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"answer"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+        with patch("nina.core.llm.urllib.request.urlopen") as mock:
+            mock.return_value = _FakeStreamResponse(lines)
+            received = []
+            r = self._llm().chat([{"role": "user", "content": "hi"}], tools=None, on_text=received.append)
+        self.assertEqual(received, ["answer"])
+        self.assertEqual(r.text, "answer")
+        self.assertEqual(r.reasoning, "thinking")

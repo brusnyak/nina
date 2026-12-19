@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from nina.core.__main__ import main
 from nina.core.context import compact
 from nina.core.llm import Reply
+from nina.core.permissions import PermissionRule
 from nina.core.prompt import build_system
 from nina.core.safety import default_before_tool
 
@@ -165,3 +166,44 @@ class TestWriteGuardUsesTheTargetsRepo(unittest.TestCase):
             self.assertFalse(hook("fs_write", {"path": "self/a.py"})[0])         # inner repo on main stays protected
             self.git(sandbox, "init", "-q", "-b", "main")
             self.assertFalse(hook("fs_write", {"path": "scratch/b.txt"})[0])     # the working directory itself is a repo on main
+
+
+class TestPermissionRuleWiring(unittest.TestCase):
+    def test_fs_write_to_env_denied_by_default_rule(self) -> None:
+        # x.env is not a secret path (.env.example is the only exempt .env.* name),
+        # so the rule path fires: edit *.env* -> deny.
+        with tempfile.TemporaryDirectory() as d:
+            hook = default_before_tool(Path(d))
+            ok, why = hook("fs_write", {"path": "x.env", "content": "x"})
+            self.assertFalse(ok)
+            self.assertIn("denied", why)
+
+    def test_fs_read_env_example_allowed_by_default_rule(self) -> None:
+        # .env.example is explicitly not a secret path and the allow rule wins (last match).
+        with tempfile.TemporaryDirectory() as d:
+            hook = default_before_tool(Path(d))
+            self.assertTrue(hook("fs_read", {"path": ".env.example"})[0])
+
+    def test_ask_rule_blocked_without_confirm_allowed_with_confirm(self) -> None:
+        # Custom ask rule matches read *.secret; last match wins over DEFAULT_RULES.
+        with tempfile.TemporaryDirectory() as d:
+            hook = default_before_tool(
+                Path(d), rules=[PermissionRule("read", "*.secret", "ask")]
+            )
+            self.assertFalse(hook("fs_read", {"path": "a.secret"})[0])
+            hook_with_confirm = default_before_tool(
+                Path(d),
+                rules=[PermissionRule("read", "*.secret", "ask")],
+                confirm=lambda action, resource: True,
+            )
+            self.assertTrue(hook_with_confirm("fs_read", {"path": "a.secret"})[0])
+
+    def test_custom_deny_rule_blocks_fs_read(self) -> None:
+        # Custom deny rule is appended after DEFAULT_RULES and wins (last match).
+        with tempfile.TemporaryDirectory() as d:
+            hook = default_before_tool(
+                Path(d), rules=[PermissionRule("read", "*.env", "deny")]
+            )
+            ok, why = hook("fs_read", {"path": "config.env"})
+            self.assertFalse(ok)
+            self.assertIn("denied", why)
