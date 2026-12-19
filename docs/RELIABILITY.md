@@ -42,11 +42,11 @@ never self-certify; a green gate + my re-run is the evidence standard.
 
 | Resource | Status | Evidence / notes |
 |---|---|---|
-| J-Code via `lbx`, workers `jcode-nim_1/5/6` | Working, flaky | 3 of 6 delegations landed gated this session (intake fix nim_1, todo nim_6, permissions nim_5). Failures: nim_5 `agentgrep not allowed` crash, nim_1 timeout + cooldown (`workers_exhausted`), lbx gate-from-root import trap (test files must `sys.path.insert(parents[2])`), worker patches polluted with `.pytest_cache`/`__pycache__` if worker runs pytest bare. |
-| NIM keys NIM_1–NIM_7 | 1–5 usable via fnox everywhere; NIM_6 works inside this repo (repo `fnox.toml` registers it) and via lbx workers; **NIM_7 stored in keychain but NOT registered** in `~/.config/fnox/config.toml` → `fnox exec --only NIM_7` rejected. Registering it = global config edit (owner approval pending). |
+| J-Code via `lbx`, workers `jcode-nim_1..7` | Working, flaky | Workers for NIM_1–7 registered in `~/.lbx/workers.json` (2026-12-19). Landed gated: intake fix (nim_1), todo (nim_6), permissions (nim_5), compaction (nim_4), keylog (nim_7), SSE parser (nim_2). Failures seen: nim_5 `agentgrep not allowed` crash, nim_1 timeout + cooldown (`workers_exhausted`), lbx gate-from-root import trap (test files must `sys.path.insert(parents[2])`), worker patches polluted with `.pytest_cache`/`__pycache__` if worker runs pytest bare. Orchestrate ≥3 workers in parallel on disjoint files; main session integrates + re-verifies. |
+| NIM keys NIM_1–NIM_7 + Google/Groq/OpenRouter | Registered in fnox global config | `~/.config/fnox/config.toml` now registers NIM_6, NIM_7, OPENROUTER_API_KEY, GOOGLE_STUDIO_API_2/3/4 (added 2026-12-19; injection verified for NIM_6/7). Groq probe via JCode: auth reaches Groq, but `llama-3.3-70b-versatile` retired (404) and `gpt-oss-120b` free TPM 8000 < JCode prompt (~9k tok, 413) — multi-provider JCode worker (`lbx-jcode-worker-p`, provider/key/env/model args) pending its delegated creation; Google free-tier chat limits are per-model (see `docs/research/harness-comparison-2026-12-19.md`). |
 | Nina directly (`nina -p`) | Works on gen4 | Live samples: answer task ✓, edit task ×2 ✓ verified. n=3 anecdotes, **not** a reliability measurement (see bar below). |
 | Pi | Stopped 2026-12-19 (owner instruction). Binary: `~/.local/bin/pi`, wrapper pins NIM_1 via fnox. Restartable for showcase comparisons. |
-| Overseer (observer) | **Working and recording** | launchd `com.yegor.overseer` loaded; `~/.overseer/findings.jsonl` live (905KB, updated today); `cd ~/Developer/overseer && python3 -m overseer report --since 24h` → 139 findings (21 high). Reads Nina sessions + event sidecar, Codex sessions, idle logs. Caveat: precision unlabelled — some HIGHs are bench-harness claims the sidecar now covers; owner labels needed to measure. |
+| Overseer (observer) | **Working and recording** | launchd `com.yegor.overseer` loaded; `~/.overseer/findings.jsonl` live (905KB, updated today); `cd ~/Developer/overseer && python3 -m overseer report --since 24h` → 139 findings (21 high). Reads Nina sessions + event sidecar, Codex sessions, idle logs. Caveat: precision unlabelled — some HIGHs are bench-harness claims the sidecar now covers; owner labels needed to measure. **Key monitoring**: Nina logs every pool attempt to `~/.nina/key-usage.jsonl` (key name/index/model/tokens, never values; `core/keylog.py`); overseer `key-spread` check (commit `fb80c0f` in overseer repo, 34 tests pass) flags one key serving >80% of ≥20 calls. Note Nina's pool round-robins over *all* injected keys incl. `~/.nina/.env`'s `NVIDIA_API_KEY` — for single-key experiments that key must be absent. |
 | Tickets | `~/.claude/scripts/ticket`, Nina work under `T-20261215-02` | Log every change (cmd, exit, note). |
 | Bench/showcase | `bench/agent_bench.py`, `bench/showcase/tasks.py` (12 tasks, setup+export) | Not yet run end-to-end on gen4 — that's the reliability bar below. |
 
@@ -88,8 +88,8 @@ tasks in scratch/sandbox dirs, not for unattended work on real projects.
 
 ## Pending owner decisions
 
-- Register NIM_7 (and NIM_6) in `~/.config/fnox/config.toml`; add lbx J-Code
-  workers for NIM_2/3/4/7 so no key sits idle.
+- ~~Register NIM_7 (and NIM_6) in `~/.config/fnox/config.toml`; add lbx J-Code workers for NIM_2/3/4/7~~ — **done 2026-12-19** (keys registered + injection verified; workers `jcode-nim_1..7` in `~/.lbx/workers.json`).
+- Multi-provider JCode workers (Groq/OpenRouter/Google via `lbx-jcode-worker-p`): script delegated; entries to add per provider once a live tiny run passes its gate (Groq free TPM may block JCode's large prompt — see inventory).
 - Run the full reliability battery (bench repeats + 12 showcase tasks, Nina on
   one key vs Pi on another) now for a baseline, then fix gaps and re-measure —
   recommended — or wire gaps first and measure once.

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from .keylog import append_record
 from .models import DEFAULT_MODEL
+from .sse import parse_openai_sse
 
 NIM_BASE = "https://integrate.api.nvidia.com/v1"
 
@@ -139,10 +140,71 @@ class LLM:
             idx, key = nxt
             if backoff: self._sleep_cancelable((2 ** min(attempt - 1, 3)) * random.uniform(0.8, 1.2))
 
+    def _post_stream(self, body: dict[str, Any], on_delta: Callable[[str], None]) -> dict[str, Any]:
+        """Streaming post. Returns {'_sse': parsed} or {'_json': data} (provider ignored stream=true).
+        Retries other keys only for failures before the first byte; mid-stream errors raise."""
+        max_attempts, last, attempt = len(self._pool) + self.retries, "no attempt", 0
+        if (nxt := self._acquire_waiting()) is None: raise LLMError("no API key available (all keys rate-limited or quarantined)")
+        idx, key = nxt
+        while True:
+            if self._cancel is not None and self._cancel.is_set(): raise KeyboardInterrupt("cancelled")
+            req = urllib.request.Request(f"{self.base_url}/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                                                  "Authorization": f"Bearer {key}"})
+            backoff = False
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    lines: list[str] = []
+                    try:
+                        for raw_line in r:
+                            if self._cancel is not None and self._cancel.is_set(): raise KeyboardInterrupt("cancelled")
+                            line = raw_line.decode("utf-8", "replace") if isinstance(raw_line, bytes) else str(raw_line)
+                            lines.append(line)
+                            for d in parse_openai_sse([line])["text_deltas"]: on_delta(d)
+                    except (urllib.error.URLError, TimeoutError, OSError) as e:
+                        self._log_key(idx, 0)
+                        raise LLMError(f"stream interrupted: {str(e)[:120]}".replace(key, "***")) from None
+                joined = "".join(lines).strip()
+                if joined.startswith("{"):
+                    data = json.loads(joined)
+                    self._log_key(idx, (data.get("usage") or {}).get("total_tokens", 0))
+                    return {"_json": data}
+                parsed = parse_openai_sse(lines)
+                self._log_key(idx, (parsed.get("usage") or {}).get("total_tokens", 0))
+                return {"_sse": parsed}
+            except urllib.error.HTTPError as e:
+                last = f"HTTP {e.code}: {(e.read() or b'').decode('utf-8', 'replace')[:200].replace(key, '***')}"
+                if e.code == 429: self._pool.penalize(idx, parse_retry_after(e.headers.get("Retry-After") if e.headers else None))
+                elif e.code in (401, 403):
+                    self._pool.quarantine(idx, f"HTTP {e.code}")
+                    if not self._pool.has_healthy(): raise LLMError(last) from None
+                elif e.code == 408 or e.code >= 500: backoff = True
+                else: raise LLMError(last) from None
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last, backoff = f"network error: {str(e)[:120]}".replace(key, "***"), True
+            attempt += 1; self._log_key(idx, 0)
+            if attempt >= max_attempts: raise LLMError(f"model call failed after {attempt} attempts: {last}")
+            if (nxt := self._acquire_waiting()) is None:
+                raise LLMError(f"model call failed after {attempt} attempts: {last} (all keys rate-limited or quarantined; waited up to {self.max_wait_s:.0f}s)")
+            idx, key = nxt
+            if backoff: self._sleep_cancelable((2 ** min(attempt - 1, 3)) * random.uniform(0.8, 1.2))
+
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
              on_text: Callable[[str], None] | None = None, tool_choice: Any = None) -> Reply:
         body: dict[str, Any] = {"model": self.model, "messages": messages, **({"tools": tools, **({"tool_choice": tool_choice} if tool_choice else {})} if tools else {})}
-        data = self._post(body)
+        if on_text is not None:
+            body["stream"] = True
+            out = self._post_stream(body, on_text)
+            if "_sse" in out:
+                p = out["_sse"]
+                text = p["text"] or ""
+                raw_calls = [{"id": tc.get("id") or "", "type": "function",
+                              "function": {"name": tc.get("name") or "", "arguments": tc.get("arguments") or "{}"}} for tc in p["tool_calls"]]
+                raw: dict[str, Any] = {"role": "assistant", "content": text or None, **({"tool_calls": raw_calls} if raw_calls else {})}
+                return Reply(text, [_parse_call(c) for c in raw_calls], p["usage"] or {}, raw, p["reasoning"] or "")
+            data = out["_json"]
+        else:
+            data = self._post(body)
         try: msg = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError): raise LLMError(f"unexpected response shape: {str(data)[:200]}") from None
         text = msg.get("content") or ""
