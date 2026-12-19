@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,24 @@ class Session:
     def append(self, msg: dict[str, Any]) -> None:
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(msg, ensure_ascii=False) + "\n")
+
+    @property
+    def events_path(self) -> Path:
+        """Harness events live beside, not inside, the transcript: the transcript is replayed to the model."""
+        return self.path.parent / "events" / self.path.name
+
+    def log_event(self, kind: str, **data: Any) -> bool:
+        """Append one harness event (verify, repair_round, turn_end). Never raises: an observer log must not break a turn."""
+        try:
+            self.events_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.events_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": time.time(), "event": kind, **data}, ensure_ascii=False, default=str) + "\n")
+            return True
+        except OSError as exc:
+            if not getattr(self, "_event_warned", False):
+                self._event_warned = True
+                print(f"nina: event log unavailable: {exc}", file=sys.stderr)
+            return False
 
     def messages(self) -> list[dict[str, Any]]:
         if not self.path.exists():

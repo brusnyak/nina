@@ -148,6 +148,16 @@ def _execute(call: ToolCall, registry: Registry, ctx: ToolCtx, before_tool: Befo
         return {"ok": False, "error": f"{type(err).__name__}: {err}"}
 
 
+LOGGED_EVENTS = frozenset({"final_verification", "auto_check", "repair_round", "turn_end"})
+
+
+def _brief(value: Any) -> Any:
+    """Event payloads for the observer log: redacted, bounded."""
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    return redact(value if isinstance(value, str) else json.dumps(value, default=str))[:500]
+
+
 def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx: ToolCtx, system: str,
              max_steps: int = 40, before_tool: BeforeTool | None = None, parallel_reads: bool = True,
              plan: bool = True, token_budget: int | None = None, profile: Profile | None = None,
@@ -172,6 +182,8 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
 
     def emit(kind: str, **data: Any) -> None:
         ctx.emit(Event(kind, data))
+        if kind in LOGGED_EVENTS:
+            session.log_event(kind, **{k: _brief(v) for k, v in data.items() if k != "text"})
 
     def inject(text: str) -> None:
         m = {"role": "user", "content": text}
@@ -299,6 +311,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
             if dirty and edited and repairs < 2 and registry.get("run_checks") is not None:
                 # Edits exist and the checks have not passed: run them ourselves, and send failures back to the model.
                 result = _execute(ToolCall(f"auto-check-{repairs}", "run_checks", {}), registry, ctx, before_tool)
+                emit("auto_check", ok=bool(result.get("ok", True)), detail=result.get("error") or result.get("output") or "")
                 if result.get("ok", True):
                     dirty = False
                     verified = None if untrusted_tests else True
