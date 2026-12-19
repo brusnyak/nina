@@ -52,6 +52,42 @@ def _fetch_watcher_snapshot(
         )
         return (digest[:280], None, urgent)
 
+    if kind == "workspace_drift":
+        active_vault = vault or NinaVault()
+        marker_hits = 0
+        file_count = 0
+        skip = {".git", "node_modules", "__pycache__", "dist", ".venv", "venv"}
+        for dirpath, dirnames, filenames in os.walk(workdir):
+            dirnames[:] = [d for d in dirnames if d not in skip and not d.startswith(".nina")]
+            for fname in filenames:
+                if not fname.endswith((".py", ".ts", ".tsx", ".js")):
+                    continue
+                file_count += 1
+                if file_count > 1200:
+                    break
+                try:
+                    txt = Path(dirpath, fname).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if any(tok in txt for tok in ("FIXME:", "BUG:", "XXX:")):
+                    marker_hits += 1
+            if file_count > 1200:
+                break
+        eval_info = active_vault.eval_summary(limit=12)
+        consec = int(eval_info.get("consecutive_failures", 0) or 0)
+        pending_props = len(active_vault.list_proposals(status="pending"))
+        if marker_hits == 0 and consec == 0 and pending_props == 0:
+            return (f"WORKSPACE_STEADY:{file_count}files", None, False)
+        parts = [f"files={file_count}"]
+        if marker_hits:
+            parts.append(f"markers={marker_hits}")
+        if consec:
+            parts.append(f"eval_failures={consec}")
+        if pending_props:
+            parts.append(f"pending_proposals={pending_props}")
+        urgent = consec >= 2
+        return ("DRIFT:" + " ".join(parts), None, urgent)
+
     if kind == "ai_topic" and target.strip():
         search_res = web_search(ToolCtx(workdir=workdir), {"query": target, "max_results": 3})
         items = search_res.get("results") or []
@@ -201,7 +237,7 @@ def run_pulse_sweep(
                 pass
 
         try:
-            if watcher["kind"] == "daily_checkin":
+            if watcher["kind"] in {"daily_checkin", "workspace_drift"}:
                 snap = _fetch_watcher_snapshot(watcher, workdir, vault=vault)
             else:
                 snap = _fetch_watcher_snapshot(watcher, workdir)
@@ -213,8 +249,9 @@ def run_pulse_sweep(
         except Exception:
             continue
 
+        bias = vault.get_evi_bias(watcher["id"]) if hasattr(vault, "get_evi_bias") else 0.0
         evi_score = round(
-            scored["novelty"] * scored["actionability"] * scored["urgency"] - scored["interruption_cost"],
+            scored["novelty"] * scored["actionability"] * scored["urgency"] - scored["interruption_cost"] + bias,
             3,
         )
         threshold = float(cfg.evi_threshold)
@@ -279,8 +316,14 @@ def run_idle_cycle(
 
     home = core_home()
     workdir = cfg.resolved_workdir()
+    active_vault = vault or NinaVault()
     store = GoalStore(home / "goals.db")
-    proposed = run_intake(store, workdir)
+    import inspect
+    params = inspect.signature(run_intake).parameters
+    if "vault" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        proposed = run_intake(store, workdir, vault=active_vault)
+    else:
+        proposed = run_intake(store, workdir)
     if not execute_goals or not get_api_key_for_provider(cfg.provider):
         return {"ran": False, "why": "intake_only" if execute_goals else "skipped", "new_proposals": proposed}
 

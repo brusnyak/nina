@@ -435,6 +435,7 @@ class NinaVault:
             if watcher_count == 0:
                 default_watchers = [
                     ("watch_local_checks", "Nina Self-Checks", "local_checks", "nina_pkg"),
+                    ("watch_workspace_drift", "Workspace Drift & Instinct", "workspace_drift", "."),
                     ("watch_daily_checkin", "Evening Digest & Runway Check-In", "daily_checkin", "pillars:harness,research,personal"),
                     ("watch_hermes", "NousResearch/hermes-agent", "github_repo", "NousResearch/hermes-agent"),
                     ("watch_claude_code", "anthropics/claude-code", "github_repo", "anthropics/claude-code"),
@@ -444,6 +445,10 @@ class NinaVault:
                         "INSERT INTO watchers (id, label, kind, target, enabled) VALUES (?, ?, ?, ?, 1)",
                         (wid, label, kind, target),
                     )
+            conn.execute(
+                "INSERT OR IGNORE INTO watchers (id, label, kind, target, enabled) VALUES (?, ?, ?, ?, 1)",
+                ("watch_workspace_drift", "Workspace Drift & Instinct", "workspace_drift", "."),
+            )
 
             backlog_count = conn.execute("SELECT COUNT(*) AS cnt FROM backlog_tickets").fetchone()["cnt"]
             if backlog_count == 0:
@@ -1145,6 +1150,32 @@ class NinaVault:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM evi_logs ORDER BY timestamp DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
+
+    def get_evi_bias(self, watcher_id: str) -> float:
+        raw = self.get_setting(f"evi_bias:{watcher_id}", "0.0")
+        try:
+            return max(-0.25, min(0.25, float(raw)))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def record_evi_feedback(self, evi_log_id: str, decision: str) -> dict[str, Any] | None:
+        clean = "act" if decision == "act" else "dismiss"
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM evi_logs WHERE id = ?", (evi_log_id,)).fetchone()
+        if not row:
+            return None
+        wid = str(row["watcher_id"])
+        delta = 0.06 if clean == "act" else -0.08
+        new_bias = round(max(-0.25, min(0.25, self.get_evi_bias(wid) + delta)), 3)
+        self.set_setting(f"evi_bias:{wid}", str(new_bias))
+        self.set_setting(f"evi_feedback:{evi_log_id}", clean)
+        return {"id": evi_log_id, "watcher_id": wid, "decision": clean, "bias": new_bias}
+
+    def list_evi_feedback_map(self) -> dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings WHERE key LIKE 'evi_feedback:%'").fetchall()
+        prefix = "evi_feedback:"
+        return {str(r["key"])[len(prefix):]: str(r["value"]) for r in rows}
 
     def list_backlog(self, status: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:

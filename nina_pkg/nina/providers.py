@@ -1,6 +1,7 @@
 """Multi-provider BYOK client & live model discovery (NVIDIA NIM, Gemini, OpenRouter, OpenAI-compatible)."""
 from __future__ import annotations
 
+import email.utils
 import http.client
 import json
 import threading
@@ -37,7 +38,13 @@ NON_CHAT_PATTERNS = (
     "shield",
     "reward",
     "calibration",
-    "decision-8b",
+    "decision-",
+    "-image",
+    "nano-banana",
+    "transcribe",
+    "lyria",
+    "genie-",
+    "omni-",
 )
 
 NIM_PREFERRED_ORDER = (
@@ -52,7 +59,7 @@ NIM_PREFERRED_ORDER = (
 )
 
 DEFAULT_EMBED_MODELS: dict[str, str] = {
-    "gemini": "text-embedding-004",
+    "gemini": "gemini-embedding-2",
     "nim": "nvidia/nv-embedqa-e5-v5",
     "openrouter": "openai/text-embedding-3-small",
     "litellm": "text-embedding-3-small",
@@ -192,7 +199,12 @@ def _http_json(
                     try:
                         delay = min(15.0, max(0.5, float(retry_after_raw)))
                     except ValueError:
-                        pass
+                        try:
+                            dt = email.utils.parsedate_to_datetime(retry_after_raw)
+                            if dt is not None:
+                                delay = min(15.0, max(0.5, dt.timestamp() - time.time()))
+                        except (TypeError, ValueError, OverflowError):
+                            pass
                 time.sleep(delay)
                 continue
             raise last_err from err
@@ -473,7 +485,12 @@ def _http_sse_chat(
                     try:
                         delay = min(15.0, max(0.5, float(retry_after_raw)))
                     except ValueError:
-                        pass
+                        try:
+                            dt = email.utils.parsedate_to_datetime(retry_after_raw)
+                            if dt is not None:
+                                delay = min(15.0, max(0.5, dt.timestamp() - time.time()))
+                        except (TypeError, ValueError, OverflowError):
+                            pass
                 time.sleep(delay)
                 continue
             raise last_err from err

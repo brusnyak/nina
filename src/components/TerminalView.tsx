@@ -45,6 +45,9 @@ const DEFAULT_SLASH_COMMANDS: SlashCommandSpec[] = [
   { cmd: "/restart", usage: "/restart", description: "Clear active session and reload state" },
   { cmd: "/theme", usage: "/theme [night|day|warm]", description: "Switch Night, Day, or Warm theme", takesArg: true },
   { cmd: "/skin", usage: "/skin [lingonberry|warm|mono]", description: "Switch terminal palette skin", takesArg: true },
+  { cmd: "/soul", usage: "/soul [show|preset <name>|reset]", description: "Inspect or switch Nina's persona preset", takesArg: true },
+  { cmd: "/env", usage: "/env [refresh]", description: "Inspect ADE, OS, shell, git, and runtime environment", takesArg: true },
+  { cmd: "/connectors", usage: "/connectors", description: "Show external connector & MCP readiness" },
   { cmd: "/clear", usage: "/clear", description: "Clear terminal transcript and active session" },
 ];
 
@@ -129,6 +132,7 @@ export function TerminalView({
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [paletteIdx, setPaletteIdx] = useState(0);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
+  const [fileSuggestions, setFileSuggestions] = useState<string[]>([]);
   const [resolvingProposalId, setResolvingProposalId] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -201,22 +205,126 @@ export function TerminalView({
     []
   );
 
-  const showPalette = useMemo(() => {
-    if (paletteDismissed) return false;
-    if (!input.startsWith("/")) return false;
-    if (input.includes("\n") || input.includes(" ")) return false;
-    return true;
+  const catalogModels = useMemo(() => {
+    const map = state?.models_catalog?.models;
+    if (!map) return [];
+    return Object.keys(map).sort();
+  }, [state?.models_catalog]);
+
+  const activeAtToken = useMemo(() => {
+    if (paletteDismissed) return null;
+    const m = input.match(/(?:^|\s)@([^\s@]*)$/);
+    return m ? m[1] : null;
   }, [input, paletteDismissed]);
 
-  const filteredCommands = useMemo(() => {
-    if (!showPalette) return [];
-    const q = input.toLowerCase();
-    return DEFAULT_SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
-  }, [input, showPalette]);
+  useEffect(() => {
+    if (activeAtToken === null) {
+      setFileSuggestions([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `/api/workspace/files?prefix=${encodeURIComponent(activeAtToken)}&limit=16`,
+          { signal: ctrl.signal }
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { files?: string[] };
+        setFileSuggestions(Array.isArray(data.files) ? data.files : []);
+      } catch {
+        // ignore aborted or transient lookup errors
+      }
+    }, 90);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [activeAtToken]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+  }, [input]);
+
+  interface CompletionItem {
+    key: string;
+    label: string;
+    description: string;
+    insert: string;
+    runNow?: boolean;
+    kind: "slash" | "arg" | "file";
+  }
+
+  const completions = useMemo<CompletionItem[]>(() => {
+    if (paletteDismissed) return [];
+
+    // @file completion
+    if (activeAtToken !== null) {
+      return fileSuggestions.map((rel) => ({
+        key: `file:${rel}`,
+        label: `@${rel}`,
+        description: "workspace file",
+        insert: input.replace(/@([^\s@]*)$/, `@${rel} `),
+        kind: "file" as const,
+      }));
+    }
+
+    // Slash command name completion
+    if (input.startsWith("/") && !input.includes("\n") && !input.includes(" ")) {
+      const q = input.toLowerCase();
+      return DEFAULT_SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q)).map((c) => ({
+        key: `cmd:${c.cmd}`,
+        label: c.cmd,
+        description: c.description,
+        insert: c.takesArg ? `${c.cmd} ` : c.cmd,
+        runNow: !c.takesArg,
+        kind: "slash" as const,
+      }));
+    }
+
+    // Slash command argument completion
+    if (input.startsWith("/") && !input.includes("\n") && input.includes(" ")) {
+      const spaceIdx = input.indexOf(" ");
+      const cmd = input.slice(0, spaceIdx).toLowerCase();
+      const rest = input.slice(spaceIdx + 1);
+      const q = rest.toLowerCase();
+
+      const argMap: Record<string, string[]> = {
+        "/model": ["auto", ...catalogModels],
+        "/provider": ["nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"],
+        "/approve": ["auto", "prompt", "plan"],
+        "/theme": ["night", "day", "warm", "system"],
+        "/skin": ["lingonberry", "warm", "mono"],
+        "/soul": ["show", "preset jarvis", "preset friday", "preset mentor", "preset minimal", "reset"],
+        "/env": ["refresh"],
+        "/resume": (state?.sessions || []).map((s) => s.session_id),
+        "/mcp": ["list", "add github", "add fetch", "add brave-search", "add tavily-search", "add sqlite", "add postgres"],
+      };
+      const choices = argMap[cmd] || [];
+      return choices
+        .filter((val) => val.toLowerCase().startsWith(q))
+        .slice(0, 14)
+        .map((val) => ({
+          key: `arg:${cmd}:${val}`,
+          label: `${cmd} ${val}`,
+          description: "argument",
+          insert: `${cmd} ${val}`,
+          runNow: false,
+          kind: "arg" as const,
+        }));
+    }
+
+    return [];
+  }, [activeAtToken, catalogModels, fileSuggestions, input, paletteDismissed, state?.sessions]);
+
+  const showPalette = completions.length > 0;
 
   useEffect(() => {
     setPaletteIdx(0);
-  }, [input]);
+  }, [input, completions.length]);
 
   const handleResolveProposal = useCallback(
     async (id: string, decision: "approved" | "rejected") => {
@@ -299,7 +407,7 @@ export function TerminalView({
           [
             ...DEFAULT_SLASH_COMMANDS.map((c) => `${c.usage.padEnd(28, " ")} ${c.description}`),
             "",
-            "keys: enter send · shift+enter newline · ↑/↓ history · tab complete · ctrl+l clear",
+            "keys: enter send · shift+enter newline · tab complete · @file attach · ctrl+c cancel/clear · ctrl+l clear",
           ],
           "normal"
         );
@@ -365,6 +473,20 @@ export function TerminalView({
       abortRef.current = null;
     }
   }, []);
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (busy && e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c") {
+        const selected = window.getSelection()?.toString() || "";
+        if (!selected) {
+          e.preventDefault();
+          cancelActiveTurn();
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [busy, cancelActiveTurn]);
 
   const submitPrompt = useCallback(
     async (rawText?: string) => {
@@ -561,15 +683,32 @@ export function TerminalView({
       return;
     }
 
-    if (showPalette && filteredCommands.length > 0) {
+    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c") {
+      const el = e.currentTarget;
+      const hasSelection = el.selectionStart !== el.selectionEnd;
+      if (busy) {
+        e.preventDefault();
+        cancelActiveTurn();
+        return;
+      }
+      if (!hasSelection && input.length > 0) {
+        e.preventDefault();
+        setInput("");
+        setPaletteDismissed(true);
+        setHistoryIdx(-1);
+        return;
+      }
+    }
+
+    if (showPalette && completions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setPaletteIdx((i) => (i + 1) % filteredCommands.length);
+        setPaletteIdx((i) => (i + 1) % completions.length);
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setPaletteIdx((i) => (i - 1 + filteredCommands.length) % filteredCommands.length);
+        setPaletteIdx((i) => (i - 1 + completions.length) % completions.length);
         return;
       }
       if (e.key === "Escape") {
@@ -579,20 +718,28 @@ export function TerminalView({
       }
       if (e.key === "Tab") {
         e.preventDefault();
-        const picked = filteredCommands[paletteIdx];
+        const picked = completions[paletteIdx];
         if (picked) {
-          setInput(picked.takesArg ? `${picked.cmd} ` : picked.cmd);
+          setInput(picked.insert);
+          if (picked.kind === "file") {
+            setPaletteDismissed(false);
+          }
         }
         return;
       }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        const picked = filteredCommands[paletteIdx];
+        const picked = completions[paletteIdx];
         if (picked) {
-          if (picked.takesArg && ["/resume", "/vault"].includes(picked.cmd) && input.trim() !== picked.cmd) {
-            setInput(`${picked.cmd} `);
+          if (picked.kind === "file" || picked.kind === "arg") {
+            setInput(picked.insert);
+            setPaletteDismissed(true);
+          } else if (picked.runNow) {
+            void submitPrompt(picked.label);
+          } else if (input.trim() === picked.label) {
+            void submitPrompt(picked.label);
           } else {
-            void submitPrompt(picked.cmd);
+            setInput(picked.insert);
           }
         } else {
           void submitPrompt();
@@ -639,11 +786,6 @@ export function TerminalView({
   const activeModelLabel =
     modelOverride !== "auto" ? modelOverride : state?.model || "auto";
   const activeApproveLabel = approveOverride || state?.approval_mode || "auto";
-  const catalogModels = useMemo(() => {
-    const map = state?.models_catalog?.models;
-    if (!map) return [];
-    return Object.keys(map).sort();
-  }, [state?.models_catalog]);
 
   const hasAnyKey = state
     ? state.has_nvidia_key ||
@@ -953,7 +1095,7 @@ export function TerminalView({
       {/* Pinned pure terminal prompt + Crush/pi-style bottom statusline */}
       <footer className="relative shrink-0 px-4 pt-2 pb-1.5 sm:px-6">
         <div className="relative mx-auto max-w-5xl">
-          {showPalette && filteredCommands.length > 0 && (
+          {showPalette && completions.length > 0 && (
             <div
               className="absolute bottom-full left-0 z-20 mb-2 w-full max-w-xl max-h-64 overflow-y-auto border py-1 text-xs"
               style={{
@@ -961,21 +1103,24 @@ export function TerminalView({
                 borderColor: "var(--term-accent)",
               }}
             >
-              {filteredCommands.map((item, idx) => {
+              {completions.map((item, idx) => {
                 const selected = idx === paletteIdx;
                 return (
                   <button
-                    key={item.cmd}
+                    key={item.key}
                     type="button"
                     onMouseEnter={() => setPaletteIdx(idx)}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (item.takesArg) {
-                        setInput(`${item.cmd} `);
-                        inputRef.current?.focus();
-                      } else {
+                      if (item.kind === "slash" && item.runNow) {
                         setInput("");
-                        void runSlashCommand(item.cmd);
+                        void runSlashCommand(item.label);
+                      } else {
+                        setInput(item.insert);
+                        if (item.kind !== "slash") {
+                          setPaletteDismissed(true);
+                        }
+                        inputRef.current?.focus();
                       }
                     }}
                     className="flex w-full items-center justify-between gap-4 px-3 py-1 text-left"
@@ -984,10 +1129,10 @@ export function TerminalView({
                       color: selected ? "var(--term-fg)" : "var(--term-muted)",
                     }}
                   >
-                    <span className="font-semibold" style={{ color: selected ? "var(--term-accent)" : "var(--term-fg)" }}>
-                      {item.cmd}
+                    <span className="font-semibold truncate" style={{ color: selected ? "var(--term-accent)" : "var(--term-fg)" }}>
+                      {item.label}
                     </span>
-                    <span className="truncate">{item.description}</span>
+                    <span className="truncate shrink-0">{item.description}</span>
                   </button>
                 );
               })}

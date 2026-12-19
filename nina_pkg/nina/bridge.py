@@ -190,6 +190,23 @@ def main(argv: list[str] | None = None) -> int:
     slash_p.add_argument("--session", default="studio_main")
     slash_p.add_argument("--provider", default="")
 
+    sub.add_parser("persona-get")
+    ps_p = sub.add_parser("persona-save")
+    ps_p.add_argument("--json", dest="payload_json", required=True)
+    pr_p = sub.add_parser("persona-reset")
+    pr_p.add_argument("--preset", default="jarvis")
+    pp_p = sub.add_parser("persona-preview")
+    pp_p.add_argument("--surface", default="cli")
+    env_p = sub.add_parser("environment")
+    env_p.add_argument("--force", action="store_true")
+    sub.add_parser("connectors")
+    wf_p = sub.add_parser("workspace-files")
+    wf_p.add_argument("--prefix", default="")
+    wf_p.add_argument("--limit", type=int, default=40)
+    ef_p = sub.add_parser("evi-feedback")
+    ef_p.add_argument("--id", required=True)
+    ef_p.add_argument("--decision", choices=["act", "dismiss"], required=True)
+
     args = parser.parse_args(argv)
 
     if args.action == "doctor":
@@ -566,6 +583,159 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.action == "persona-get":
+        from .agent.env_probe import format_env_summary, probe_environment
+        from .agent.persona import SOUL_PRESETS, SURFACES, compile_soul_block, estimate_tokens, load_soul, render_soul_markdown
+
+        cfg = load_config()
+        soul = load_soul(core_home())
+        env_snap = probe_environment(cfg.resolved_workdir(), cfg=cfg)
+        env_summary = format_env_summary(env_snap)
+        compiled = compile_soul_block(soul, surface="cli", env_summary=env_summary)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "soul": soul.to_dict(),
+                    "presets": [{"id": k, **v} for k, v in SOUL_PRESETS.items()],
+                    "surfaces": list(SURFACES),
+                    "markdown": render_soul_markdown(soul),
+                    "compiled_preview": compiled,
+                    "token_estimate": estimate_tokens(compiled),
+                    "environment": env_snap,
+                }
+            )
+        )
+        return 0
+
+    if args.action == "persona-save":
+        from .agent.env_probe import format_env_summary, probe_environment
+        from .agent.persona import SOUL_PRESETS, compile_soul_block, estimate_tokens, render_soul_markdown, save_soul
+
+        try:
+            payload = json.loads(args.payload_json)
+        except json.JSONDecodeError as err:
+            print(json.dumps({"ok": False, "error": f"Invalid persona JSON: {err}"}))
+            return 1
+        if not isinstance(payload, dict):
+            print(json.dumps({"ok": False, "error": "Persona payload must be a JSON object."}))
+            return 1
+        cfg = load_config()
+        vault = NinaVault()
+        soul = save_soul(core_home(), payload, vault=vault)
+        env_snap = probe_environment(cfg.resolved_workdir(), cfg=cfg)
+        compiled = compile_soul_block(soul, surface="cli", env_summary=format_env_summary(env_snap))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "soul": soul.to_dict(),
+                    "presets": [{"id": k, **v} for k, v in SOUL_PRESETS.items()],
+                    "markdown": render_soul_markdown(soul),
+                    "compiled_preview": compiled,
+                    "token_estimate": estimate_tokens(compiled),
+                }
+            )
+        )
+        return 0
+
+    if args.action == "persona-reset":
+        from .agent.env_probe import format_env_summary, probe_environment
+        from .agent.persona import SOUL_PRESETS, compile_soul_block, estimate_tokens, render_soul_markdown, reset_soul
+
+        preset = str(args.preset or "jarvis").strip().lower()
+        if preset not in SOUL_PRESETS:
+            print(json.dumps({"ok": False, "error": f"Unknown preset '{preset}'."}))
+            return 1
+        cfg = load_config()
+        vault = NinaVault()
+        soul = reset_soul(core_home(), preset=preset, vault=vault)
+        env_snap = probe_environment(cfg.resolved_workdir(), cfg=cfg)
+        compiled = compile_soul_block(soul, surface="cli", env_summary=format_env_summary(env_snap))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "soul": soul.to_dict(),
+                    "presets": [{"id": k, **v} for k, v in SOUL_PRESETS.items()],
+                    "markdown": render_soul_markdown(soul),
+                    "compiled_preview": compiled,
+                    "token_estimate": estimate_tokens(compiled),
+                }
+            )
+        )
+        return 0
+
+    if args.action == "persona-preview":
+        from .agent.env_probe import format_env_summary, probe_environment
+        from .agent.persona import SURFACES, compile_soul_block, estimate_tokens, load_soul
+
+        surface = str(args.surface or "cli").strip().lower()
+        if surface not in SURFACES:
+            surface = "cli"
+        cfg = load_config()
+        soul = load_soul(core_home())
+        env_snap = probe_environment(cfg.resolved_workdir(), cfg=cfg)
+        compiled = compile_soul_block(soul, surface=surface, env_summary=format_env_summary(env_snap))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "surface": surface,
+                    "compiled_preview": compiled,
+                    "token_estimate": estimate_tokens(compiled),
+                }
+            )
+        )
+        return 0
+
+    if args.action == "environment":
+        from .agent.env_probe import format_env_summary, probe_environment
+
+        cfg = load_config()
+        snap = probe_environment(cfg.resolved_workdir(), cfg=cfg, force=bool(args.force))
+        print(json.dumps({"ok": True, "environment": snap, "summary": format_env_summary(snap)}))
+        return 0
+
+    if args.action == "connectors":
+        from .presets import probe_connectors
+
+        cfg = load_config()
+        print(json.dumps({"ok": True, "connectors": probe_connectors(cfg)}))
+        return 0
+
+    if args.action == "workspace-files":
+        cfg = load_config()
+        root = cfg.resolved_workdir()
+        prefix = str(args.prefix or "").strip().lstrip("./").lower()
+        limit = max(1, min(100, int(args.limit)))
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", ".pytest_cache", ".mypy_cache"}
+        files: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith(".nina"))
+            for fname in sorted(filenames):
+                if fname == ".env" or fname.startswith(".env."):
+                    continue
+                rel = os.path.relpath(os.path.join(dirpath, fname), root).replace(os.sep, "/")
+                if prefix and prefix not in rel.lower():
+                    continue
+                files.append(rel)
+                if len(files) >= limit:
+                    break
+            if len(files) >= limit:
+                break
+        print(json.dumps({"ok": True, "files": files}))
+        return 0
+
+    if args.action == "evi-feedback":
+        vault = NinaVault()
+        fb = vault.record_evi_feedback(args.id, args.decision)
+        if not fb:
+            print(json.dumps({"ok": False, "error": "EVI log entry not found"}))
+            return 1
+        print(json.dumps({"ok": True, "feedback": fb, "evi_feedback": vault.list_evi_feedback_map()}))
+        return 0
+
     if args.action == "state":
         from .channels import channels_status
         from .service import service_status
@@ -600,6 +770,7 @@ def main(argv: list[str] | None = None) -> int:
                     "eval_summary": vault.eval_summary(limit=20),
                     "watchers": vault.list_watchers(),
                     "evi_logs": vault.list_evi_logs(limit=15),
+                    "evi_feedback": vault.list_evi_feedback_map(),
                     "proposals": vault.list_proposals(),
                     "sessions": vault.list_sessions(),
                     "backlog": vault.list_backlog(),

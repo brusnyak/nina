@@ -206,6 +206,75 @@ class _TextParser(HTMLParser):
             self.parts.append(data)
 
 
+class _MarkdownParser(HTMLParser):
+    SKIP = {"script", "style", "noscript", "svg", "head", "template"}
+    HEADING = {"h1": "# ", "h2": "## ", "h3": "### ", "h4": "#### ", "h5": "##### ", "h6": "###### "}
+    BREAK = {"p", "div", "br", "tr", "section", "article", "table", "blockquote"}
+
+    def __init__(self, base_url: str = "") -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.parts: list[str] = []
+        self.skip = 0
+        self.link_href: str | None = None
+        self.link_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag in self.SKIP:
+            self.skip += 1
+            return
+        if self.skip:
+            return
+        if tag in self.HEADING:
+            self.parts.append(f"\n\n{self.HEADING[tag]}")
+        elif tag == "li":
+            self.parts.append("\n- ")
+        elif tag == "pre":
+            self.parts.append("\n```\n")
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            if href and not href.startswith(("#", "javascript:", "data:")):
+                self.link_href = urllib.parse.urljoin(self.base_url, href) if self.base_url else href
+                self.link_text = []
+        elif tag in self.BREAK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.SKIP and self.skip:
+            self.skip -= 1
+            return
+        if self.skip:
+            return
+        if tag == "pre":
+            self.parts.append("\n```\n")
+        elif tag == "a" and self.link_href is not None:
+            label = re.sub(r"\s+", " ", "".join(self.link_text)).strip()
+            if label and self.link_href.startswith(("http://", "https://")):
+                self.parts.append(f"[{label}]({self.link_href})")
+            elif label:
+                self.parts.append(label)
+            self.link_href = None
+            self.link_text = []
+        elif tag in self.HEADING or tag in self.BREAK:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self.skip:
+            return
+        if self.link_href is not None:
+            self.link_text.append(data)
+        else:
+            self.parts.append(data)
+
+
+def html_to_markdown(src: str, base_url: str = "") -> str:
+    p = _MarkdownParser(base_url=base_url)
+    p.feed(src)
+    text = "".join(p.parts)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    return re.sub(r"\n\s*\n\s*\n+", "\n\n", text).strip()
+
+
 def html_to_text(src: str) -> str:
     p = _TextParser()
     p.feed(src)
@@ -238,6 +307,44 @@ def parse_ddg(page: str) -> list[dict[str, str]]:
     return out
 
 
+def _search_brave(q: str, n: int, key: str) -> list[dict[str, str]]:
+    url = "https://api.search.brave.com/res/v1/web/search?" + urllib.parse.urlencode({"q": q, "count": str(n)})
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "X-Subscription-Token": key, "User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return [
+        {"title": _clean(str(r.get("title") or "")), "url": str(r.get("url") or ""), "snippet": _clean(str(r.get("description") or "")), "source": "brave"}
+        for r in (data.get("web", {}).get("results") or [])[:n]
+        if r.get("url")
+    ]
+
+
+def _search_tavily(q: str, n: int, key: str) -> list[dict[str, str]]:
+    body = json.dumps({"api_key": key, "query": q, "max_results": n}).encode("utf-8")
+    req = urllib.request.Request("https://api.tavily.com/search", data=body, headers={"Content-Type": "application/json", "User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return [
+        {"title": _clean(str(r.get("title") or "")), "url": str(r.get("url") or ""), "snippet": _clean(str(r.get("content") or ""))[:320], "source": "tavily"}
+        for r in (data.get("results") or [])[:n]
+        if r.get("url")
+    ]
+
+
+def _search_arxiv(q: str, n: int) -> list[dict[str, str]]:
+    url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode({"search_query": f"all:{q}", "max_results": str(n)})
+    xml = _get(url, timeout=10)
+    entries = re.findall(r"<entry>(.*?)</entry>", xml, re.S)
+    out: list[dict[str, str]] = []
+    for entry in entries[:n]:
+        tm = re.search(r"<title>(.*?)</title>", entry, re.S)
+        lm = re.search(r"<id>(.*?)</id>", entry, re.S)
+        sm = re.search(r"<summary>(.*?)</summary>", entry, re.S)
+        if tm and lm:
+            out.append({"title": _clean(tm.group(1)), "url": _clean(lm.group(1)), "snippet": _clean(sm.group(1))[:300] if sm else "", "source": "arxiv"})
+    return out
+
+
 def web_search(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
     if os.environ.get("NINA_NO_NET") == "1":
         return {"ok": False, "error": "Network disabled (NINA_NO_NET=1)."}
@@ -246,23 +353,66 @@ def web_search(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "query is required"}
     n = max(1, min(10, int(a.get("max_results") or 5)))
     errors: list[str] = []
+
+    if brave_key := os.environ.get("BRAVE_API_KEY", "").strip():
+        try:
+            res = _search_brave(q, n, brave_key)
+            if res:
+                return {"ok": True, "query": q, "provider": "brave", "results": res, "citations": [r["url"] for r in res]}
+        except Exception as err:
+            errors.append(f"brave: {type(err).__name__}")
+
+    if tavily_key := os.environ.get("TAVILY_API_KEY", "").strip():
+        try:
+            res = _search_tavily(q, n, tavily_key)
+            if res:
+                return {"ok": True, "query": q, "provider": "tavily", "results": res, "citations": [r["url"] for r in res]}
+        except Exception as err:
+            errors.append(f"tavily: {type(err).__name__}")
+
+    if searx_url := os.environ.get("SEARXNG_URL", "").strip():
+        try:
+            s_url = searx_url.rstrip("/") + "/search?" + urllib.parse.urlencode({"q": q, "format": "json"})
+            if not check_url(s_url):
+                data = json.loads(_get(s_url, timeout=10))
+                res = [
+                    {"title": _clean(str(r.get("title") or "")), "url": str(r.get("url") or ""), "snippet": _clean(str(r.get("content") or ""))[:300], "source": "searxng"}
+                    for r in (data.get("results") or [])[:n]
+                    if r.get("url")
+                ]
+                if res:
+                    return {"ok": True, "query": q, "provider": "searxng", "results": res, "citations": [r["url"] for r in res]}
+        except Exception as err:
+            errors.append(f"searxng: {type(err).__name__}")
+
     try:
         res = parse_ddg(_get("https://lite.duckduckgo.com/lite/?" + urllib.parse.urlencode({"q": q}), timeout=10))
         if res:
-            return {"ok": True, "query": q, "results": res[:n]}
+            trimmed = res[:n]
+            return {"ok": True, "query": q, "provider": "duckduckgo", "results": trimmed, "citations": [r["url"] for r in trimmed]}
         errors.append("duckduckgo returned no results")
     except (OSError, urllib.error.URLError) as err:
         errors.append(f"duckduckgo: {err}")
+
     try:
         qs = urllib.parse.urlencode({"action": "query", "list": "search", "srsearch": q, "srlimit": str(n), "format": "json"})
         data = json.loads(_get("https://en.wikipedia.org/w/api.php?" + qs))
         res = [{"title": it["title"], "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(it["title"].replace(" ", "_")),
                 "snippet": _clean(it.get("snippet", "")), "source": "wikipedia"} for it in data.get("query", {}).get("search", [])]
         if res:
-            return {"ok": True, "query": q, "results": res[:n], "note": "wikipedia fallback; general web search was unavailable"}
+            trimmed = res[:n]
+            return {"ok": True, "query": q, "provider": "wikipedia", "results": trimmed, "citations": [r["url"] for r in trimmed], "note": "wikipedia fallback; general web search was unavailable"}
         errors.append("wikipedia returned no results")
     except (OSError, ValueError, KeyError, urllib.error.URLError) as err:
         errors.append(f"wikipedia: {err}")
+
+    try:
+        res = _search_arxiv(q, n)
+        if res:
+            return {"ok": True, "query": q, "provider": "arxiv", "results": res, "citations": [r["url"] for r in res], "note": "arXiv fallback"}
+    except Exception as err:
+        errors.append(f"arxiv: {type(err).__name__}")
+
     return {"ok": False, "error": "web search failed: " + "; ".join(errors)}
 
 
@@ -271,6 +421,8 @@ def web_fetch(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "Network disabled (NINA_NO_NET=1)."}
     url = str(a.get("url") or "").strip()
     limit = max(500, min(20000, int(a.get("max_chars") or 8000)))
+    offset = max(0, int(a.get("offset") or 0))
+    fmt = str(a.get("format") or "markdown").strip().lower()
     for _ in range(MAX_REDIRECTS + 1):
         why = check_url(url)
         if why:
@@ -287,23 +439,83 @@ def web_fetch(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": f"fetch failed: {err}"}
         if not ctype.lower().startswith(TEXT_TYPES):
             return {"ok": False, "error": f"unsupported content type '{ctype}'; only text pages are read"}
-        body = html_to_text(text) if "html" in ctype.lower() else text.strip()
-        out: dict[str, Any] = {"ok": True, "url": url, "text": body[:limit]}
+        if "html" in ctype.lower():
+            body = html_to_text(text) if fmt == "text" else html_to_markdown(text, base_url=url)
+        else:
+            body = text.strip()
+        slice_text = body[offset : offset + limit]
+        out: dict[str, Any] = {
+            "ok": True,
+            "url": url,
+            "format": "text" if fmt == "text" else "markdown",
+            "offset": offset,
+            "total_chars": len(body),
+            "text": slice_text,
+        }
         if cut:
             out["truncated"] = True
             out["note"] = "the page was cut at the download cap or deadline; this is only its beginning"
-        elif len(body) > limit:
+        elif offset + limit < len(body):
             out["truncated"] = True
-            out["note"] = f"{len(body)} chars total; pass a larger max_chars (max 20000) or fetch a more specific URL"
+            out["next_offset"] = offset + limit
+            out["note"] = f"{len(body)} chars total; pass offset={offset + limit} to continue reading"
         return out
     return {"ok": False, "error": "blocked: too many redirects"}
+
+
+def web_research(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
+    """Deep research: search + fetch and condense top cited pages into bounded Markdown excerpts."""
+    q = str(a.get("query") or "").strip()
+    if not q:
+        return {"ok": False, "error": "query is required"}
+    top_n = max(1, min(4, int(a.get("fetch_top") or 3)))
+    chars_per_page = max(600, min(4000, int(a.get("chars_per_page") or 2200)))
+    search_res = web_search(ctx, {"query": q, "max_results": max(top_n, 5)})
+    if not search_res.get("ok"):
+        return search_res
+    sources: list[dict[str, Any]] = []
+    for item in (search_res.get("results") or [])[:top_n]:
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        fetched = web_fetch(ctx, {"url": url, "max_chars": chars_per_page, "format": "markdown"})
+        sources.append(
+            {
+                "title": item.get("title", ""),
+                "url": url,
+                "snippet": item.get("snippet", ""),
+                "fetched_ok": bool(fetched.get("ok")),
+                "excerpt": fetched.get("text", "") if fetched.get("ok") else fetched.get("error", ""),
+            }
+        )
+    return {
+        "ok": True,
+        "query": q,
+        "provider": search_res.get("provider"),
+        "sources": sources,
+        "citations": [s["url"] for s in sources],
+    }
+
+
+def research_tools() -> list[Tool]:
+    S, I = {"type": "string"}, {"type": "integer"}
+    return [
+        Tool(
+            "web_research",
+            "Run web search and automatically fetch top cited pages into condensed Markdown excerpts with URLs.",
+            {"type": "object", "properties": {"query": S, "fetch_top": I, "chars_per_page": I}, "required": ["query"]},
+            web_research,
+            "read",
+            ("web", "research", "deep", "citations", "fetch"),
+        )
+    ]
 
 
 def web_tools() -> list[Tool]:
     S, I = {"type": "string"}, {"type": "integer"}
     return [
-        Tool("web_search", "Search the web (built in, no key). Use for anything outside the repo or that may have changed: facts, docs, news, prices, how other tools work. Returns title, url, snippet. Follow up with web_fetch on the best 1-3 results and cite their URLs.",
+        Tool("web_search", "Search the web (Brave/Tavily/SearXNG if configured, else DuckDuckGo/Wikipedia/arXiv). Returns title, url, snippet, and citations. Follow up with web_fetch on the best 1-3 results.",
              {"type": "object", "properties": {"query": S, "max_results": I}, "required": ["query"]}, web_search, "read", ("web", "internet", "research")),
-        Tool("web_fetch", "Fetch one http/https page and return its readable text (max 20000 chars).",
-             {"type": "object", "properties": {"url": S, "max_chars": I}, "required": ["url"]}, web_fetch, "read", ("web", "internet", "page")),
+        Tool("web_fetch", "Fetch one http/https page and return readable Markdown (or text) with offset pagination.",
+             {"type": "object", "properties": {"url": S, "max_chars": I, "offset": I, "format": S}, "required": ["url"]}, web_fetch, "read", ("web", "internet", "page")),
     ]

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { GoogleGenAI } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 
 const execFileAsync = promisify(execFile);
@@ -13,6 +14,9 @@ const ROOT_DIR = process.cwd();
 const NINA_PKG_DIR = path.resolve(ROOT_DIR, "nina_pkg");
 const ALLOWED_PROVIDERS = new Set(["", "nim", "gemini", "openrouter", "litellm", "anthropic", "openai_compatible"]);
 const ALLOWED_APPROVALS = new Set(["", "auto", "prompt", "plan"]);
+const ALLOWED_PRESETS = new Set(["jarvis", "friday", "mentor", "minimal"]);
+const ALLOWED_SURFACES = new Set(["cli", "web", "telegram", "sms"]);
+const ALLOWED_GEMINI_PROBE_MODELS = new Set(["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon"]);
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,64}$/;
 const SAFE_MODEL_RE = /^[a-zA-Z0-9_./:-]{1,128}$/;
 const INT_ID_RE = /^\d{1,12}$/;
@@ -239,6 +243,25 @@ async function startServer() {
     }
   });
 
+  app.post("/api/evi/:id/feedback", async (req, res) => {
+    const id = String(req.params.id || "").trim();
+    const decision = String(req.body?.decision || "").trim();
+    if (!SAFE_ID_RE.test(id)) {
+      res.status(400).json({ error: "Invalid EVI log identifier." });
+      return;
+    }
+    if (decision !== "act" && decision !== "dismiss") {
+      res.status(400).json({ error: "Decision must be act or dismiss." });
+      return;
+    }
+    try {
+      const data = await runBridge(["evi-feedback", "--id", id, "--decision", decision], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
   app.post("/api/backup", async (_req, res) => {
     try {
       const data = await runBridge(["backup"], 20_000);
@@ -401,6 +424,155 @@ async function startServer() {
       res.json(data);
     } catch (err) {
       res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.get("/api/persona", async (_req, res) => {
+    try {
+      const data = await runBridge(["persona-get"], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.post("/api/persona", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : null;
+    if (!body) {
+      res.status(400).json({ error: "Persona payload must be a JSON object." });
+      return;
+    }
+    const sanitized: Record<string, unknown> = {};
+    for (const key of ["name", "preset", "tagline", "voice_tone", "candor_level", "proactivity_stance", "custom_instructions"]) {
+      if (typeof body[key] === "string") {
+        sanitized[key] = (body[key] as string).slice(0, key === "custom_instructions" ? 1200 : 200);
+      }
+    }
+    for (const listKey of ["core_principles", "hard_boundaries"]) {
+      if (Array.isArray(body[listKey])) {
+        sanitized[listKey] = (body[listKey] as unknown[])
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim().slice(0, 240))
+          .filter(Boolean)
+          .slice(0, 16);
+      }
+    }
+    if (body.surface_overrides && typeof body.surface_overrides === "object" && !Array.isArray(body.surface_overrides)) {
+      const overrides: Record<string, string> = {};
+      const src = body.surface_overrides as Record<string, unknown>;
+      for (const surf of ALLOWED_SURFACES) {
+        if (typeof src[surf] === "string") {
+          overrides[surf] = (src[surf] as string).trim().slice(0, 280);
+        }
+      }
+      sanitized.surface_overrides = overrides;
+    }
+    try {
+      const data = await runBridge(["persona-save", "--json", JSON.stringify(sanitized)], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.post("/api/persona/reset", async (req, res) => {
+    const preset = typeof req.body?.preset === "string" ? req.body.preset.trim().toLowerCase() : "jarvis";
+    if (!ALLOWED_PRESETS.has(preset)) {
+      res.status(400).json({ error: "Preset must be jarvis, friday, mentor, or minimal." });
+      return;
+    }
+    try {
+      const data = await runBridge(["persona-reset", "--preset", preset], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.post("/api/persona/preview", async (req, res) => {
+    const surface = typeof req.body?.surface === "string" ? req.body.surface.trim().toLowerCase() : "cli";
+    if (!ALLOWED_SURFACES.has(surface)) {
+      res.status(400).json({ error: "Surface must be cli, web, telegram, or sms." });
+      return;
+    }
+    try {
+      const data = await runBridge(["persona-preview", "--surface", surface], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.get("/api/environment", async (req, res) => {
+    const force = req.query?.force === "1" || req.query?.force === "true";
+    try {
+      const args = force ? ["environment", "--force"] : ["environment"];
+      const data = await runBridge(args, 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.get("/api/connectors", async (_req, res) => {
+    try {
+      const data = await runBridge(["connectors"], 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.get("/api/workspace/files", async (req, res) => {
+    const rawPrefix = typeof req.query?.prefix === "string" ? req.query.prefix.trim().slice(0, 120) : "";
+    const rawLimit = Number(req.query?.limit ?? 40);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.round(rawLimit))) : 40;
+    try {
+      const args = ["workspace-files", "--limit", String(limit)];
+      if (rawPrefix) args.push("--prefix", rawPrefix);
+      const data = await runBridge(args, 15_000);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: redactSecrets((err as Error).message) });
+    }
+  });
+
+  app.post("/api/gemini/probe", async (req, res) => {
+    const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+    if (!apiKey) {
+      res.status(503).json({ ok: false, error: "Server GEMINI_API_KEY is not configured." });
+      return;
+    }
+    const model = typeof req.body?.model === "string" && req.body.model.trim()
+      ? req.body.model.trim()
+      : "gemini-helium";
+    if (!ALLOWED_GEMINI_PROBE_MODELS.has(model)) {
+      res.status(400).json({ ok: false, error: "Unsupported Gemini probe model." });
+      return;
+    }
+    const prompt = typeof req.body?.prompt === "string" && req.body.prompt.trim()
+      ? req.body.prompt.trim().slice(0, 200)
+      : "Reply with exactly: OK";
+    const startedAt = Date.now();
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
+      const interaction = await ai.interactions.create({
+        model,
+        input: prompt,
+        store: false,
+      });
+      res.json({
+        ok: true,
+        model,
+        output_text: String(interaction.output_text || "").slice(0, 400),
+        latency_ms: Date.now() - startedAt,
+      });
+    } catch (err) {
+      const msg = redactSecrets((err as Error)?.message || "Gemini probe failed.");
+      res.status(502).json({ ok: false, model, error: msg, latency_ms: Date.now() - startedAt });
     }
   });
 

@@ -24,9 +24,13 @@ def _digest(content: str, function: dict[str, Any]) -> str:
     return f"[compacted: {name}{key}, {len(content)} chars]\n{content[:limit]}"
 
 
+def _msg_chars(m: dict[str, Any]) -> int:
+    return len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or ""))
+
+
 def compact(messages: list[dict[str, Any]], budget_chars: int) -> list[dict[str, Any]]:
     out = [dict(m) for m in messages]
-    total = sum(len(str(m.get("content") or "")) for m in out)
+    total = sum(_msg_chars(m) for m in out)
     calls: dict[Any, dict[str, Any]] = {}
     for m in out[:max(0, len(out) - KEEP_RECENT)]:
         if total <= budget_chars: break

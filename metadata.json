@@ -1,5 +1,6 @@
 {
   "name": "Nina",
   "description": "Standalone Python autonomous engineering agent workspace with BYOK multi-provider support, VOC routing, Elastic Budgeted Org, temporal SQLite FTS5 vault, and proactive EVI daemon.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

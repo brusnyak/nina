@@ -61,6 +61,7 @@ def from_repo(path: str | Path) -> list[dict]:
                             capture_output=True, text=True, timeout=10)
     if branch.returncode:
         return []
+    acceptance = "cmd: " + GATE
     try:
         gate = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q",
                                "-p", "no:cacheprovider", "tests"], cwd=cwd,
@@ -68,13 +69,75 @@ def from_repo(path: str | Path) -> list[dict]:
     except subprocess.TimeoutExpired:
         failed = True
     else:
-        failed = gate.returncode != 0
+        err_text = str(getattr(gate, "stderr", "") or "") + "\n" + str(getattr(gate, "stdout", "") or "")
+        if gate.returncode != 0 and "No module named pytest" in err_text:
+            try:
+                ugate = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
+                                       cwd=cwd, capture_output=True, text=True, timeout=120)
+                failed = ugate.returncode != 0
+            except subprocess.TimeoutExpired:
+                failed = True
+            acceptance = "cmd: python3 -B -m unittest discover -s tests"
+        else:
+            failed = gate.returncode != 0
     if not failed:
         return []
     key = hashlib.sha256(str(root).encode()).hexdigest()
-    return [dict(title="fix failing tests", acceptance="cmd: " + GATE,
+    return [dict(title="fix failing tests", acceptance=acceptance,
                  provenance=f"repo:{cwd}:{branch.stdout.strip()}", priority=0,
                  dedupe_key=f"repo:{key}:{branch.stdout.strip()}")]
+
+
+def from_backlog_tickets(vault) -> list[dict]:
+    if vault is None:
+        return []
+    proposals: list[dict] = []
+    try:
+        items = vault.list_backlog()
+    except Exception:
+        return []
+    for item in items:
+        if not isinstance(item, dict) or item.get("status") not in {"queued", "blocked"}:
+            continue
+        tid = str(item.get("id") or "")
+        title = str(item.get("title") or "").strip()
+        if not tid or not title:
+            continue
+        acceptance = str(item.get("acceptance_criteria") or "needs owner verification").strip()
+        proposals.append(
+            dict(
+                title=title[:180],
+                acceptance=acceptance if acceptance.startswith("cmd: ") else "needs owner verification",
+                provenance=f"backlog:{tid}",
+                priority=int(item.get("priority") or 0),
+                dedupe_key=f"backlog:{tid}",
+            )
+        )
+    return proposals[:5]
+
+
+def from_vault_failures(vault, min_count: int = 2) -> list[dict]:
+    if vault is None:
+        return []
+    try:
+        ev = vault.eval_summary(limit=25)
+    except Exception:
+        return []
+    flags = ev.get("recent_flags") or {}
+    proposals: list[dict] = []
+    for flag, count in sorted(flags.items(), key=lambda kv: -int(kv[1] or 0)):
+        if int(count or 0) < min_count:
+            continue
+        proposals.append(
+            dict(
+                title=f"investigate recurring '{flag}' episode flag ({count}x)",
+                acceptance="needs owner verification",
+                provenance=f"vault_eval:{flag}:{count}",
+                priority=1,
+                dedupe_key=f"vault_eval:{flag}",
+            )
+        )
+    return proposals[:3]
 
 
 def collect(store, proposals) -> int:
@@ -88,6 +151,12 @@ def collect(store, proposals) -> int:
     return added
 
 
-def run_intake(store, workdir: str | Path, findings_path=None) -> int:
+def run_intake(store, workdir: str | Path, findings_path=None, vault=None) -> int:
     findings = Path.home() / ".overseer" / "findings.jsonl" if findings_path is None else findings_path
-    return collect(store, from_overseer(findings, since=0) + from_repo(workdir))
+    gathered = (
+        from_overseer(findings, since=0)
+        + from_repo(workdir)
+        + from_backlog_tickets(vault)
+        + from_vault_failures(vault)
+    )
+    return collect(store, gathered)

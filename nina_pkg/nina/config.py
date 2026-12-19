@@ -40,10 +40,11 @@ PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
         "alt_env_keys": ("GOOGLE_API_KEY",),
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
         "models_url": "https://generativelanguage.googleapis.com/v1beta/models",
+        "embedding_model": "gemini-embedding-2",
         "tier_models": {
-            "low": "gemini-2.5-flash",
-            "high": "gemini-2.5-pro",
-            "xhigh": "gemini-2.5-pro",
+            "low": "gemini-helium",
+            "high": "gemini-4-hydrogen",
+            "xhigh": "gemini-4-neon",
         },
     },
     "openrouter": {
@@ -483,8 +484,11 @@ def core_home(explicit: str | Path | None = None) -> Path:
 
 
 def load_core_env(home: Path) -> None:
-    """Load core env layers: <home>/.env, then workspace .env files; existing shell env wins."""
-    load_env_file(Path(home).expanduser() / ".env", populate_os=True)
+    """Load core env layers: <home>/.env, plus workspace .env files for the default home."""
+    resolved = Path(home).expanduser().resolve()
+    load_env_file(resolved / ".env", populate_os=True)
+    if resolved != get_nina_home().resolve():
+        return
     cwd = Path.cwd().resolve()
     for candidate in (cwd / ".env", cwd.parent / ".env"):
         if candidate.exists() and candidate.is_file():
@@ -565,7 +569,25 @@ def get_api_key_for_provider(provider: str) -> str | None:
 def read_mcp_servers(home: Path) -> list[dict[str, Any]]:
     """Read only explicitly configured MCP servers; never discover or install commands."""
     from .agent.mcp import validate_servers
+    from .presets import MCP_PRESETS
 
     path = Path(home) / "config.yaml"
     data = _parse_simple_yaml(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    return validate_servers(data.get("mcp_servers", []))
+    raw = data.get("mcp_servers", [])
+    if isinstance(raw, dict):
+        normalized: list[dict[str, Any]] = []
+        allowed_keys = {"command", "args", "env_names", "enabled", "allow_tools"}
+        for key, spec in raw.items():
+            if not isinstance(spec, dict) or not spec.get("command"):
+                continue
+            entry: dict[str, Any] = {"name": str(key)}
+            for field in allowed_keys:
+                if field in spec:
+                    entry[field] = spec[field]
+            if "env_names" not in entry:
+                hint = str(spec.get("env_hint") or (MCP_PRESETS.get(str(key), {}).get("env_hint") or "")).strip()
+                if hint:
+                    entry["env_names"] = [hint]
+            normalized.append(entry)
+        raw = normalized
+    return validate_servers(raw)

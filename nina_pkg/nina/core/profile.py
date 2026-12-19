@@ -64,9 +64,16 @@ def with_changes(p: Profile, **kw: object) -> Profile:
 
 
 def planner_decision(prompt: str, profile: Profile) -> tuple[bool, str]:
+    p = (prompt or "").strip()
+    if not p: return False, "empty request"
     if profile.tier == "strong": return False, "strong tier"
-    if re.search(r"[\w/-]+\.[a-zA-Z]{1,6}\b|\btest_\w+", prompt): return False, "bounded file or test"
-    if re.search(r"\b(then|migrate|redesign|architecture|across|integrate)\b", prompt, re.I): return True, "ambiguous multi-phase work"
-    if len(prompt.split()) < profile.plan_min_words: return False, "short precise request"
-    broad = bool(re.search(r"\b(project|system|sources|investigate|research|workflow)\b", prompt, re.I))
+    if re.match(r"^(hi|hello|hey|ping|thanks|thank you|status|what is|who is|when was|define)\b", p, re.I) and len(p.split()) <= 16:
+        return False, "direct factual or conversational turn"
+    if re.search(r"[\w/-]+\.[a-zA-Z]{1,6}\b|\btest_\w+", p) and not re.search(r"\b(migrate|redesign|architecture|across|and then)\b", p, re.I):
+        return False, "bounded file or test"
+    if re.search(r"\b(then|migrate|redesign|architecture|across|integrate|refactor)\b", p, re.I):
+        return True, "ambiguous multi-phase work"
+    if len(p.split()) < profile.plan_min_words:
+        return False, "short precise request"
+    broad = bool(re.search(r"\b(project|system|sources|investigate|research|workflow|compare)\b", p, re.I))
     return broad, "broad investigation" if broad else "precise request without multiple phases"

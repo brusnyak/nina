@@ -60,3 +60,5 @@ Threshold-based dispatch to Telegram when `evi_score > evi_threshold` (default 0
 3. Multimodal image-URL forwarding in `providers.py` if direct screenshot inspection is preferred over structured vision-app JSON via `external_call`
 
 No push, no commit to main, and no deploy without human approval.
+
+See `docs/research/gen4-evolution-blueprint.md` for the Darwin Gödel Machine (DGM) and GEPA self-evolution research roadmap.

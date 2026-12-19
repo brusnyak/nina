@@ -45,8 +45,17 @@ def delegate(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
     task = str(a.get("task", "")).strip()
     if not task or len(task) > MAX_TASK:
         return {"ok": False, "error": f"task is required (max {MAX_TASK} chars): repo, files to read, what to change, how it is checked"}
+    mode = str(a.get("mode") or "").strip().lower()
+    if mode == "inprocess":
+        from .subagent import run_inprocess_subagent
+
+        target = _safe(ctx, str(a.get("repo") or "."))
+        if isinstance(target, dict):
+            return target
+        gate = str(a.get("gate") or "").strip()
+        return run_inprocess_subagent(target, task, mode="worker" if gate else "explore", gate=gate)
     if not shutil.which("lbx"):
-        return {"ok": False, "error": "lbx is not installed; do the work yourself or escalate"}
+        return {"ok": False, "error": "lbx is not installed; use subagent_run or delegate with mode='inprocess'"}
     repo = _safe(ctx, str(a.get("repo") or "."))
     if isinstance(repo, dict):
         return repo

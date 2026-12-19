@@ -172,6 +172,56 @@ def cmd_theme(name: str = "") -> int:
     return 0
 
 
+def cmd_soul(action: str = "show", target: str = "") -> int:
+    from .agent.persona import SOUL_PRESETS, load_soul, render_soul_markdown, reset_soul
+    from .config import core_home
+
+    home = core_home()
+    act = (action or "show").strip().lower()
+    if act == "show":
+        print(render_soul_markdown(load_soul(home)).strip())
+        return 0
+    if act in {"preset", "reset"}:
+        preset = (target or ("jarvis" if act == "reset" else "")).strip().lower()
+        if preset not in SOUL_PRESETS:
+            print(f"{RED}Unknown soul preset '{preset}'. Options: {', '.join(sorted(SOUL_PRESETS))}{RESET}")
+            return 1
+        soul = reset_soul(home, preset=preset, vault=NinaVault())
+        print(f"{GREEN}Soul {act} to '{soul.preset}' (v{soul.version}):{RESET} {soul.tagline}")
+        return 0
+    print("Usage: nina soul [show|preset <name>|reset [preset]]")
+    return 1
+
+
+def cmd_env(force: bool = False, json_out: bool = False) -> int:
+    from .agent.env_probe import format_env_summary, probe_environment
+
+    cfg = load_config()
+    snap = probe_environment(cfg.resolved_workdir(), cfg=cfg, force=force)
+    if json_out:
+        print(json.dumps(snap, indent=2))
+    else:
+        print(format_env_summary(snap))
+        print(f"Workdir  : {snap.get('workdir', '')}")
+        print(f"Runtimes : {snap.get('runtimes', {})}")
+    return 0
+
+
+def cmd_connectors(json_out: bool = False) -> int:
+    from .presets import probe_connectors
+
+    cfg = load_config()
+    rows = probe_connectors(cfg)
+    if json_out:
+        print(json.dumps(rows, indent=2))
+    else:
+        for r in rows:
+            inst = f"{GREEN}installed{RESET}" if r["installed"] else f"{SLATE}available{RESET}"
+            env = f"{GREEN}env-ready{RESET}" if r["env_ready"] else f"{AMBER}env-unset{RESET}"
+            print(f"  - {r['name']:<17} [{inst} · {env}] {r['description']}")
+    return 0
+
+
 def cmd_doctor(ping_chat: bool = True) -> int:
     cfg = load_config()
     vault = NinaVault()
@@ -663,6 +713,14 @@ def main(argv: list[str] | None = None) -> int:
     svc_sub.add_parser("uninstall", help="Uninstall background daemon unit")
     svc_sub.add_parser("status", help="Show background daemon service status")
     sub.add_parser("channels", help="Show inbound verification and outbound delivery readiness per channel")
+    soul_p = sub.add_parser("soul", help="Inspect or switch Nina's Soul/Persona preset")
+    soul_p.add_argument("soul_action", nargs="?", default="show", choices=["show", "preset", "reset"])
+    soul_p.add_argument("soul_target", nargs="?", default="")
+    env_p = sub.add_parser("env", help="Inspect detected IDE/ADE, OS, shell, git, and runtimes")
+    env_p.add_argument("--force", action="store_true")
+    env_p.add_argument("--json", action="store_true")
+    conn_p = sub.add_parser("connectors", help="Inspect external connectors, MCP servers, and API key readiness")
+    conn_p.add_argument("--json", action="store_true")
     theme_p = sub.add_parser("theme", help="Inspect or switch terminal palette theme (night, day, warm)")
     theme_p.add_argument("theme_name", nargs="?", default="", help="night, day, or warm")
     # Accept the old spelling after global flags without advertising it.
@@ -795,6 +853,12 @@ def main(argv: list[str] | None = None) -> int:
                 outb = f"{GREEN}ready{RESET}" if info["outbound_ready"] else f"{SLATE}unset{RESET}"
                 print(f"  - {ch:<10} inbound={inb} · outbound={outb}")
             return 0
+        if args.command == "soul":
+            return cmd_soul(getattr(args, "soul_action", "show"), getattr(args, "soul_target", ""))
+        if args.command == "env":
+            return cmd_env(force=bool(getattr(args, "force", False)), json_out=bool(getattr(args, "json", False)))
+        if args.command == "connectors":
+            return cmd_connectors(json_out=bool(getattr(args, "json", False)))
         if args.command == "digest":
             from .digest import parse_daily_digest, run_digest_all, run_digest_ticket
 

@@ -4,14 +4,14 @@
 
 Target product vision and final-state architecture: [docs/VISION.md](../VISION.md). Execution roadmap (single roadmap): [docs/runway/RUNWAY.md](../runway/RUNWAY.md). Self-dev safety: [docs/self-dev/safety.md](../self-dev/safety.md).
 
-> **Status 19 Dec 2026.** Unified architecture complete: `nina_pkg/nina/legacy/` is retired and removed. All surfaces (`nina` CLI/REPL, `nina.bridge` + React Web UI, `nina daemon`, `nina telegram`, gateway webhooks, and Runway digest runner) route through the 1,193-line `nina_pkg/nina/core/` harness and `nina_pkg/nina/agent/` services.
+> **Status 19 Dec 2026.** Unified architecture complete: `nina_pkg/nina/legacy/` is retired and removed. All surfaces (`nina` CLI/REPL, `nina.bridge` + React Web UI, `nina daemon`, `nina telegram`, gateway webhooks, and Runway digest runner) route through the 1,168-line `nina_pkg/nina/core/` harness and `nina_pkg/nina/agent/` services.
 
 ## Two layers, one core
 
 | Layer | Owns | Status |
 |---|---|---|
-| **Harness (`nina.core`)** | Model-agnostic loop (with adaptive `weak / mid / strong` tier guards, optional pre-turn planner, auto-check + bounded repair rounds, untrusted test protection, and cheap synthesis wrap-up), tool registry/plugins, events, JSONL session, context window, model catalog/router/key pool, safety hook | Built and active across all surfaces (14 files, 1,193 lines) |
-| **Agent & Service layer (`nina.agent` + top-level services)** | Durable `GoalStore`, proactive intake, eval-gated idle supervisor (`idle.py`), headless runner (`runner.py`), temporal `vault.py`, EVI daemon (`daemon.py`), Telegram & multi-channel gateway, digest runner, React Web UI (`server.ts` + `src/`) | Built and unified on `nina.core` |
+| **Harness (`nina.core`)** | Model-agnostic loop (with adaptive `weak / mid / strong` tier guards, optional pre-turn planner, auto-check + bounded repair rounds, untrusted test protection, and cheap synthesis wrap-up), tool registry/plugins, events, JSONL session, context window, model catalog/router/key pool, safety hook | Built and active across all surfaces (14 files, 1,168 lines) |
+| **Agent & Service layer (`nina.agent` + top-level services)** | Durable `GoalStore`, proactive intake (with vault backlog/failure hooks), eval-gated idle supervisor (`idle.py`), headless runner (`runner.py`), dev tools (`dev_tools.py`), native in-process subagents (`subagent.py`), executable connectors (`connectors.py`), temporal `vault.py` (with `workspace_drift` & adaptive EVI feedback), EVI daemon (`daemon.py`), Telegram & multi-channel gateway, digest runner, React Web UI (`server.ts` + `src/`) | Built and unified on `nina.core` |
 
 ## Core modules (`nina_pkg/nina/core/`)
 
@@ -33,8 +33,8 @@ Target product vision and final-state architecture: [docs/VISION.md](../VISION.m
 
 ## Agent layer & top-level services (`nina_pkg/nina/`)
 
-- **`nina.agent` (`nina_pkg/nina/agent/`):** `runner.py` (canonical headless turn runner with vault/checkpoints/failover integration), `goals.py` (`GoalStore` SQLite durable queue + daily budget), `intake.py` (workspace scanner proposing goals for owner approval), `idle.py` (external snapshot verifier & bounded `run_once` supervisor), `checks.py` (`run_repo_checks` compileall + unittest/pytest gate), `web.py` (SSRF-guarded `web_search` / `web_fetch` with `NINA_NO_NET=1` support), `mcp.py`, `delegate.py`, `escalate.py`, `steer.py`, `scaffold.py`, `api.py`, `commands.py`, `mdrender.py`, `render.py`.
-- **Top-level surfaces & persistence:** `cli.py`, `bridge.py` (JSON/NDJSON bridge for `server.ts` and Web UI), `vault.py` (SQLite + FTS5 temporal knowledge vault), `daemon.py` (dual proactive EVI watcher sweeps + `run_idle_cycle` goal intake/execution), `digest.py`, `gateway.py`, `telegram_bridge.py`, `channels.py`, `providers.py`, `guard.py`, `presenter.py`, `storage_backends.py`, `config.py`, `service.py`, `updater.py`, `presets.py`, `theme.py`.
+- **`nina.agent` (`nina_pkg/nina/agent/`):** `runner.py` (canonical headless/REPL runner with vault/checkpoints/failover & interactive `/approve prompt` confirmation), `goals.py` (`GoalStore` SQLite durable queue + daily budget), `intake.py` (workspace/overseer/vault scanner proposing goals for owner approval), `idle.py` (external snapshot verifier & bounded `run_once` supervisor), `checks.py` (`detect_project_check_cmd` + `run_repo_checks` for Python, JS/TS, Rust, and Go), `dev_tools.py` (atomic `fs_multi_patch`, post-edit syntax diagnostics, session-scoped `todo_read`/`todo_write`), `subagent.py` (native in-process `explore`/`worker` subagents with rollback + `ThreadPoolExecutor` background `task_output`/`task_stop`), `connectors.py` (`connector_status`, `connector_github`, `connector_ollama`, `connector_slack` with URL validation & secret masking), `web.py` (SSRF-guarded `web_search`, `web_fetch`, and `web_research` with `NINA_NO_NET=1` support), `mcp.py`, `delegate.py` (supports `mode="inprocess"` and external `lbx`), `escalate.py`, `steer.py`, `scaffold.py`, `api.py`, `commands.py`, `composer.py`, `env_probe.py`, `persona.py`, `mdrender.py`, `render.py`.
+- **Top-level surfaces & persistence:** `cli.py`, `bridge.py` (JSON/NDJSON bridge for `server.ts` and Web UI, including `evi-feedback`), `vault.py` (SQLite + FTS5 temporal knowledge vault, `workspace_drift` watcher, adaptive EVI bias), `daemon.py` (dual proactive EVI watcher sweeps + `run_idle_cycle` goal intake/execution), `digest.py`, `gateway.py`, `telegram_bridge.py`, `channels.py`, `providers.py`, `guard.py`, `presenter.py`, `storage_backends.py`, `config.py` (normalizes dict & list `mcp_servers`), `service.py`, `updater.py`, `presets.py`, `theme.py`.
 
 ## Data flow per core turn
 
@@ -68,7 +68,7 @@ Target: named model entries (provider/endpoint/model/token ref, privacy `local|c
 Current:
 
 - Path confinement: rejects paths outside workdir, `.env`/`.git` reads; symlink escape handling via shared `nina/guard.py` `resolve_safe_path`.
-- Command allowlist: `python3`, `pytest`, `git` (safe subcommands), `pip list/show/check`; rejects shell metacharacters, `python -c`, `pip install`, destructive git commands, `rm -rf`.
+- Command allowlist: `python3`, `pytest`, `git` (safe subcommands), `pip list/show/check`, plus JS/TS/Python/Rust/Go dev tools (`node`, `npm`, `npx`, `tsc`, `eslint`, `vite`, `ruff`, `mypy`, `cargo`, `go`, `make`, `gh`, `uv`, `uvx`); rejects `curl`, shell metacharacters, `-c`/`-e`/`--eval` inline exec flags, `pip install`, destructive git commands, and `rm -rf`.
 - Protected branches: no writes/commits on `main`/`master`; no push tool; `nina approve-merge` human gate on legacy path.
 - Core `before_tool` hook also denies destructive deletion primitives in written/patch code and Python scripts invoked via `run_command` (`shutil.rmtree`, `os.remove/unlink/rmdir`, `Path.unlink`, `rm -rf` patterns), and the prompt requires refusing destructive requests with no tool calls or unrelated edits. This is defense-in-depth, not a substitute for OS sandboxing.
 - Secret redaction in provider errors; keys from env only; never printed.

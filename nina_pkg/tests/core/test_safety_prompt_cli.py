@@ -131,7 +131,12 @@ class TestCli(unittest.TestCase):
     def test_missing_key_is_a_clear_error_not_a_traceback(self) -> None:
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             buf = io.StringIO()
-            with patch.dict("os.environ", {}, clear=True), redirect_stdout(buf):
+            with (
+                patch.dict("os.environ", {}, clear=True),
+                patch("nina.config.load_core_env", return_value=[]),
+                patch("nina.agent.runner.core_runtime_settings", return_value={"provider": "nim", "api_key": "", "base_url": "", "model": "", "key_env": "NVIDIA_API_KEY", "alt_envs": ()}),
+                redirect_stdout(buf),
+            ):
                 rc = main(["-p", "ping", "--workdir", d, "--home", home])
             self.assertEqual(rc, 2)
             self.assertIn("NVIDIA_API_KEY", buf.getvalue())

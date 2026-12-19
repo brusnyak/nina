@@ -21,9 +21,13 @@ IGNORED_DIRS = {
     ".vite",
 }
 
-ALLOWED_COMMANDS = {"python", "python3", "pytest", "git", "pip"}
+ALLOWED_COMMANDS = {
+    "python", "python3", "pytest", "git", "pip",
+    "node", "npm", "npx", "tsc", "eslint", "vite",
+    "ruff", "mypy", "cargo", "go", "make", "gh", "uv", "uvx",
+}
 BLOCKED_GIT_SUBCOMMANDS = {"push", "reset", "clean", "checkout", "rebase", "filter-branch"}
-FORBIDDEN_ARG_TOKENS = {"-c"}
+FORBIDDEN_ARG_TOKENS = {"-c", "-e", "--eval"}
 READ_COMMANDS = {"cat", "head", "tail", "sed", "grep", "wc", "ls", "sort", "uniq"}
 _FLAGS = {
     "cat": "AbEenstTuv",

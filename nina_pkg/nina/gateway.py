@@ -53,6 +53,9 @@ SLASH_SPECS: list[dict[str, str]] = [
     {"cmd": "/resume", "usage": "/resume <session_id>", "description": "Resume an existing session"},
     {"cmd": "/restart", "usage": "/restart", "description": "Clear active session and reload config"},
     {"cmd": "/theme", "usage": "/theme [night|day|warm]", "description": "Switch Night (ink), Day (light), or Warm theme"},
+    {"cmd": "/soul", "usage": "/soul [show|preset <name>|reset]", "description": "Inspect or switch Nina's persona preset"},
+    {"cmd": "/env", "usage": "/env [refresh]", "description": "Inspect ADE, OS, shell, git, and runtime environment"},
+    {"cmd": "/connectors", "usage": "/connectors", "description": "Show external connector & MCP readiness"},
     {"cmd": "/clear", "usage": "/clear", "description": "Clear active session history"},
 ]
 
@@ -808,6 +811,88 @@ def dispatch_slash_command(
             text=f"Theme set to {theme_obj.display_name}. (Options: /theme night, /theme day, /theme warm)",
             session_id=session_id,
             data={"theme": target_theme, "is_dark": theme_obj.is_dark},
+        )
+
+    if cmd == "/soul":
+        from .agent.persona import SOUL_PRESETS, load_soul, render_soul_markdown, reset_soul
+        from .config import core_home
+
+        home = core_home()
+        sub_parts = arg.split()
+        sub_act = sub_parts[0].lower() if sub_parts else "show"
+        if sub_act == "preset" and len(sub_parts) >= 2:
+            preset_name = sub_parts[1].lower()
+            if preset_name not in SOUL_PRESETS:
+                return SlashResult(
+                    handled=True,
+                    ok=False,
+                    title="soul",
+                    text=f"Unknown preset '{preset_name}'. Options: {', '.join(sorted(SOUL_PRESETS))}",
+                    session_id=session_id,
+                )
+            soul = reset_soul(home, preset=preset_name, vault=active_vault)
+            return SlashResult(
+                handled=True,
+                ok=True,
+                title="soul",
+                text=f"Soul reset to preset '{soul.preset}' (v{soul.version}): {soul.tagline}",
+                session_id=session_id,
+                data={"soul": soul.to_dict()},
+            )
+        if sub_act == "reset":
+            soul = reset_soul(home, preset="jarvis", vault=active_vault)
+            return SlashResult(
+                handled=True,
+                ok=True,
+                title="soul",
+                text=f"Soul reset to default 'jarvis' (v{soul.version}).",
+                session_id=session_id,
+                data={"soul": soul.to_dict()},
+            )
+        soul = load_soul(home)
+        return SlashResult(
+            handled=True,
+            ok=True,
+            title="soul",
+            text=render_soul_markdown(soul),
+            session_id=session_id,
+            data={"soul": soul.to_dict()},
+        )
+
+    if cmd == "/env":
+        from .agent.env_probe import format_env_summary, probe_environment
+
+        force = arg.strip().lower() in {"refresh", "force", "--force"}
+        snap = probe_environment(active_cfg.resolved_workdir(), cfg=active_cfg, force=force)
+        lines = [
+            format_env_summary(snap),
+            f"Workspace: {snap.get('workdir', '')}",
+            f"Python: {snap.get('python', '?')} · Terminal: {snap.get('terminal', '?')} · TTY: {snap.get('tty', False)}",
+        ]
+        return SlashResult(
+            handled=True,
+            ok=True,
+            title="env",
+            text="\n".join(lines),
+            session_id=session_id,
+            data={"environment": snap},
+        )
+
+    if cmd == "/connectors":
+        from .presets import probe_connectors
+
+        rows = probe_connectors(active_cfg)
+        lines = [
+            f"- {r['name']}: {'installed' if r['installed'] else 'available'} (env={'ready' if r['env_ready'] else 'missing'}) — {r['description']}"
+            for r in rows
+        ]
+        return SlashResult(
+            handled=True,
+            ok=True,
+            title="connectors",
+            text="\n".join(lines),
+            session_id=session_id,
+            data={"connectors": rows},
         )
 
     if cmd == "/clear":

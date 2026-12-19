@@ -4,7 +4,7 @@
 
 Run it on your hardware, point it at your project, and it plans, reads, patches, verifies, and rolls back its own edits — with a reviewer gate on every mutation and a temporal vault that remembers what worked.
 
-> **Runtime status (19 Dec 2026)** — All surfaces (CLI, Web UI via `nina.bridge`, daemon, gateway webhooks, and Telegram) run on the unified `nina.core` (14 files, 1,193 lines) + `nina.agent` runtime. `nina/legacy/` has been retired. [Phase A gate results](docs/specs/core-bench-results.md).
+> **Runtime status (19 Dec 2026)** — All surfaces (CLI, Web UI via `nina.bridge`, daemon, gateway webhooks, and Telegram) run on the unified `nina.core` (14 files, 1,168 lines) + `nina.agent` runtime. `nina/legacy/` has been retired. [Phase A gate results](docs/specs/core-bench-results.md) · [Parity & gap audit](docs/research/nina-opencode-claudecode-parity.md).
 
 ```
 Nina · dev
@@ -16,14 +16,15 @@ provider=nim · model=auto (measured routing) · facts=1 · rules=4 · /help
 
 | Capability | What it does |
 |---|---|
-| **Slim adaptive core (`nina.core`)** | 1,193-line model-agnostic harness with adaptive weak/mid/strong tiers, optional pre-tool planner, repeat/alternation/no-progress/stall guards, auto-checks with bounded repair rounds, untrusted test protection, and cheap synthesis wrap-up. |
+| **Slim adaptive core (`nina.core`)** | 1,168-line model-agnostic harness with adaptive weak/mid/strong tiers, optional pre-tool planner, repeat/alternation/no-progress/stall guards, auto-checks with bounded repair rounds, untrusted test protection, and cheap synthesis wrap-up. |
 | **BYOK multi-provider** | NVIDIA NIM (`NIM_1..NIM_6` key pool with 429 cooldown rotation), Gemini, OpenRouter, LiteLLM, Anthropic, or any OpenAI-compatible endpoint. Secrets live in `~/.nina/.env` (chmod 600), never in `config.yaml`. |
 | **Measured model routing** | Per-task routing (`chat / explain / edit / fix / plan`) backed by observed pass rates, token counts, and latencies in `~/.nina/models.json`. |
-| **Temporal SQLite + FTS5 vault** | `~/.nina/vault.db` stores superseding facts, active rules, procedural skills, episodes, evolution proposals, watchers, EVI logs, and hybrid FTS5 + vector knowledge chunks. |
+| **Temporal SQLite + FTS5 vault** | `~/.nina/vault.db` stores superseding facts, active rules, procedural skills, episodes, evolution proposals, watchers, EVI logs with adaptive `act`/`dismiss` feedback bias, and hybrid FTS5 + vector knowledge chunks. |
 | **Eval-gated durable goals (`GoalStore`)** | `~/.nina/goals.db` tracks owner and intake-proposed goals with external `cmd:` acceptance verification against clean file snapshots and strict daily token budgets. |
-| **Verified self-development** | Path-confined reads/patches/writes, allowlisted commands (`python3`, `pytest`, `git`, `pip`), syntax regression blocking, checkpoint rollback, and `nina approve-merge` human gate (never commits or pushes directly to `main`/`master`). |
-| **Dual proactive daemon & Telegram** | Always-on Expected Value of Information (EVI) watcher sweeps paired with bounded idle goal cycles; Telegram bot bridge with allowlists (`TELEGRAM_ALLOWED_CHAT_IDS`) and inline action buttons. |
-| **Web Workspace UI** | React + Express server (`server.ts`, port `3000`) backed by `python3 -m nina.bridge`: live SSE core trace drawer, model & approval selectors, Durable Goals & Intake queue, Daily Digest & Runway, and Measured Model Matrix. |
+| **Dev tooling & subagents (`nina.agent`)** | Atomic `fs_multi_patch` with post-edit JSON/JS syntax diagnostics, session-scoped `todo_read`/`todo_write`, native in-process `explore`/`worker` subagents with rollback-on-gate-failure and background `task_output`/`task_stop`, `web_research` multi-page search + citation fetch, and executable GitHub/Ollama/Slack connectors. |
+| **Verified self-development** | Path-confined reads/patches/writes, allowlisted multi-language commands (`python3`, `pytest`, `git`, `pip`, `node`, `npm`, `npx`, `tsc`, `eslint`, `vite`, `ruff`, `mypy`, `cargo`, `go`, `make`, `gh`, `uv`, `uvx`), auto-detected project checks, syntax regression blocking, interactive REPL `/approve [auto|prompt|plan]`, checkpoint rollback, and `nina approve-merge` human gate (never commits or pushes directly to `main`/`master`). |
+| **Dual proactive daemon & Telegram** | Always-on Expected Value of Information (EVI) watcher sweeps (including `workspace_drift` scanning) with adaptive feedback calibration paired with bounded idle goal cycles; Telegram bot bridge with allowlists (`TELEGRAM_ALLOWED_CHAT_IDS`) and inline action buttons. |
+| **Web Workspace UI** | React + Express server (`server.ts`, port `3000`) backed by `python3 -m nina.bridge`: live SSE core trace drawer, model & approval selectors, Durable Goals & Intake queue, EVI `act`/`mute` feedback controls, Persona Editor, Daily Digest & Runway, and Measured Model Matrix. |
 | **Self-update** | `nina update` upgrades cleanly via npm (`npm install -g nina-agent`), local git checkout, or `pipx` and verifies `nina --version` afterward. |
 
 ## Personality

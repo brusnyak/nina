@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { PersonaView } from "./components/PersonaView";
 import { RunwayView } from "./components/RunwayView";
 import { TerminalView } from "./components/TerminalView";
 import { VaultView } from "./components/VaultView";
@@ -42,7 +43,7 @@ function readInitialSession(): string {
 function readInitialTab(): WorkspaceTab {
   try {
     const val = localStorage.getItem(TAB_STORAGE_KEY);
-    if (val === "terminal" || val === "runway" || val === "vault") return val;
+    if (val === "terminal" || val === "runway" || val === "vault" || val === "persona") return val;
   } catch {
     // ignore storage errors
   }
@@ -136,6 +137,7 @@ export default function App() {
     { id: "terminal", label: "Terminal" },
     { id: "runway", label: "Digest & Runway" },
     { id: "vault", label: "Vault & Failover" },
+    { id: "persona", label: "Persona & Env" },
   ];
 
   return (
@@ -210,6 +212,8 @@ export default function App() {
       {activeTab === "runway" && <RunwayView state={state} onRefreshState={fetchState} />}
 
       {activeTab === "vault" && <VaultView state={state} onRefreshState={fetchState} />}
+
+      {activeTab === "persona" && <PersonaView state={state} onRefreshState={fetchState} />}
     </div>
   );
 }

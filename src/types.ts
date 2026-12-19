@@ -1,6 +1,6 @@
 export type ThemeMode = "system" | "light" | "dark";
 export type TerminalSkin = "lingonberry" | "warm" | "mono";
-export type WorkspaceTab = "terminal" | "runway" | "vault";
+export type WorkspaceTab = "terminal" | "runway" | "vault" | "persona";
 
 export interface VaultStats {
   active_facts: number;
@@ -258,6 +258,7 @@ export interface NinaStateResponse {
   eval_summary?: EvalSummary;
   watchers: WatcherItem[];
   evi_logs: EviLogItem[];
+  evi_feedback?: Record<string, "act" | "dismiss">;
   proposals: ProposalItem[];
   sessions: SessionSummary[];
   backlog?: BacklogItem[];
@@ -449,4 +450,80 @@ export interface VaultDetailsResponse {
   }>;
   proposals: ProposalItem[];
   backlog?: BacklogItem[];
+}
+
+export type SoulSurface = "cli" | "web" | "telegram" | "sms";
+
+export interface SoulConfig {
+  name: string;
+  preset: string;
+  tagline: string;
+  voice_tone: string;
+  candor_level: string;
+  proactivity_stance: string;
+  custom_instructions: string;
+  core_principles: string[];
+  hard_boundaries: string[];
+  surface_overrides: Record<string, string>;
+  version: number;
+  updated_at: string;
+}
+
+export interface SoulPresetInfo {
+  id: string;
+  label: string;
+  summary: string;
+}
+
+export interface EnvironmentSnapshot {
+  os: string;
+  arch: string;
+  python: string;
+  shell: string;
+  terminal: string;
+  tty: boolean;
+  ade_host: string;
+  sandbox_mode: string;
+  workdir: string;
+  workspace_name: string;
+  git: {
+    is_repo: boolean;
+    branch: string;
+    dirty: boolean;
+    changed_files: number;
+  };
+  runtimes: string[];
+  active_connectors: string[];
+  captured_at: string;
+}
+
+export interface ConnectorStatus {
+  name: string;
+  section: string;
+  description: string;
+  installed: boolean;
+  env_hint: string;
+  command: string;
+  transport: "http" | "mcp_stdio";
+  command_available: boolean;
+  env_ready: boolean;
+  ready: boolean;
+}
+
+export interface PersonaResponse {
+  ok: boolean;
+  soul: SoulConfig;
+  presets: SoulPresetInfo[];
+  surfaces: SoulSurface[];
+  markdown: string;
+  compiled_preview: string;
+  token_estimate: number;
+  environment?: EnvironmentSnapshot;
+}
+
+export interface PersonaPreviewResponse {
+  ok: boolean;
+  surface: SoulSurface;
+  compiled_preview: string;
+  token_estimate: number;
 }

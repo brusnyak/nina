@@ -14,8 +14,33 @@ from ..config import NinaConfig, mask_secrets
 from ..core.keys import clean_env
 
 
+def detect_project_check_cmd(base: Path) -> str | None:
+    """Detect a safe single-command check for Python, Node/TS, Rust, or Go workspaces."""
+    checks_file = base / ".nina" / "checks"
+    if checks_file.is_file():
+        lines = [ln.strip() for ln in checks_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if lines:
+            return lines[0]
+    if (base / "tests").is_dir() or (base / "pyproject.toml").is_file() or (base / "pytest.ini").is_file():
+        return None
+    pkg_json = base / "package.json"
+    if pkg_json.is_file():
+        try:
+            scripts = (json.loads(pkg_json.read_text(encoding="utf-8")).get("scripts") or {})
+        except (OSError, ValueError):
+            scripts = {}
+        for name in ("lint", "typecheck", "test", "build"):
+            if name in scripts:
+                return f"npm run {name}"
+    if (base / "Cargo.toml").is_file():
+        return "cargo test"
+    if (base / "go.mod").is_file():
+        return "go test ./..."
+    return None
+
+
 def run_repo_checks(workdir: Path, include_tests: bool = True) -> dict[str, Any]:
-    """Run compileall + pytest/unittest checks inside a scrubbed environment."""
+    """Run compileall + pytest/unittest (+ optional JS/TS lint) checks inside a scrubbed environment."""
     base = workdir.resolve()
     pkg_dir = base / "nina_pkg" if (base / "nina_pkg").is_dir() else base
     safe_env = clean_env()

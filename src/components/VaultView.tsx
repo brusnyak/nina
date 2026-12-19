@@ -47,6 +47,7 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
   const [restoringPath, setRestoringPath] = useState<string | null>(null);
   const [resolvingProposalId, setResolvingProposalId] = useState<string | null>(null);
   const [togglingWatcherId, setTogglingWatcherId] = useState<string | null>(null);
+  const [eviFeedbackId, setEviFeedbackId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const runKbSearch = useCallback(async (query: string) => {
@@ -181,11 +182,36 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
     }
   }
 
+  async function handleEviFeedback(id: string, decision: "act" | "dismiss") {
+    if (eviFeedbackId) return;
+    setEviFeedbackId(id);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/evi/${encodeURIComponent(id)}/feedback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
+      });
+      const data = (await res.json()) as { feedback?: { bias?: number }; error?: string };
+      if (!res.ok) throw new Error(data.error || "Failed to record EVI feedback");
+      setNotice({
+        ok: true,
+        text: `Recorded EVI feedback (${decision}). Watcher bias calibrated to ${data.feedback?.bias ?? 0}.`,
+      });
+      await onRefreshState();
+    } catch (err) {
+      setNotice({ ok: false, text: (err as Error).message });
+    } finally {
+      setEviFeedbackId(null);
+    }
+  }
+
   const cooldownEntries = Object.entries(state?.provider_cooldowns ?? {});
   const pendingProposals = (state?.proposals ?? []).filter((p) => p.status === "pending");
   const checkpoints = state?.checkpoints ?? [];
   const watchers = state?.watchers ?? [];
   const eviLogs = state?.evi_logs ?? [];
+  const eviFeedback = state?.evi_feedback ?? {};
   const catalog = state?.models_catalog;
   const catalogRows = Object.values(catalog?.models ?? {}).sort((a, b) => {
     const aRuns = Object.values(a.stats || {}).reduce((acc, s) => acc + (s?.runs || 0), 0);
@@ -647,20 +673,51 @@ export function VaultView({ state, onRefreshState }: VaultViewProps) {
                 ))}
               </div>
               {eviLogs.length > 0 && (
-                <div className="pt-3 border-t space-y-1.5" style={{ borderColor: "var(--term-rule)" }}>
+                <div className="pt-3 border-t space-y-2" style={{ borderColor: "var(--term-rule)" }}>
                   <div className="text-xs font-medium" style={{ color: "var(--term-muted)" }}>
                     Recent EVI Decisions
                   </div>
-                  {eviLogs.slice(0, 5).map((log) => (
-                    <div key={log.id} className="flex items-start justify-between gap-2 text-[11px] font-mono tabular-nums">
-                      <span className="truncate" style={{ color: log.dispatched ? "var(--term-warn)" : "var(--term-muted)" }}>
-                        [{log.evi_score.toFixed(2)}] {log.watcher_label}: {log.summary}
-                      </span>
-                      <span className="shrink-0" style={{ color: "var(--term-muted)" }}>
-                        {formatShortTime(log.timestamp)}
-                      </span>
-                    </div>
-                  ))}
+                  {eviLogs.slice(0, 5).map((log) => {
+                    const fb = eviFeedback[log.id];
+                    return (
+                      <div key={log.id} className="flex items-start justify-between gap-2 text-[11px] font-mono tabular-nums">
+                        <span className="truncate" style={{ color: log.dispatched ? "var(--term-warn)" : "var(--term-muted)" }}>
+                          [{log.evi_score.toFixed(2)}] {log.watcher_label}: {log.summary}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {fb ? (
+                            <span style={{ color: fb === "act" ? "var(--term-ok)" : "var(--term-muted)" }}>
+                              {fb}
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={eviFeedbackId === log.id}
+                                onClick={() => void handleEviFeedback(log.id, "act")}
+                                className="border px-1.5 py-0.5 text-[10px] hover:opacity-80 disabled:opacity-45"
+                                style={{ borderColor: "var(--term-rule)", color: "var(--term-ok)" }}
+                              >
+                                act
+                              </button>
+                              <button
+                                type="button"
+                                disabled={eviFeedbackId === log.id}
+                                onClick={() => void handleEviFeedback(log.id, "dismiss")}
+                                className="border px-1.5 py-0.5 text-[10px] hover:opacity-80 disabled:opacity-45"
+                                style={{ borderColor: "var(--term-rule)", color: "var(--term-muted)" }}
+                              >
+                                mute
+                              </button>
+                            </>
+                          )}
+                          <span style={{ color: "var(--term-muted)" }}>
+                            {formatShortTime(log.timestamp)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </section>

@@ -25,6 +25,7 @@ class ReplState:
     trace: Callable[[], list]
     info: Callable[[], dict[str, Any]]
     default_model: str = ""
+    approval_mode: str = "auto"
 
 
 @dataclass
@@ -96,12 +97,31 @@ def _prompt(st: ReplState, arg: str) -> Result:
 def _status(st: ReplState, arg: str) -> Result:
     i = st.info()
     return Result("\n".join([
-        f"model:   {st.model or st.default_model or 'auto'}",
-        f"tier:    {st.tier or 'adaptive'}",
-        f"session: {st.session}",
-        f"keys:    {i.get('keys', '?')} ({', '.join(i.get('key_names', [])) or 'none in env'})",
-        f"workdir: {st.workdir}",
+        f"model:    {st.model or st.default_model or 'auto'}",
+        f"tier:     {st.tier or 'adaptive'}",
+        f"approval: {st.approval_mode}",
+        f"session:  {st.session}",
+        f"keys:     {i.get('keys', '?')} ({', '.join(i.get('key_names', [])) or 'none in env'})",
+        f"workdir:  {st.workdir}",
     ]))
+
+
+def _approve(st: ReplState, arg: str) -> Result:
+    from ..config import APPROVAL_MODES, load_config, normalize_approval_mode, save_config
+
+    if not arg:
+        return Result(f"approval: {st.approval_mode}\nusage: /approve auto|prompt|plan")
+    cand = normalize_approval_mode(arg.split()[0].lower())
+    if arg.split()[0].lower() not in APPROVAL_MODES:
+        return Result(f"approval '{arg}' is not one of: {', '.join(APPROVAL_MODES)}")
+    st.approval_mode = cand
+    try:
+        cfg = load_config()
+        cfg.approval_mode = cand
+        save_config(cfg)
+    except Exception:
+        pass
+    return Result(f"approval mode set to {cand}")
 
 
 def _trace(st: ReplState, arg: str) -> Result:
@@ -116,6 +136,47 @@ def _version(st: ReplState, arg: str) -> Result:
     return Result("nina 0.1.0")
 
 
+def _soul(st: ReplState, arg: str) -> Result:
+    from .persona import SOUL_PRESETS, load_soul, render_soul_markdown, reset_soul
+
+    parts = arg.split()
+    if not parts or parts[0].lower() == "show":
+        return Result(render_soul_markdown(load_soul(st.home)).strip())
+    action = parts[0].lower()
+    if action == "reset":
+        preset = parts[1].lower() if len(parts) > 1 else "jarvis"
+        if preset not in SOUL_PRESETS:
+            return Result(f"unknown preset '{preset}'. Options: {', '.join(sorted(SOUL_PRESETS))}")
+        soul = reset_soul(st.home, preset=preset)
+        return Result(f"soul reset to {soul.preset} (v{soul.version})")
+    if action == "preset" and len(parts) > 1:
+        preset = parts[1].lower()
+        if preset not in SOUL_PRESETS:
+            return Result(f"unknown preset '{preset}'. Options: {', '.join(sorted(SOUL_PRESETS))}")
+        soul = reset_soul(st.home, preset=preset)
+        return Result(f"soul preset set to {soul.preset} (v{soul.version})")
+    return Result("usage: /soul [show|preset <jarvis|friday|mentor|minimal>|reset [preset]]")
+
+
+def _env(st: ReplState, arg: str) -> Result:
+    from .env_probe import format_env_summary, probe_environment
+
+    snap = probe_environment(st.workdir, force=bool(arg == "refresh"))
+    return Result(format_env_summary(snap))
+
+
+def _connectors(st: ReplState, arg: str) -> Result:
+    from ..config import load_config
+    from ..presets import probe_connectors
+
+    rows = probe_connectors(load_config())
+    lines = [
+        f"- {r['name']:<16} {'installed' if r['installed'] else 'available':<9} env={'ready' if r['env_ready'] else 'missing'}  {r['description']}"
+        for r in rows
+    ]
+    return Result("\n".join(lines))
+
+
 COMMANDS: dict[str, tuple[str, str, Callable[[ReplState, str], Result]]] = {
     "help": ("", "list commands", lambda st, a: Result(help_text())),
     "model": ("[id|auto]", "show or set the model for the next turns", _model),
@@ -125,6 +186,10 @@ COMMANDS: dict[str, tuple[str, str, Callable[[ReplState, str], Result]]] = {
     "sessions": ("", "list sessions", _sessions),
     "new": ("[name]", "start a fresh session (old one is kept)", _new),
     "clear": ("", "start a fresh session", _clear),
+    "soul": ("[show|preset <name>|reset]", "inspect or switch active persona/soul", _soul),
+    "env": ("[refresh]", "show detected IDE/ADE, OS, shell, git, and runtimes", _env),
+    "connectors": ("", "show external connector & MCP readiness", _connectors),
+    "approve": ("[auto|prompt|plan]", "show or switch tool approval mode", _approve),
     "prompt": ("", "show the system prompt", _prompt),
     "status": ("", "model, tier, session, keys, workdir", _status),
     "trace": ("", "expand the last turn's tool trace", _trace),
