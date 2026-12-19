@@ -4,7 +4,7 @@
 
 Run it on your hardware, point it at your project, and it plans, reads, patches, verifies, and rolls back its own edits — with a reviewer gate on every mutation and a temporal vault that remembers what worked.
 
-> **Runtime status (18 Dec 2026):** default turns (`nina`, `nina chat`, `nina -p`) run on the small core in `nina_pkg/nina/core/`; the old kernel is in `nina_pkg/nina/legacy/` and opt-in via `--legacy` (old kernel) or `--tui` (old full-screen TUI). Gate results: [`docs/specs/core-bench-results.md`](docs/specs/core-bench-results.md). Legacy capabilities below (VOC, Elastic Org, vault/daemon/Telegram) still run on the legacy modules until ported onto core events in Phase C.
+> **Runtime status (18 Dec 2026)** — `nina` opens the inline, themed terminal session. `nina -p` runs one turn. Both use the core runtime in `nina_pkg/nina/core/`. Older scripts can still use `nina chat`. `--legacy` selects the old kernel and `--tui` opens its full-screen interface. VOC, Elastic Org, vault, daemon and Telegram still use legacy modules pending Phase C. [Phase A gate results](docs/specs/core-bench-results.md).
 
 ```
 Nina · dev
@@ -42,7 +42,8 @@ Nina speaks like an engineer to an engineer: terse, direct, no filler. A one-lin
 npm install -g nina-agent   # installs `nina` binary, auto-syncs ~/.nina/venv[tui]
 nina setup                  # pick provider, paste API key -> ~/.nina/.env (chmod 600)
 nina doctor                 # verify provider, live chat ping, unit tests, GitHub, Telegram
-nina                        # launch core inline REPL (native scrollback)
+nina                        # start Nina in the terminal (native scrollback)
+nina -p "Summarize this repository"  # run one turn and exit
 nina --tui                  # opt-in legacy full-screen TUI
 ```
 

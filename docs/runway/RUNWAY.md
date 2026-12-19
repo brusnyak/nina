@@ -83,6 +83,8 @@ Moved out: the overseer is a separate project above Nina, Orca and every agent (
 
 Owning target architecture and final state: **`docs/VISION.md`** (links back here). Evidence and uncertainty from Mira/Instinct/Muse/FreeHand/Scaffold Effect: `docs/research/agent-architecture-research.md` (follow-up section). Current layout/status: `docs/architecture/system.md`. Phase A spec: `docs/specs/nina-core.md`; gate results: `docs/specs/core-bench-results.md` (PASSED 18 Dec).
 
+The runway also describes how Nina earns operational reach in a new environment. The [capacity-building loop](../VISION.md#the-runway-builds-capacity) starts with durable research and approved observation, then tests a change and checks whether its benefit survives later episodes. Passing the bare-agent initiative test is the first gate for that behavior.
+
 Nina is one core with two faces: a model-adaptive **harness** (`nina_pkg/nina/core/`: small loop, tools as data, events/JSONL, safety hook, named-model catalog/router, objective evals) and a persistent **agent** on top (identity, memory/profile/recap, goals/tickets, scheduler/watchers, receipts, gated self-improvement). External harnesses (Orca, Crush, OMP, lbx/J Code) drive her via CLI/JSONL or receive delegated workers; Nina can also drive them through the safety path. No second codebase.
 
 Phases, each ending with a gate run by someone other than the builder:

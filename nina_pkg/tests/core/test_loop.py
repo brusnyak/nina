@@ -21,7 +21,9 @@ class FakeLLM:
     def __init__(self, replies):
         self.replies, self.calls, self.seen_tools, self.seen_system = list(replies), 0, [], []
 
-    def chat(self, messages, tools, on_text=None):
+    def chat(self, messages, tools, on_text=None, tool_choice=None):
+        self.choices = getattr(self, 'choices', []) + [tool_choice]
+        self.seen_messages = getattr(self, "seen_messages", []) + [[dict(m) for m in messages]]
         self.seen_tools.append([d["function"]["name"] for d in (tools or [])])
         self.seen_system.append(messages[0]["content"])
         r = self.replies[min(self.calls, len(self.replies) - 1)]
@@ -82,6 +84,15 @@ class TestLoop(unittest.TestCase):
         tool_msg = [m for m in e.session.messages() if m["role"] == "tool"][0]
         self.assertIn("invalid arguments", tool_msg["content"])
 
+    def test_tool_batch_after_token_cap_is_not_executed(self) -> None:
+        ran = []
+        e = Env([tool("fs_write", risk="write", fn=lambda c, a: ran.append(1) or {"ok": True})])
+        over = call("fs_write", {"path": "x", "content": "y"})
+        over.usage = {"total_tokens": 999_999}
+        t = e.run(FakeLLM([over, say("stopped")]), token_budget=1000)
+        self.assertEqual(ran, [])
+        self.assertEqual(t.stop, "budget")
+
     def test_unknown_tool_error_mentions_tool_search(self) -> None:
         e = Env()
         e.run(FakeLLM([call("vault_query"), say("ok")]))
@@ -104,7 +115,7 @@ class TestLoop(unittest.TestCase):
     def test_prompt_mentioning_tool_search_is_nudged_once_when_unused(self) -> None:
         e = Env([tool("tool_search", fn=lambda c, a: {"ok": True, "tools": []})])
         llm = FakeLLM([say("Nothing in the repo."), say("Still nothing.")])
-        t = e.run(llm, prompt="Find the release build code; if no relevant tool is visible, call tool_search first.")
+        t = e.run(llm, prompt="Find the release build code; if no relevant tool is visible, call tool_search first.", plan=False)
         self.assertEqual(llm.calls, 2)
         self.assertEqual(t.stop, "final")
         self.assertIn("tool_search", [m for m in e.session.messages() if m["role"] == "user"][-1]["content"])
@@ -189,3 +200,168 @@ class TestLoop(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNoProgress(unittest.TestCase):
+    """Different queries over the same files must not evade the progress guard."""
+
+    def reads(self, n, *, path="a.py", start=0):
+        return [call("fs_read", {"path": path, "start_line": i + 1}, f"r{i}") for i in range(start, start + n)]
+
+    def warnings(self, e):
+        return [m["content"] for m in e.session.messages()
+                if m["role"] == "user" and "[no progress]" in m["content"]]
+
+    def test_warns_once_then_stops_after_three_more_read_only_steps(self):
+        from nina.core.profile import Profile
+        e = Env([tool("fs_read")])
+        llm = FakeLLM(self.reads(20) + [say("Report: blocked.")])
+        t = e.run(llm, profile=Profile(), plan=False)
+        # First touch is progress; eight stale steps warn, three more stop.
+        self.assertEqual((t.stop, t.steps), ("stalled", 12))
+        self.assertEqual(len(self.warnings(e)), 1)
+        self.assertIn("edit", self.warnings(e)[0])
+        self.assertIn("blocking", self.warnings(e)[0])
+
+    def test_new_path_and_successful_edit_reset_the_streak(self):
+        e = Env([tool("fs_read"), tool("fs_patch", risk="write")])
+        replies = self.reads(8) + self.reads(8, path="b.py", start=20)
+        replies += [call("fs_patch", {"path": "a.py"}, "patch")]
+        replies += self.reads(7, start=40) + [say("Done: patched.")]
+        t = e.run(FakeLLM(replies), plan=False)
+        self.assertEqual(t.stop, "final")
+        self.assertEqual(self.warnings(e), [])
+
+    def test_web_steps_are_guarded_even_with_different_queries(self):
+        e = Env([tool("web_search")])
+        replies = [call("web_search", {"query": f"version command {i}"}, str(i)) for i in range(20)]
+        t = e.run(FakeLLM(replies), plan=False)
+        self.assertEqual((t.stop, t.steps), ("stalled", 11))
+        self.assertEqual(len(self.warnings(e)), 1)
+
+    def test_parallel_reads_count_as_one_step_and_glob_paths_are_progress(self):
+        e = Env([tool("fs_glob", fn=lambda c, a: {"ok": True, "files": [a["pattern"]]}), tool("fs_read")])
+        batch = call("fs_read", {"path": "a.py"}, "a")
+        other = call("fs_read", {"path": "b.py"}, "b")
+        batch.tool_calls += other.tool_calls
+        batch.raw["tool_calls"] += other.raw["tool_calls"]
+        replies = [batch] + [call("fs_glob", {"pattern": f"new{i}.py"}, str(i)) for i in range(15)]
+        replies += [say("Done: mapped.")]
+        self.assertEqual(e.run(FakeLLM(replies), plan=False).stop, "final")
+        self.assertEqual(self.warnings(e), [])
+
+    def test_warning_allows_immediate_edit_or_blocker_report(self):
+        for finish in ([say("Blocked: need the command location.")],
+                       [call("fs_patch", {"path": "a.py"}, "patch"), say("Done: patched.")]):
+            e = Env([tool("fs_read"), tool("fs_patch", risk="write")])
+            t = e.run(FakeLLM(self.reads(9) + finish), plan=False)
+            self.assertEqual(t.stop, "final")
+            self.assertEqual(len(self.warnings(e)), 1)
+
+    def test_grep_new_matches_count_as_progress(self):
+        e = Env([tool("fs_grep", fn=lambda c, a: {"ok": True, "matches": [{"file": a["pattern"], "line": 1}]})])
+        replies = [call("fs_grep", {"pattern": f"file{i}.py"}, str(i)) for i in range(15)] + [say("Done: found.")]
+        self.assertEqual(e.run(FakeLLM(replies), plan=False).stop, "final")
+        self.assertEqual(self.warnings(e), [])
+
+    def test_each_profile_uses_its_threshold(self):
+        from nina.core.profile import TIERS
+        for tier, stop_step in (("weak", 10), ("mid", 12), ("strong", 16)):
+            with self.subTest(tier=tier):
+                e = Env([tool("fs_read")])
+                t = e.run(FakeLLM(self.reads(25)), plan=False, profile=TIERS[tier])
+                self.assertEqual((t.stop, t.steps), ("stalled", stop_step))
+                self.assertEqual(len(self.warnings(e)), 1)
+
+    def test_failed_reads_do_not_count_as_new_paths(self):
+        from nina.core.profile import Profile
+        e = Env([tool("fs_read", result={"ok": False, "error": "missing"})])
+        replies = [call("fs_read", {"path": f"missing{i}.py"}, str(i)) for i in range(20)]
+        t = e.run(FakeLLM(replies), plan=False, profile=Profile(stall_warn=50, stall_stop=100))
+        self.assertEqual((t.stop, t.steps), ("stalled", 11))
+        self.assertEqual(len(self.warnings(e)), 1)
+
+    def test_parallel_repeated_paths_count_steps_not_calls(self):
+        e = Env([tool("fs_read")])
+        replies = []
+        for i in range(15):
+            batch = call("fs_read", {"path": "a.py", "start_line": i + 1}, f"a{i}")
+            other = call("fs_read", {"path": "b.py", "start_line": i + 1}, f"b{i}")
+            batch.tool_calls += other.tool_calls
+            batch.raw["tool_calls"] += other.raw["tool_calls"]
+            replies.append(batch)
+        t = e.run(FakeLLM(replies), plan=False)
+        self.assertEqual((t.stop, t.steps), ("stalled", 12))
+
+    def test_path_aliases_do_not_fake_progress(self):
+        e = Env([tool("fs_read")])
+        replies = [call("fs_read", {"path": "./" * i + "a.py"}, str(i)) for i in range(20)]
+        t = e.run(FakeLLM(replies), plan=False)
+        self.assertEqual((t.stop, t.steps), ("stalled", 12))
+
+    def test_progress_after_warning_does_not_inject_a_second_warning(self):
+        e = Env([tool("fs_read")])
+        replies = self.reads(9) + self.reads(15, path="b.py", start=20)
+        t = e.run(FakeLLM(replies), plan=False)
+        self.assertEqual(t.stop, "stalled")
+        self.assertEqual(len(self.warnings(e)), 1)
+
+
+class TestCheapWrapUp(unittest.TestCase):
+    def test_wrapup_uses_short_instruction_and_six_thousand_char_compaction(self):
+        from unittest.mock import patch
+        from nina.core.context import compact
+        e = Env([tool("fs_glob")])
+        llm = FakeLLM([call("fs_glob", {"pattern": str(i)}, str(i)) for i in range(3)] + [say("Report: partial.")])
+        with patch("nina.core.loop.compact", wraps=compact) as compactor:
+            run_turn("go", llm=llm, registry=e.reg, session=e.session, ctx=e.ctx,
+                     system="Long project instructions. " * 1000, plan=False, max_steps=3)
+        self.assertEqual(compactor.call_args.args[1], 6000)
+        self.assertLess(len(llm.seen_system[-1]), 400)
+        self.assertEqual(llm.seen_tools[-1], [])
+
+
+class TestMidTurnSteering(unittest.TestCase):
+    def test_second_model_call_sees_owner_steering_and_turn_completes(self):
+        e = Env([tool("fs_read")])
+        llm = FakeLLM([call("fs_read", {"path": "a.py"}), say("Done: followed correction.")])
+        polls = []
+
+        def steer():
+            polls.append(1)
+            return ["Use b.py instead."] if len(polls) == 2 else []
+
+        turn = e.run(llm, plan=False, steer=steer)
+        message = {"role": "user", "content": "[owner, mid-turn] Use b.py instead."}
+        self.assertNotIn(message, llm.seen_messages[0])
+        self.assertIn(message, llm.seen_messages[1])
+        self.assertEqual(turn.stop, "final")
+        self.assertEqual(len(polls), 2)
+        self.assertEqual(e.session.messages().count(message), 1)
+        events = [ev for ev in e.events if ev.kind == "steer"]
+        self.assertEqual([ev.data["text"] for ev in events], ["Use b.py instead."])
+
+    def test_multiple_lines_keep_order_and_are_not_replayed(self):
+        e = Env([tool("fs_read")])
+        llm = FakeLLM([call("fs_read"), say("Done.")])
+        pending = [["First correction", "Second correction"], []]
+        e.run(llm, plan=False, steer=lambda: pending.pop(0))
+        expected = ["[owner, mid-turn] First correction", "[owner, mid-turn] Second correction"]
+        self.assertEqual([m["content"] for m in llm.seen_messages[0] if m["content"] in expected], expected)
+        self.assertEqual([m["content"] for m in e.session.messages() if m["content"] in expected], expected)
+
+    def test_planning_and_wrapup_also_poll_steering(self):
+        e = Env()
+        llm = FakeLLM([say("KIND: repo\nNEED: edit\nDONE WHEN: checked"), say("Report: stopped.")])
+        pending = [["Plan this first."], ["Keep the report brief."]]
+        turn = e.run(llm, prompt="please " * 20, max_steps=0, steer=lambda: pending.pop(0))
+        self.assertEqual(turn.stop, "max_steps")
+        self.assertIn("[owner, mid-turn] Plan this first.", [m["content"] for m in llm.seen_messages[0]])
+        self.assertIn("[owner, mid-turn] Keep the report brief.", [m["content"] for m in llm.seen_messages[1]])
+
+    def test_tool_choice_retry_polls_again_before_the_retry(self):
+        e = Env([tool("tool_search")])
+        llm = FakeLLM([LLMError("tool_choice unsupported"), call("tool_search"), say("Done: nothing found.")])
+        pending = [[], ["Search for commands only."], []]
+        e.run(llm, prompt="tool_search", plan=False, steer=lambda: pending.pop(0))
+        self.assertIn("[owner, mid-turn] Search for commands only.", [m["content"] for m in llm.seen_messages[1]])

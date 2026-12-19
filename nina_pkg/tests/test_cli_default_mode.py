@@ -3,6 +3,8 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,6 +31,15 @@ class TestDefaultMode(unittest.TestCase):
 
     def test_chat_uses_core(self) -> None:
         self.assertEqual(self._run(["chat"]), (1, 0, 0))
+        self.assertEqual(self._run(["chat", "-p", "ping"]), (1, 0, 0))
+
+    def test_help_advertises_plain_nina(self) -> None:
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as exc:
+            cli.main(["--help"])
+        self.assertEqual(exc.exception.code, 0)
+        self.assertNotIn(",chat,", output.getvalue())
+        self.assertNotIn("Launch interactive Nina CLI", output.getvalue())
 
     def test_prompt_uses_core(self) -> None:
         self.assertEqual(self._run(["-p", "ping"]), (1, 0, 0))

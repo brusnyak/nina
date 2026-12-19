@@ -38,7 +38,7 @@ The synthesis-after-tools block runs `chat_completion(tools=None)` but the model
 
 ### Phase 4: Reinstall + end-to-end test
 - `pipx install --force ./nina_pkg`
-- Run `nina chat -p "<prompt>"` and verify model answers
+- Run `nina -p "<prompt>"` and verify model answers
 - Run full pytest suite
 
 ## Files in Scope

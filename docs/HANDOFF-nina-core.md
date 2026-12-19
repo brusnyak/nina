@@ -1,5 +1,43 @@
 # Handoff: Nina core (18 Dec 2026, end of Claude session)
 
+## Status 19 Dec 2026: discipline, built-in web, REPL
+
+**Changed** (paths below are relative to the repo root):
+
+- Built-in `web_search` / `web_fetch` use Python stdlib, no key or external binary: DuckDuckGo Lite with Wikipedia fallback, guarded HTTP(S), redirect checks, byte/text caps (`nina_pkg/nina/core/web.py`).
+- Planning starts at **18 words**, returns KIND / NEED / DONE WHEN and pins the plan (`nina_pkg/nina/core/loop.py`).
+- Per-kind step/token budgets in code: **answer 6 / 20,000; research 20 / 120,000; repo 40 / 200,000**; `--max-steps` further caps steps (`loop.py`). The spec still says answer 10 / 40,000 (`docs/specs/core-discipline-and-web.md`).
+- Repeat guard refuses the third identical call; successful writes reset its memory. Checkpoint injects a plan review at `max(3, steps_cap // 2)` (`nina_pkg/nina/core/loop.py`).
+- Stall warning after 3 consecutive tool failures; stop after 5. Token-budget and step-budget stops request a final no-tools report (`nina_pkg/nina/core/loop.py`).
+- Repetition trim cuts detected model degeneration and marks `[repetition trimmed]`; reasoning events display a 160-character preview (`nina_pkg/nina/core/loop.py`, `render.py`).
+- `/trace` expands the last turn's plan, reasoning and tool arguments/results (individual fields capped at 3,000 characters); REPL clears trace for each new turn (`nina_pkg/nina/core/render.py`, `__main__.py`).
+- Paste input drains pending terminal bytes into one message; collapses at 4 lines or 600 characters (`nina_pkg/nina/core/__main__.py`).
+- Prompt distinguishes direct answers, public web research and repo work; hidden user/project data calls for `tool_search` first (`nina_pkg/nina/core/prompt.py`).
+- Bench adds core-only `mirror` and local-HTTP `web_fetch` scenarios (`bench/agent_bench.py`).
+
+**Verified this session:**
+
+- From `nina_pkg/..` (repo root): `python3 -B -m unittest discover -s nina_pkg/tests/core -t nina_pkg` exited 0; real summary:
+  ```text
+  Ran 114 tests in 3.764s
+
+  OK
+  ```
+- The run also emitted `ResourceWarning` messages for temporary-directory cleanup, HTTP errors and unclosed sockets; no live model benchmark was run for this update.
+
+**Known gaps:**
+
+- DNS lookup is not time-bounded: `socket.getaddrinfo` precedes socket timeouts; the deadline timer only shuts down connected sockets (`nina_pkg/nina/core/web.py`).
+- 30b remains noisy on `wrong_premise` and `discover_tool`: recorded v4 results were 2/5 and 4/5, v5 3/5 and 3/5 (`/tmp/nina-gate-v4.log`, `/tmp/nina-gate-v5.log`; judges in `bench/agent_bench.py`). These are existing logs, not current-code revalidation.
+- Paste collapse uses terminal-width / Unicode-width cursor math and ANSI erase sequences (`nina_pkg/nina/core/__main__.py`).
+- Proactive daemon, digest and gateway still import legacy providers/tools/kernel (`nina_pkg/nina/daemon.py`, `nina_pkg/nina/digest.py`, `nina_pkg/nina/gateway.py`).
+
+**Next steps:**
+
+- Bound DNS resolution and verify the deadline; exercise paste collapse in real terminals (`nina_pkg/nina/core/web.py`, `__main__.py`).
+- Reconcile the answer-budget spec, rerun the model matrix including `wrong_premise`, `discover_tool`, `mirror`, `web_fetch`, and the simple-turn token gate (`docs/specs/core-discipline-and-web.md`, `bench/agent_bench.py`).
+- Port proactive services onto core in Phase C; keep the legacy imports visible until migration is verified (service files above; existing Phase C checklist below).
+
 > Target architecture/final state + Mira/Instinct/Muse research: `docs/VISION.md`, `docs/research/agent-architecture-research.md`, `docs/runway/RUNWAY.md` §10. Phase A gate results: `docs/specs/core-bench-results.md`. Current layout: `docs/architecture/system.md`.
 
 Read this first. Then `docs/specs/nina-core.md` (spec), `docs/superpowers/plans/2026-12-18-nina-core.md` (plan), `docs/research/google-agent-course.md` (design rules). Branch: `agent/nina-core` in `~/Developer/nina` (local commits, NOT pushed; pushing needs owner approval). Tickets: `cd ~/Developer/desk-orders && bd ready` (ord-wen = this work, ord-9c3 = observer, P0).

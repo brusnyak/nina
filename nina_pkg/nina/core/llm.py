@@ -37,6 +37,7 @@ class Reply:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)  # the assistant message to append to history
+    reasoning: str = ""  # provider-reported thinking, shown to the user, never fed back
 
 
 def _parse_call(c: dict[str, Any]) -> ToolCall:
@@ -144,10 +145,12 @@ class LLM:
                 self._sleep(2 ** min(attempt - 1, 3))
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
-             on_text: Callable[[str], None] | None = None) -> Reply:
+             on_text: Callable[[str], None] | None = None, tool_choice: Any = None) -> Reply:
         body: dict[str, Any] = {"model": self.model, "messages": messages}
         if tools:
             body["tools"] = tools
+            if tool_choice:
+                body["tool_choice"] = tool_choice
         data = self._post(body)
         try:
             msg = data["choices"][0]["message"]
@@ -160,7 +163,8 @@ class LLM:
         raw: dict[str, Any] = {"role": "assistant", "content": text or None}
         if msg.get("tool_calls"):
             raw["tool_calls"] = msg["tool_calls"]
-        return Reply(text=text, tool_calls=calls, usage=data.get("usage") or {}, raw=raw)
+        reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        return Reply(text=text, tool_calls=calls, usage=data.get("usage") or {}, raw=raw, reasoning=reasoning)
 
 
 def env_keys(key_env: str = "NVIDIA_API_KEY", alt_envs: tuple[str, ...] = ()) -> list[str]:
@@ -182,7 +186,7 @@ def llm_from_env(model: str | None = None, key_env: str = "NVIDIA_API_KEY", base
     keys = env_keys(key_env, alt_envs)
     if not keys:
         if key_env == "NVIDIA_API_KEY":
-            raise LLMError(f"no API key: {key_env} is not set and no NIM_1..NIM_6 keys found (run under `with-env`)")
-        raise LLMError(f"no API key: {key_env} is not set (set it in the environment or <home>/.env)")
+            raise LLMError(f"no API key: {key_env} is not set and no NIM_1..NIM_6 keys found. Export them, or put KEY=VALUE lines in <home>/keys.env (chmod 600)")
+        raise LLMError(f"no API key: {key_env} is not set (export it, or put it in <home>/keys.env with chmod 600)")
     resolved = model or os.environ.get("NINA_MODEL", DEFAULT_MODEL)
     return LLM(base_url or os.environ.get("NINA_BASE_URL", NIM_BASE), resolved, keys=keys)

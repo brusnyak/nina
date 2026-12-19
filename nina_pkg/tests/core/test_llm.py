@@ -126,7 +126,7 @@ class TestLLM(unittest.TestCase):
         with patch.dict("os.environ", {"NIM_1": "a", "NIM_3": "c", "NIM_2": "b"}, clear=True):
             llm = llm_from_env()
         self.assertEqual(llm._pool.keys, ["a", "b", "c"])
-        self.assertEqual(llm.model, "nvidia/nemotron-3.5-lightning-30b-a3b")
+        self.assertEqual(llm.model, "nvidia/nemotron-3.5-super-vl-120b-a12b")
         with patch.dict("os.environ", {"NVIDIA_API_KEY": "x", "NIM_1": "a", "NIM_2": "x"}, clear=True):
             llm = llm_from_env()
         self.assertEqual(llm._pool.keys, ["x", "a"])

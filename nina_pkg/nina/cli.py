@@ -805,24 +805,44 @@ def _core_argv(args: argparse.Namespace) -> list[str]:
         out.append("--json")
     if getattr(args, "list_models", False):
         out.append("--list-models")
+    for flag in ("goals", "idle_once"):
+        if getattr(args, flag, False):
+            out.append("--" + flag.replace("_", "-"))
+    for flag in ("goal_add", "acceptance", "provenance"):
+        if getattr(args, flag, None):
+            out += ["--" + flag.replace("_", "-"), str(getattr(args, flag))]
+    if getattr(args, "daily_tokens", None):
+        out += ["--daily-tokens", str(args.daily_tokens)]
     return out
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="nina", description="Nina Standalone Autonomous Agent CLI")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["chat"]:
+        argv = argv[1:]
+    parser = argparse.ArgumentParser(
+        prog="nina",
+        description="Nina Standalone Autonomous Agent CLI. Run nina to start an interactive session.",
+    )
     parser.add_argument("-v", "--version", action="store_true", help="Print installed Nina version and commit")
     parser.add_argument("-p", "--prompt", help="Run a single prompt non-interactively and exit")
     parser.add_argument("--workdir", help="Override working directory for file & check tools")
     parser.add_argument("--session", default="cli_main", help="Session ID for conversation memory")
     parser.add_argument("--approve", choices=["auto", "prompt", "plan"], default="", help="Override tool approval mode (auto, prompt, or read-only plan)")
     parser.add_argument("--repl", action="store_true", help="Inline REPL (default; kept for compatibility)")
-    parser.add_argument("--tui", action="store_true", help="Full-screen TUI (no native terminal scrollback)")
+    parser.add_argument("--tui", action="store_true", help="Opt in to the legacy full-screen TUI")
     parser.add_argument("--legacy", action="store_true", help="Opt in to the retired legacy kernel for turns")
     parser.add_argument("--json", action="store_true", help="JSONL events on stdout (core runtime)")
     parser.add_argument("--home", default=None, help="Nina home directory (default: NINA_HOME or ~/.nina)")
     parser.add_argument("--model", default=None, help="Model id, or 'auto' (core runtime)")
     parser.add_argument("--max-steps", type=int, default=40, help="Max steps per core turn (default 40)")
     parser.add_argument("--list-models", action="store_true", help="Print core model catalog and measured stats")
+    parser.add_argument("--goals", action="store_true", help="List durable goals (core runtime)")
+    parser.add_argument("--goal-add", metavar="TITLE", help="Add a durable goal; needs --acceptance and --provenance")
+    parser.add_argument("--acceptance", default="", help="How the goal is proven done; 'cmd: <command>' is checked by the supervisor")
+    parser.add_argument("--provenance", default="", help="Who or what authorised the goal")
+    parser.add_argument("--idle-once", action="store_true", help="Work one durable goal under the daily token budget, then exit")
+    parser.add_argument("--daily-tokens", type=int, default=0, help="Idle-mode token budget per day (default 300000)")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("setup", help="Configure BYOK keys (~/.nina/.env) and provider (~/.nina/config.yaml)")
     sub.add_parser("model", help="Discover and select a live chat model from your provider")
@@ -881,11 +901,13 @@ def main(argv: list[str] | None = None) -> int:
     svc_sub.add_parser("uninstall", help="Uninstall background daemon unit")
     svc_sub.add_parser("status", help="Show background daemon service status")
     sub.add_parser("channels", help="Show inbound verification and outbound delivery readiness per channel")
-    chat_p = sub.add_parser("chat", help="Launch interactive Nina CLI (TUI by default)")
-    chat_p.add_argument("--repl", action="store_true", help="Inline REPL (default; kept for compatibility)")
-    chat_p.add_argument("--tui", action="store_true", help="Full-screen TUI (no native terminal scrollback)")
     theme_p = sub.add_parser("theme", help="Inspect or switch terminal palette theme (night, day, warm)")
     theme_p.add_argument("theme_name", nargs="?", default="", help="night, day, or warm")
+    # Accept the old spelling after global flags without advertising it.
+    sub.metavar = "COMMAND"
+    chat_p = sub.add_parser("chat")
+    chat_p.add_argument("--repl", action="store_true", default=argparse.SUPPRESS)
+    chat_p.add_argument("--tui", action="store_true", default=argparse.SUPPRESS)
 
     args = parser.parse_args(argv)
     if args.version:
@@ -897,29 +919,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["NINA_APPROVAL_MODE"] = str(args.approve)
 
     try:
-        if args.command == "chat" and not args.legacy:
-            if args.tui:
-                cfg = load_config()
-                vault = NinaVault()
-                kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
-                from .legacy.tui import NinaTui  # noqa: PLC0415
-                return NinaTui(kernel, vault, session_id=args.session).run()
+        if args.command in (None, "chat") and not (args.legacy or args.tui):
             return run_core(_core_argv(args))
-        if args.command is None and not args.legacy:
-            if args.tui and sys.stdin.isatty() and sys.stdout.isatty():
-                try:
-                    import prompt_toolkit  # noqa: F401
-                    from .legacy.tui import NinaTui  # noqa: PLC0415
-
-                    cfg = load_config()
-                    vault = NinaVault()
-                    kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
-                    return NinaTui(kernel, vault, session_id=args.session).run()
-                except (ImportError, EOFError, OSError):
-                    pass
-            if not args.tui:
-                return run_core(_core_argv(args))
-            return run_repl(session_id=args.session)
 
         if args.command == "theme":
             return cmd_theme(getattr(args, "theme_name", "") or "")
@@ -1063,16 +1064,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{GREEN}Verified [{out['ticket']['id']}]:{RESET} {out['ticket']['title']}")
             print(out.get("content", ""))
             return 0
-
-        if args.command == "chat":
-            cfg = load_config()
-            vault = NinaVault()
-            kernel = NinaKernel(cfg, vault=vault, session_id=args.session)
-            if not args.tui:
-                return run_repl(session_id=args.session)
-            from .legacy.tui import NinaTui  # noqa: PLC0415
-            tui = NinaTui(kernel, vault, session_id=args.session)
-            return tui.run()
 
         if args.prompt:
             cfg = load_config()

@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 CATALOG_VERSION = 1
 MIN_RUNS = 1
 TASK_CLASSES = ("chat", "explain", "edit", "fix", "plan")
@@ -161,16 +161,19 @@ def choose_model(*, prompt: str = "", home: Path | None = None, requested: str |
     return best_for(cat, cls) or cat.get("default") or DEFAULT_MODEL
 
 
-def record(home: Path | None, model: str, task_class: str, ok: bool, tokens: int = 0, secs: float = 0.0) -> dict[str, Any]:
-    """Add one measured outcome and persist it. Used by the CLI and by bench calibration."""
+def record(home: Path | None, model: str, task_class: str, ok: bool, tokens: int = 0, secs: float = 0.0,
+           judged: bool = True) -> dict[str, Any]:
+    """Add one measured outcome and persist it. Used by the CLI and by bench calibration.
+    judged=False (an answer nobody verified) records cost only: it must not move pass rates or tiers."""
     if task_class not in TASK_CLASSES:
         task_class = "chat"
     cat = load_catalog(home)
     info = cat["models"].setdefault(model, {"id": model, "tools": None, "stats": {}})
     stats = info.setdefault("stats", {})
     st = stats.setdefault(task_class, {"runs": 0, "ok": 0, "tok_sum": 0, "tok_n": 0, "sec_sum": 0.0, "sec_n": 0})
-    st["runs"] = int(st.get("runs") or 0) + 1
-    st["ok"] = int(st.get("ok") or 0) + (1 if ok else 0)
+    if judged:
+        st["runs"] = int(st.get("runs") or 0) + 1
+        st["ok"] = int(st.get("ok") or 0) + (1 if ok else 0)
     if tokens:
         st["tok_sum"] = int(st.get("tok_sum") or 0) + int(tokens)
         st["tok_n"] = int(st.get("tok_n") or 0) + 1

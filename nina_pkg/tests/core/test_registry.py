@@ -22,7 +22,7 @@ def reg_with_core() -> Registry:
         r.register(mk(n, f"core {n}"))
     r.register(mk("tool_search", "Find more tools."))
     r.register(mk("vault_query", "Search the long-term memory vault for facts.", ("memory",)))
-    r.register(mk("web_fetch", "Fetch a web page as markdown.", ("web", "network")))
+    r.register(mk("page_fetch", "Fetch a web page as markdown.", ("web", "network")))
     return r
 
 
@@ -31,8 +31,8 @@ def names(decls):
 
 
 class TestRegistry(unittest.TestCase):
-    def test_core_is_exactly_seven(self) -> None:
-        self.assertEqual(len(CORE), 7)
+    def test_core_is_exactly_nine(self) -> None:
+        self.assertEqual(len(CORE), 9)
 
     def test_declarations_default_is_core_plus_search(self) -> None:
         r = reg_with_core()
@@ -42,11 +42,11 @@ class TestRegistry(unittest.TestCase):
     def test_search_finds_by_description_and_tag(self) -> None:
         r = reg_with_core()
         self.assertEqual([t.name for t in r.search("memory")], ["vault_query"])
-        self.assertEqual([t.name for t in r.search("fetch page")], ["web_fetch"])
+        self.assertEqual([t.name for t in r.search("fetch page")], ["page_fetch"])
 
     def test_search_excludes_core_and_empty_lists_all_noncore(self) -> None:
         r = reg_with_core()
-        self.assertEqual({t.name for t in r.search("")}, {"vault_query", "web_fetch"})
+        self.assertEqual({t.name for t in r.search("")}, {"vault_query", "page_fetch"})
         self.assertEqual(r.search("core fs_read"), [])
 
     def test_loaded_tool_appears_in_declarations(self) -> None:

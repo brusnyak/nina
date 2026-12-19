@@ -31,3 +31,17 @@ class Session:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text("".join(json.dumps(m, ensure_ascii=False) + "\n" for m in msgs), encoding="utf-8")
         tmp.replace(self.path)
+
+    def repair_interrupted(self) -> int:
+        """After Ctrl+C or a crash mid-batch: give every dangling tool call a stub result so the history stays valid for the API.
+        Returns how many stubs were added; calling it again adds none."""
+        msgs = self.messages()
+        answered = {m.get("tool_call_id") for m in msgs if m.get("role") == "tool"}
+        added = 0
+        for m in msgs:
+            for c in (m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
+                if c.get("id") not in answered:
+                    self.append({"role": "tool", "tool_call_id": c["id"], "content": '{"ok": false, "error": "interrupted by the user"}'})
+                    answered.add(c.get("id"))
+                    added += 1
+        return added

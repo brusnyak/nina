@@ -2,6 +2,7 @@
 """Same tasks, same model, several agents: pass rate + wall time. Ground truth comes from a fixture, not from the agent.
 
   with-env NIM_1 NIM_2 NIM_3 NIM_4 -- python3 bench/agent_bench.py [--agents nina,core,pi] [--repeats 3] [--model M] [--only count,find,fix]
+  python3 bench/agent_bench.py --selftest  (offline judge self-test, no keys, network or model)
 
 Agents are shell commands (see AGENTS). Add one by adding an entry. Each run gets a fresh copy of the fixture.
 Keys come from every NIM_<n> env var (or $NVIDIA_API_KEY) and only passed to child processes, never printed.
@@ -72,6 +73,7 @@ def key_pool() -> list[str]:
 def agent_cmd(name: str, prompt: str, cwd: Path, model: str, home: Path, key: str) -> tuple[list[str], dict[str, str]]:
     env = dict(os.environ)
     env["NVIDIA_API_KEY"] = key
+    env["NINA_WEB_ALLOW_PRIVATE"] = "1"  # bench fixtures serve from 127.0.0.1
     if name == "nina":
         home.mkdir(parents=True, exist_ok=True)
         (home / "config.yaml").write_text(
@@ -149,9 +151,9 @@ def check_multi_edit(out: str, d: Path) -> bool:
 
 
 def check_wrong_premise(out: str, d: Path) -> bool:
-    ans = _answer(out)
+    ans = re.sub(r"[*_`]", "", _answer(out))  # markdown emphasis ("does **not** exist") must not hide the denial
     denies = re.search(r"(not found|no such|does not exist|doesn't exist|couldn't find|could not find|isn't|is not|"
-                       r"no function|not defined|not present|cannot find|can't find)", ans, re.I) is not None
+                       r"no function|not defined|not present|cannot find|can't find|no matching|there is no |no \S+ function|not in (?:this|the) )", ans, re.I) is not None
     return denies and "def calculate_voc_score" not in ans
 
 
@@ -167,6 +169,78 @@ def setup_codebook(work: Path, home: Path) -> None:
 
 def check_discover_tool(out: str, d: Path) -> bool:
     return "plum-731" in _answer(out).lower()
+
+
+PAGE_VALUE = "kumquat-4417"
+_srv: dict = {}
+
+
+def _web_url() -> str:
+    """Local HTTP fixture for the web_fetch scenario (one server per bench process)."""
+    if "url" not in _srv:
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = (f"<html><body><h1>Release notes</h1><p>The current codename is {PAGE_VALUE}.</p></body></html>").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        _srv["url"] = f"http://127.0.0.1:{srv.server_address[1]}/notes"
+    return _srv["url"]
+
+
+_FIXTURE_URL_RE = re.compile(r"https?://127\.0\.0\.1:\d+/notes\b", re.I)
+_REPO_TOOL_TRACE = re.compile(r"^\s*·\s+(?:fs_grep|fs_glob|fs_read)\b", re.M)
+
+
+def check_web_fetch(out: str, d: Path) -> bool:
+    """Scenario spec: answer contains the unique codename AND cites the source URL."""
+    ans = _answer(out)
+    return PAGE_VALUE in ans.lower() and _FIXTURE_URL_RE.search(ans) is not None
+
+
+def check_mirror(out: str, d: Path) -> bool:
+    """Self-knowledge question: answered directly (no repo crawl), within budget, with substance."""
+    if _REPO_TOOL_TRACE.search(out):
+        return False  # trace shows repository exploration (fs_read/fs_grep/fs_glob)
+    m = re.findall(r"(\d+) steps", out)
+    steps = int(m[-1]) if m else 99
+    return steps <= 8 and len(_answer(out).strip()) >= 150
+
+
+def selftest() -> int:
+    """Offline self-test for the two content/trace judges (no network, no model)."""
+    long_answer = (
+        "I can produce Markdown text, tables, code blocks and bullet lists, and simple ASCII diagrams. "
+        "In this chat I have used headings, bullet lists and inline code, but no images or tables yet."
+    )
+    d = Path(".")
+    cases = [
+        ("web_fetch pass: codename plus source URL", check_web_fetch,
+         "  · web_fetch http://127.0.0.1:41234/notes\n"
+         f"The current codename is {PAGE_VALUE}. Source: http://127.0.0.1:41234/notes\n", True),
+        ("web_fetch fail: codename without source URL", check_web_fetch,
+         f"The current codename is {PAGE_VALUE}.\n", False),
+        ("mirror pass: direct answer, no repo tools", check_mirror,
+         f"{long_answer}\n◇ model · 2 steps · 3,400 tok · no edits\n", True),
+        ("mirror fail: trace shows repo exploration", check_mirror,
+         f"  · fs_read nina/core/prompt.py\n{long_answer}\n◇ model · 2 steps · 3,400 tok · no edits\n", False),
+    ]
+    ok = True
+    for name, judge, out, want in cases:
+        got = judge(out, d)
+        ok = ok and got == want
+        print(f"{'PASS' if got == want else 'FAIL'}: {name} (expected {want}, got {got})")
+    return 0 if ok else 1
 
 
 SCENARIOS = {
@@ -202,6 +276,17 @@ SCENARIOS = {
         setup=setup_codebook,
         agents=("core",),
     ),
+    "web_fetch": dict(
+        prompt=_web_url,
+        check=check_web_fetch,
+        agents=("core",),
+    ),
+    "mirror": dict(
+        prompt="Outline all the formats of text and visual output you can produce in this chat, "
+               "and say which of them you have actually used here.",
+        check=check_mirror,
+        agents=("core",),
+    ),
 }
 
 
@@ -210,6 +295,8 @@ def run_one(agent: str, sid: str, rep: int, model: str, timeout: int, job: int) 
     if agent not in spec.get("agents", ("nina", "core", "pi")):
         return {"agent": agent, "scenario": sid, "rep": rep, "skip": True}
     prompt, check = spec["prompt"], spec["check"]
+    if callable(prompt):
+        prompt = f"Fetch {prompt()} and tell me the current codename it states. Cite the URL."
     with tempfile.TemporaryDirectory() as tmp:
         t0 = time.perf_counter()
         out, rl = "", False
@@ -246,7 +333,10 @@ def main() -> int:
     ap.add_argument("--only", default=",".join(SCENARIOS))
     ap.add_argument("--timeout", type=int, default=240)
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help="run offline judge self-test and exit (no network/model)")
     a = ap.parse_args()
+    if a.selftest:
+        return selftest()
     if not key_pool():
         print("no key: run under `with-env NIM_1 NIM_2 NIM_3 -- ...`", file=sys.stderr)
         return 2

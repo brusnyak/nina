@@ -34,7 +34,7 @@ Don't use for: rotating keys, revoking provider access, or sandboxing Nina (use 
 Run from any directory; the skill reads `~/.nina/` and resolves the `nina` executable via `shutil.which`.
 
 ```
-nina chat -p "Use the security_audit skill to audit my Nina install."
+nina -p "Use the security_audit skill to audit my Nina install."
 ```
 
 Or invoke the checks directly:

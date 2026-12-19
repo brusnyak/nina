@@ -449,6 +449,7 @@ def core_runtime_settings(home: Path) -> dict[str, Any]:
     return {
         "provider": provider,
         "model": clean_model,
+        "theme": str(data.get("theme", os.environ.get("NINA_THEME", "night"))),
         "base_url": base_url,
         "key_env": str(meta.get("env_key") or "OPENAI_API_KEY"),
         "alt_envs": tuple(str(k) for k in meta.get("alt_env_keys", ())),

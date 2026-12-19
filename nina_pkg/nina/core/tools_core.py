@@ -5,11 +5,14 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+from .keys import KEY_NAME, clean_env
 
 from ..guard import ALLOWED_COMMANDS, BLOCKED_GIT_SUBCOMMANDS, FORBIDDEN_ARG_TOKENS, _glob_to_regex, _iter_repo_files, resolve_safe_path
 
 from .registry import Registry
+from .web import web_tools
 from .types import Tool, ToolCtx
 
 MAX_READ_LINES = 300
@@ -81,12 +84,14 @@ def fs_grep(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
         rx = re.compile(q, re.I)
     except re.error:
         rx = re.compile(re.escape(q), re.I)
-    prefix = str(a.get("path_prefix") or "").lstrip("/")
+    prefix = _rel(ctx, str(a.get("path_prefix") or "")).lstrip("/")
     matches: list[dict[str, Any]] = []
     truncated = False
+    scanned = 0
     for rel in _iter_repo_files(ctx.workdir):
         if prefix and not rel.startswith(prefix):
             continue
+        scanned += 1
         try:
             text = (ctx.workdir.resolve() / rel).read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
@@ -99,7 +104,29 @@ def fs_grep(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
                 matches.append({"file": rel, "line": n, "text": line[:200]})
         if truncated:
             break
+    if prefix and not scanned:
+        return _err(f"path_prefix '{prefix}' matches no file in the working directory; use a path relative to it (see fs_glob)")
     return {"ok": True, "matches": matches, "truncated": truncated}
+
+
+_QUOTES = str.maketrans({"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'", "\u00a0": " "})
+
+
+def _fuzzy_lines(s: str) -> list[str]:
+    return [ln.rstrip().translate(_QUOTES) for ln in s.replace("\r\n", "\n").split("\n")]
+
+
+def _fuzzy_replace(text: str, old: str, new: str) -> str | None:
+    """Unique match of `old` ignoring trailing whitespace, CRLF and smart quotes; None when absent or ambiguous."""
+    want = _fuzzy_lines(old.strip("\n"))
+    lines = text.split("\n")
+    have = _fuzzy_lines(text)
+    n = len(want)
+    hits = [i for i in range(len(have) - n + 1) if have[i:i + n] == want]
+    if len(hits) != 1:
+        return None
+    i = hits[0]
+    return "\n".join(lines[:i] + new.strip("\n").split("\n") + lines[i + n:])
 
 
 def fs_patch(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
@@ -113,6 +140,14 @@ def fs_patch(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
         return _err("'old' must be a non-empty exact snippet")
     text = full.read_text(encoding="utf-8")
     n = text.count(old)
+    if n == 0 and '\\"' in old:  # models sometimes double-escape quotes inside JSON arguments
+        old, new = old.replace('\\"', '"'), new.replace('\\"', '"')
+        n = text.count(old)
+    if n == 0:
+        fixed = _fuzzy_replace(text, old, new)
+        if fixed is not None:
+            full.write_text(fixed, encoding="utf-8")
+            return {"ok": True, "path": a["path"], "note": "matched ignoring whitespace/quote differences"}
     if n != 1:
         return _err(f"'old' matched {n} times; it must match exactly once. Add surrounding lines to make it unique." if n else "'old' not found; re-read the file and copy the exact text.")
     full.write_text(text.replace(old, new, 1), encoding="utf-8")
@@ -124,13 +159,19 @@ def fs_write(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
     if isinstance(full, dict):
         return full
     full.parent.mkdir(parents=True, exist_ok=True)
-    full.write_text(str(a.get("content", "")), encoding="utf-8")
+    content = str(a.get("content", ""))
+    if full.is_file():
+        old_size = full.stat().st_size
+        if old_size >= 400 and len(content.encode()) < old_size * 0.5:
+            return _err(f"refused: {a.get('path')} is {old_size} bytes and this write would shrink it to {len(content.encode())}. "
+                        "To change part of an existing file use fs_patch (or fs_read first and write the WHOLE file).")
+    full.write_text(content, encoding="utf-8")
     return {"ok": True, "path": a["path"], "bytes": len(str(a.get("content", "")).encode())}
 
 
 def _run(argv: list[str], cwd: Path, timeout: int) -> dict[str, Any]:
     try:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=clean_env())
     except subprocess.TimeoutExpired:
         return _err(f"timed out after {timeout}s")
     except FileNotFoundError:
@@ -141,23 +182,31 @@ def _run(argv: list[str], cwd: Path, timeout: int) -> dict[str, Any]:
     return {"ok": p.returncode == 0, "returncode": p.returncode, "output": out}
 
 
-def run_command(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
+def command_refusal(cmd: str) -> tuple[list[str] | None, str | None]:
+    """The one command policy: (argv, None) when `cmd` may run, (None, reason) when not. Shared by run_command and the idle verifier."""
     try:
-        argv = shlex.split(str(a.get("cmd", "")))
+        argv = shlex.split(str(cmd))
     except ValueError as e:
-        return _err(f"cannot parse command: {e}")
+        return None, f"cannot parse command: {e}"
     if not argv:
-        return _err("cmd is required")
-    if any(c in str(a.get("cmd")) for c in "|;&><`$"):
-        return _err("shell operators are not supported; run one command at a time")
+        return None, "cmd is required"
+    if any(c in str(cmd) for c in "|;&><`$"):
+        return None, "shell operators are not supported; run one command at a time"
     if argv[0] in ("cd", "pushd", "popd"):
-        return _err("no cd needed: commands already run in the working directory; pass a relative path instead")
+        return None, "no cd needed: commands already run in the working directory; pass a relative path instead"
     if argv[0] not in ALLOWED_COMMANDS:
-        return _err(f"command '{argv[0]}' is not allowed. Allowed: {', '.join(sorted(ALLOWED_COMMANDS))}")
+        return None, f"command '{argv[0]}' is not allowed. Allowed: {', '.join(sorted(ALLOWED_COMMANDS))}"
     if any(t in FORBIDDEN_ARG_TOKENS for t in argv[1:]):
-        return _err("inline code flags (-c) are not allowed; write a file and run it")
+        return None, "inline code flags (-c) are not allowed; write a file and run it"
     if argv[0] == "git" and len(argv) > 1 and argv[1] in BLOCKED_GIT_SUBCOMMANDS:
-        return _err(f"git {argv[1]} is not allowed")
+        return None, f"git {argv[1]} is not allowed"
+    return argv, None
+
+
+def run_command(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
+    argv, why = command_refusal(str(a.get("cmd", "")))
+    if argv is None:
+        return _err(why or "refused")
     return _run(argv, ctx.workdir, int(a.get("timeout") or 60))
 
 
@@ -191,7 +240,20 @@ def core_tools() -> list[Tool]:
              _obj({"cmd": S, "timeout": I}, ["cmd"]), run_command, "exec"),
         Tool("run_checks", "Run the project's check command (.nina/checks, default: python3 -m pytest -q). Call after editing.",
              _obj({}, []), run_checks, "exec"),
+        *web_tools(),
     ]
+
+
+def self_status_tool(info: Callable[[], dict[str, Any]]) -> Tool:
+    """Facts about this running Nina (model, tier, key slots by NAME, workdir, version). Never returns key values."""
+    def run(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
+        d = info()
+        names = [str(n) for n in d.get("key_names", []) if KEY_NAME.match(str(n))]
+        return {"ok": True, **{k: d[k] for k in ("model", "tier", "provider", "workdir", "version", "capabilities") if k in d},
+                "keys": len(names) if "keys" not in d else int(d["keys"] or 0), "key_names": names}
+
+    return Tool("self_status", "Facts about yourself: current model, tier, number of API keys and their names, working directory, version. Call this for any question about you or your setup instead of searching files.",
+                _obj({}, []), run, "read")
 
 
 def tool_search_tool(registry: Registry) -> Tool:
@@ -201,5 +263,5 @@ def tool_search_tool(registry: Registry) -> Tool:
         return {"ok": True, "tools": [{"name": t.name, "description": t.description, "parameters": t.schema} for t in found],
                 "note": "These tools are now callable."}
 
-    return Tool("tool_search", "Find additional tools by keyword (memory, web, github, release codes, external services). Call this FIRST when you need data or a capability that is not in the visible tools; returned tools become callable on the next step.",
+    return Tool("tool_search", "Find additional tools by keyword (memory, github, release codes, accounts, external services). Call this FIRST when you need data or a capability that is not in the visible tools; returned tools become callable on the next step.",
                 _obj({"query": S}, []), run, "read")
