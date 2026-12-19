@@ -110,6 +110,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--session", default="main")
     ap.add_argument("--max-steps", type=int, default=40)
     ap.add_argument("--json", action="store_true", help="JSONL events on stdout (machine interface)")
+    ap.add_argument("--proposals", action="store_true")
+    ap.add_argument("--approve", type=int)
+    ap.add_argument("--reject", type=int)
+    ap.add_argument("--reason", default="")
+    ap.add_argument("--yes-outbound", action="store_true")
     ap.add_argument("--goals", action="store_true", help="list durable goals")
     ap.add_argument("--goal-add", metavar="TITLE", help="add a durable goal (needs --acceptance and --provenance)")
     ap.add_argument("--acceptance", default="", help="how a goal is proven done; 'cmd: <command>' is verified by the supervisor")
@@ -190,10 +195,25 @@ def main(argv: list[str] | None = None) -> int:
                 pass  # a stats write must never break the answer
         return 0 if t.stop == "final" else 1
 
-    if a.goals or a.goal_add or a.idle_once:
+    if a.goals or a.goal_add or a.idle_once or a.proposals or a.approve is not None or a.reject is not None:
         from .goals import GoalStore
         from .idle import make_verifier, run_once
         store = GoalStore(home / "goals.db")
+        if a.proposals:
+            for proposal in store.proposals():
+                print(f"{proposal['id']}  {proposal['title']}  {proposal['acceptance']}  {proposal['provenance']}  needs_owner={proposal['needs_owner']}")
+            return 0
+        if a.approve is not None or a.reject is not None:
+            try:
+                if a.approve is not None:
+                    store.approve(a.approve, yes_outbound=a.yes_outbound)
+                else:
+                    store.reject(a.reject, a.reason)
+            except ValueError as exc:
+                print(f"error: {exc}")
+                return 2
+            print("proposal decided")
+            return 0
         if a.goal_add:
             try:
                 gid = store.add(title=a.goal_add, acceptance=a.acceptance, provenance=a.provenance)
@@ -221,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
                          before_tool=hook, token_budget=60_000, profile=profile_for(model, home, override=st.tier))
             return t.text, t.tokens
 
+        from .intake import run_intake
+        run_intake(store, workdir)
         rep = run_once(store, time.time(), a.daily_tokens, time.strftime("%Y-%m-%d"), goal_turn, make_verifier(workdir))
         print(("idle: " + str(rep.get("why"))) if not rep.get("ran") else f"ran goal {rep.get('goal_id')}: {rep}")
         return 0
