@@ -378,10 +378,42 @@ def run_command(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
         return _err(f"timed out after {a.get('timeout') or 60}s")
 
 
+PROJECT_MARKERS = ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini", "package.json", "Cargo.toml", "go.mod", ".nina/checks")
+
+
+def project_root(workdir: Path, file_path: str) -> str:
+    """Relative path of the nearest project directory (one with a build/test marker) above a file, stopping at the working directory.
+    '.' when the file is not inside a nested project, so a plain workdir behaves exactly as before."""
+    root = workdir.resolve()
+    try:
+        p = Path(file_path)
+        d = (p if p.is_absolute() else root / p).resolve().parent
+        d.relative_to(root)
+    except (OSError, ValueError):
+        return "."
+    while True:
+        if any((d / m).exists() for m in PROJECT_MARKERS):
+            return str(d.relative_to(root)) or "."
+        if d == root:
+            return "."
+        d = d.parent
+
+
 def run_checks(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
-    f = ctx.workdir / ".nina" / "checks"
+    """Run the project's check command in the project directory. `path` selects a nested project (a repo cloned inside the
+    working directory): without it pytest would collect the parent folder's unrelated tests."""
+    rel = str(a.get("path") or ".").strip() or "."
+    base = ctx.workdir
+    if rel != ".":
+        target = _safe(ctx, rel)
+        if isinstance(target, dict):
+            return target
+        if not target.is_dir():
+            return _err("path must be a project directory inside the working directory")
+        base = target
+    f = base / ".nina" / "checks"
     cmd = f.read_text(encoding="utf-8").strip().splitlines()[0] if f.is_file() and f.read_text().strip() else "python3 -m pytest -q"
-    return run_command(ctx, {"cmd": cmd, "timeout": 180})
+    return run_command(ctx, {"cmd": f"cd {shlex.quote(rel)} && {cmd}" if rel != "." else cmd, "timeout": 180})
 
 
 def _obj(props: dict[str, Any], req: list[str]) -> dict[str, Any]:
@@ -406,8 +438,8 @@ def core_tools() -> list[Tool]:
              _obj({"path": S, "content": S}, ["path", "content"]), fs_write, "write"),
         Tool("run_command", "Run an allowed command, read-only pipeline, or workspace cd && command without a shell. python3 -c is supported.",
              _obj({"cmd": S, "timeout": I}, ["cmd"]), run_command, "exec"),
-        Tool("run_checks", "Run the project's check command (.nina/checks, default: python3 -m pytest -q). Call after editing.",
-             _obj({}, []), run_checks, "exec"),
+        Tool("run_checks", "Run the project's check command (.nina/checks, default: python3 -m pytest -q). Call after editing. path: project directory when the code lives in a subfolder or nested repo.",
+             _obj({"path": S}, []), run_checks, "exec"),
         *web_tools(),
     ]
 

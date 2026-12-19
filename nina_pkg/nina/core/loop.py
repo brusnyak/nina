@@ -148,6 +148,14 @@ def _execute(call: ToolCall, registry: Registry, ctx: ToolCtx, before_tool: Befo
         return {"ok": False, "error": f"{type(err).__name__}: {err}"}
 
 
+def _check_args(ctx: ToolCtx, edited: Any) -> dict[str, str]:
+    """Run the checks in the project that holds the last edited file (nested repos), else in the working directory."""
+    from .tools_core import project_root
+    paths = [str(p) for p in (edited or [])]
+    root = project_root(ctx.workdir, paths[-1]) if paths else "."
+    return {"path": root} if root != "." else {}
+
+
 LOGGED_EVENTS = frozenset({"final_verification", "auto_check", "repair_round", "turn_end"})
 
 
@@ -199,7 +207,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     def wrap_up(why: str, stop: str, step: int) -> Turn:
         nonlocal tokens, verified, dirty
         if dirty and registry.get("run_checks") is not None:
-            check = ToolCall("final-verification", "run_checks", {})
+            check = ToolCall("final-verification", "run_checks", _check_args(ctx, edited))
             result = _execute(check, registry, ctx, before_tool)
             verified = None if untrusted_tests else bool(result.get("ok", True))
             dirty = not bool(result.get("ok", True))
@@ -310,7 +318,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
                 continue
             if dirty and edited and repairs < 2 and registry.get("run_checks") is not None:
                 # Edits exist and the checks have not passed: run them ourselves, and send failures back to the model.
-                result = _execute(ToolCall(f"auto-check-{repairs}", "run_checks", {}), registry, ctx, before_tool)
+                result = _execute(ToolCall(f"auto-check-{repairs}", "run_checks", _check_args(ctx, edited)), registry, ctx, before_tool)
                 emit("auto_check", ok=bool(result.get("ok", True)), detail=result.get("error") or result.get("output") or "")
                 if result.get("ok", True):
                     dirty = False
