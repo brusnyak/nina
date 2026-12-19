@@ -23,6 +23,7 @@ from .registry import Registry
 from .render import format_trace, make_sink
 from .safety import default_before_tool
 from .session import Session
+from .api import api_tool
 from .escalate import escalate_tool
 from .tools_core import core_tools, self_status_tool, tool_search_tool
 from .keys import KEY_NAME, load_key_file
@@ -82,6 +83,7 @@ def build(workdir: Path, home: Path, as_json: bool):
         reg.register(t)
     reg.register(tool_search_tool(reg))
     reg.register(escalate_tool())
+    reg.register(api_tool())
     reg.register(self_status_tool(lambda: dict(SELF_INFO)))
     reg.load_plugins([home / "tools", workdir / ".nina" / "tools"])
     ctx = ToolCtx(workdir=workdir, loaded=set(), emit=make_sink(as_json))
