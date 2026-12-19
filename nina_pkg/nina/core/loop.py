@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from .context import compact
 from .profile import Profile, planner_decision
+from .keys import redact
 from .llm import LLMError, ToolCall
 from .registry import Registry
 from .session import Session
@@ -270,7 +271,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
                 reply = llm.chat([sys_msg] + compact(msgs, prof.compact_budget), registry.declarations(ctx.loaded),
                                  on_text=lambda t: emit("text_delta", text=t))  # provider rejected tool_choice
         except LLMError as err:
-            emit("turn_end", stop="error")
+            emit("turn_end", stop="error", error=redact(str(err))[:300])
             return Turn(f"Model call failed: {err}", step, tokens, "error", verified, edited, "edited existing test without request" if untrusted_tests else "")
         tokens += max(1, int((reply.usage or {}).get("total_tokens") or (len(json.dumps(reply.raw, default=str)) + 3) // 4))
         if reply.reasoning:
