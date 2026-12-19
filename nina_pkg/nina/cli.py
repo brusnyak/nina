@@ -105,6 +105,7 @@ def _render_turn(
         print(f"{theme.ansi_warn}  [eval {eval_score:.2f}] {', '.join(eval_flags)}{theme.ansi_reset}")
 
     if not skip_content:
+        print(f"{theme.ansi_accent}nina  {theme.ansi_reset}")
         try:
             from rich.console import Console
             from rich.markdown import Markdown

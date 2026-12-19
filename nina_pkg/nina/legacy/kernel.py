@@ -79,6 +79,7 @@ def _synthesize_from_tools(tool_trace: list[dict[str, Any]]) -> str:
         name = t.get("name", "?")
         ok = t.get("ok", False)
         mode = t.get("mode", "")
+        target = str(t.get("target") or "").strip()
         if mode == "parallel_read" or name in {
             "fs_read",
             "fs_glob",
@@ -94,7 +95,8 @@ def _synthesize_from_tools(tool_trace: list[dict[str, Any]]) -> str:
         else:
             write_count += 1
         status = "ok" if ok else "FAILED"
-        lines.append(f"- {name} ({status})")
+        label = f"{name} {target}".strip() if target else name
+        lines.append(f"- {label} ({status})")
     summary = [
         f"Done - {read_count} read(s), {write_count} write(s).",
         "",

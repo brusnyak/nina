@@ -1,0 +1,2 @@
+[secrets]
+NIM_7= { provider = "keychain", value = "NIM_7" }
