@@ -109,3 +109,51 @@ focused loop/idle/discipline suite passed. The full gate encountered unrelated r
 and macOS sandbox subprocess failures; final gate output is reported in the handoff. No external
 provider benchmark or independent harness review was run. Ticket/vault writes are outside this
 assignment's allowed file scope; this section is the owning in-repo record for the lead to link.
+
+## M2: configured stdio MCP tools (19 December 2026)
+
+Problem/user: Nina needs external app tools through the core's existing tool hook.
+Evidence: the registry supported Python plugins but had no MCP discovery/transport.
+Scope: stdlib stdio JSON-RPC client, config reader, lazy registry discovery and one
+startup registration line. No dependencies, installs or remote transports.
+
+Configure an explicit server list in ~/.nina/config.yaml:
+
+```yaml
+mcp_servers:
+  - name: local_app
+    command: /absolute/path/to/server
+    args: []
+    env_names: [APP_TOKEN]
+    enabled: true
+    allow_tools: [lookup]
+```
+
+Only listed, enabled commands run. Environment entries are names, never values;
+the child receives only PATH, HOME and explicitly named variables. Omit allow_tools
+to expose all advertised tools; an empty list exposes none. Server startup waits
+until registry search or an MCP tool lookup needs discovery. Names are
+mcp__<server>__<tool>, with the advertised input schema; risk defaults to exec,
+and becomes read only for boolean readOnlyHint=true. Normal before_tool policy
+can deny execution. MCP risk labels are metadata, not an additional approval UI.
+
+The client initializes with 2025-06-18 and accepts 2025-03-26 or 2024-11-05
+negotiation, acknowledges initialization, paginates tools/list, and calls only
+listed/allowed tools. Requests serialize per server, with bounded writes/reads,
+10-second deadlines, 4 MiB wire limit and 32k-character returned-output limit.
+Output truncation is explicit; exceeding the wire limit closes the connection.
+Configured environment values and known Nina secrets are redacted from call
+results. Stderr is drained and logged as byte counts only; peer error text is
+withheld. Transport failures close/reap the process; atexit closes active servers.
+Discovery failures are recorded in Registry.errors.
+
+Acceptance: fake subprocess tests cover initialization/fallback, list/call, RPC
+errors, crash, timeout, malformed JSON, huge results, unknown tools/servers,
+allowlists, disabled servers, environment filtering, redaction, process cleanup,
+risk labels and hook denial. The required full gate returned 6 failed, 370 passed:
+restricted ~/.nina writes and sandbox subprocess exit 71 prevented a green gate.
+An installed Chrome DevTools MCP server negotiated 2025-06-18 and listed 25 tools;
+list_pages returned a structured Target closed error, so successful browser
+operation remains unverified. No packages installed. Ticket T-20261215-02:
+this section is the in-scope change record; external ticket/vault writes are
+excluded by this task's file restriction.

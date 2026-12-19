@@ -485,3 +485,12 @@ def get_api_key_for_provider(provider: str) -> str | None:
             if valid:
                 return valid
     return None
+
+
+def read_mcp_servers(home: Path) -> list[dict[str, Any]]:
+    """Read only explicitly configured MCP servers; never discover or install commands."""
+    from .core.mcp import validate_servers
+
+    path = Path(home) / "config.yaml"
+    data = _parse_simple_yaml(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return validate_servers(data.get("mcp_servers", []))

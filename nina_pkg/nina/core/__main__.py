@@ -76,6 +76,7 @@ SELF_INFO: dict = {}  # filled per turn; read by the self_status tool (key NAMES
 
 def build(workdir: Path, home: Path, as_json: bool):
     reg = Registry()
+    reg.load_mcp(home)
     for t in core_tools():
         reg.register(t)
     reg.register(tool_search_tool(reg))
