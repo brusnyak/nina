@@ -89,6 +89,13 @@ class TestCoreTools(Base):
         self.assertTrue(self.run_tool("run_command", cmd="ls | cat")["ok"])
         self.assertFalse(self.run_tool("run_command", cmd="curl http://example.invalid")["ok"])
 
+    def test_run_command_pipe_refusal_says_what_to_do(self) -> None:
+        r = self.run_tool("run_command", cmd="python3 --version | head")
+        self.assertFalse(r["ok"])
+        self.assertIn("python3", r["error"])
+        self.assertIn("without the pipe", r["error"])
+        self.assertIn("run_checks", r["error"])
+
     def test_run_command_cd_gets_a_corrective_hint(self) -> None:
         r = self.run_tool("run_command", cmd="cd /tmp")
         self.assertFalse(r["ok"])

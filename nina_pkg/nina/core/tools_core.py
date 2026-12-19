@@ -337,7 +337,8 @@ def run_command(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
             if argv is None:
                 return _err(why or "refused")
             if len(stages) > 1 and stage[0] not in READ_COMMANDS:
-                return _err("pipelines only support read-only commands")
+                return _err(f"pipelines only support read-only commands; '{stage[0]}' is not one. Run it without the pipe "
+                            "(output is capped for you; drop '| head' and '2>&1') or use run_checks for the test suite")
             # Validate relative paths against the original workspace, even after cd.
             if stage[0] in READ_COMMANDS:
                 for path in _read_paths(stage):
