@@ -24,7 +24,7 @@ from .render import format_trace, make_sink
 from .safety import default_before_tool
 from .session import Session
 from .api import api_tool
-from .escalate import escalate_tool
+from .escalate import RESCUE_STOPS, escalate_tool, rescue
 from .tools_core import core_tools, self_status_tool, tool_search_tool
 from .keys import KEY_NAME, load_key_file
 from .mdrender import render_md
@@ -180,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
                 steer_in[0].set_active(False)
                 for late in steer_in[0].drain():  # typed after her last model call: never drop silently
                     print(f"\033[2m  · not delivered (turn had ended): {late!r}. Send it again.\033[0m", file=sys.stderr)
+        if t.stop in RESCUE_STOPS:
+            t = rescue(t, prompt, ctx, lambda text: run_turn(text, llm=llm, registry=reg, session=session, ctx=ctx, system=system,
+                                                            max_steps=a.max_steps, before_tool=hook, profile=prof, token_budget=80_000))
         secs = time.perf_counter() - t0
         if not a.json:
             if sys.stdout.isatty():

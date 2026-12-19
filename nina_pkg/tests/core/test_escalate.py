@@ -88,3 +88,49 @@ class TestEscalate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRescue(unittest.TestCase):
+    def setUp(self) -> None:
+        from nina.core.loop import Turn
+        self.Turn = Turn
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {"NINA_HOME": self.tmp.name})
+        self.env.start()
+        self.events = []
+        self.ctx = ToolCtx(workdir=Path(self.tmp.name), loaded=set(), emit=self.events.append)
+
+    def tearDown(self) -> None:
+        self.env.stop(); self.tmp.cleanup()
+
+    def helper(self, script="print('change line 3')"):
+        return mock.patch.object(E, "helper_command", lambda prompt, which=None: ("fake", [sys.executable, "-c", script]))
+
+    def test_stalled_turn_gets_one_helper_pass_and_follow_up(self) -> None:
+        seen = []
+        stalled = self.Turn("stuck", 5, 1000, "stalled", None, ["a.py"])
+        done = lambda text: seen.append(text) or self.Turn("fixed", 3, 500, "final", True, ["b.py"])
+        with self.helper():
+            t = E.rescue(stalled, "fix it", self.ctx, done)
+        self.assertEqual((t.stop, t.verified, t.tokens, t.steps, t.edited), ("final", True, 1500, 8, ["a.py", "b.py"]))
+        self.assertIn("change line 3", seen[0]); self.assertIn("fix it", seen[0])
+        self.assertTrue(any(e.kind == "escalated" and e.data["ok"] for e in self.events))
+
+    def test_final_turn_is_untouched_and_helper_not_called(self) -> None:
+        ok = self.Turn("done", 1, 10, "final", True)
+        with mock.patch.object(E, "helper_command", side_effect=AssertionError("must not run")):
+            self.assertIs(E.rescue(ok, "x", self.ctx, lambda t: None), ok)
+
+    def test_no_helper_returns_original(self) -> None:
+        st = self.Turn("stuck", 5, 1000, "budget", None)
+        with mock.patch.object(E, "helper_command", lambda prompt, which=None: None):
+            self.assertIs(E.rescue(st, "x", self.ctx, lambda t: self.fail("no follow-up without advice")), st)
+
+    def test_switch_off(self) -> None:
+        st = self.Turn("stuck", 5, 1000, "stalled", None)
+        with mock.patch.dict(os.environ, {"NINA_AUTO_ESCALATE": "0"}):
+            self.assertIs(E.rescue(st, "x", self.ctx, lambda t: self.fail("off")), st)
+
+    def test_error_stop_is_not_rescued(self) -> None:
+        st = self.Turn("Model call failed", 1, 0, "error", None)
+        self.assertIs(E.rescue(st, "x", self.ctx, lambda t: self.fail("error stops are provider faults")), st)

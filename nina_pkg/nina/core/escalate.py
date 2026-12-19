@@ -111,3 +111,27 @@ def escalate_tool() -> Tool:
                 "Say what you tried, what failed, and what you need. Capped per day; returns advice you apply yourself.",
                 {"type": "object", "properties": {"question": {"type": "string"}, "context": {"type": "string"}}, "required": ["question"]},
                 escalate, "exec")
+
+
+RESCUE_STOPS = frozenset({"stalled", "budget", "max_steps"})
+
+
+def rescue(turn: Any, prompt: str, ctx: ToolCtx, run_again: Any) -> Any:
+    """After a stalled/budget/max_steps stop, ask the helper once and run one more turn on its advice.
+
+    `run_again(text)` runs a follow-up turn and returns a Turn. Returns the original turn when no rescue applies or the
+    helper is unavailable; otherwise the follow-up turn with tokens/steps summed. Off with NINA_AUTO_ESCALATE=0."""
+    import dataclasses
+
+    from .types import Event
+    if getattr(turn, "stop", None) not in RESCUE_STOPS or os.environ.get("NINA_AUTO_ESCALATE", "1") == "0":
+        return turn
+    advice = escalate(ctx, {"question": f"Task: {prompt[:1500]}\nI stopped ({turn.stop}). My own status report:\n{str(turn.text)[:2000]}\n"
+                                        "What is the most likely cause and what exactly should I do next?"})
+    ctx.emit(Event("escalated", {"ok": bool(advice.get("ok")), "helper": advice.get("helper"), "why": advice.get("error", "")[:200]}))
+    if not advice.get("ok"):
+        return turn
+    follow = run_again("[advice from a stronger helper agent; verify it before trusting it]\n" + advice["answer"] +
+                       "\n\nApply it with your own tools to finish the original task, run_checks if you edit, then report.\nOriginal task: " + prompt)
+    return dataclasses.replace(follow, tokens=turn.tokens + follow.tokens, steps=turn.steps + follow.steps,
+                               edited=list(dict.fromkeys([*getattr(turn, "edited", []), *getattr(follow, "edited", [])])))
