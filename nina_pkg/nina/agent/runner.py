@@ -338,13 +338,9 @@ def build(workdir: Path, home: Path, as_json: bool = False, extra_tools: list[An
 
 
 def resolve_model(requested: str | None, prompt: str, home: Path, config_model: str = "") -> str:
-    req = (requested or "").strip()
+    req = (requested or os.environ.get("NINA_MODEL") or config_model).strip()
     if req and req.lower() != "auto":
         return req
-    if not req and os.environ.get("NINA_MODEL"):
-        return os.environ["NINA_MODEL"]
-    if not req and config_model:
-        return config_model
     return models.choose_model(prompt=prompt, home=home, requested="auto")
 
 
@@ -625,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
         home=home, workdir=workdir, model=a.model, session=a.session, tier=os.environ.get("NINA_TIER") or None,
         system=system, trace=lambda: getattr(ctx.emit, "trace", []),
         info=lambda: SELF_INFO or {"key_names": sorted(k for k in os.environ if KEY_ENV.match(k)), "keys": sum(1 for k in os.environ if KEY_ENV.match(k))},
-        default_model=os.environ.get("NINA_MODEL") or settings["model"] or models.DEFAULT_MODEL,
+        default_model=os.environ.get("NINA_MODEL") or settings["model"],
         approval_mode=init_approval,
     )
     session_allowed_tools: set[str] = set()
@@ -663,19 +659,12 @@ def main(argv: list[str] | None = None) -> int:
                 return False, f"denied by operator at prompt ({name})"
         return True, ""
 
-    pinned: dict[str, str] = {}
     cur_task = [""]
     steer_in: list = []
 
     def one(prompt: str) -> int:
         cur_task[0] = prompt
-        explicit = (st.model or "").strip()
-        if explicit.lower() == "auto":
-            model = resolve_model("auto", prompt, home, config_model=settings.get("model", ""))
-            st.model = model
-        else:
-            model = explicit or pinned.get(st.session) or resolve_model(None, prompt, home, config_model=settings.get("model", ""))
-        pinned[st.session] = model
+        model = resolve_model(st.model, prompt, home, config_model=settings.get("model", ""))
         session = Session(home / "sessions" / f"{st.session}.jsonl")
         cancel_ev = threading.Event()
         try:
@@ -692,6 +681,7 @@ def main(argv: list[str] | None = None) -> int:
         except LLMError as e:
             print(f"error: {e}")
             return 2
+        st.last_selected[st.session] = model
         t0 = time.perf_counter()
         session.repair_interrupted()
         prof = profile_for(model, home, override=st.tier)
@@ -824,7 +814,7 @@ def main(argv: list[str] | None = None) -> int:
         sw.start()
         steer_in.append(sw)
         print(f"\n{theme.ansi_accent}❍ Nina{theme.ansi_reset} · {workdir.name or workdir} · {env_snap['ade_host']}")
-        print(f"{theme.ansi_muted}{settings['provider']} · {st.model or st.default_model} · session {st.session} · soul={soul_cfg.preset} · Tab complete · Shift+Enter newline · Ctrl+C cancel{theme.ansi_reset}")
+        print(f"{theme.ansi_muted}{settings['provider']} · {st.model_mode} · session {st.session} · soul={soul_cfg.preset} · Tab complete · Shift+Enter newline · Ctrl+C cancel / exit when empty{theme.ansi_reset}")
         print(f"{theme.ansi_border}{'─' * 40}{theme.ansi_reset}")
         prompt_label = f"\n{theme.ansi_accent}❯ {theme.ansi_reset}"
     while True:
@@ -833,8 +823,8 @@ def main(argv: list[str] | None = None) -> int:
         except EOFError:
             return 0
         except KeyboardInterrupt:
-            print("\n(Ctrl+C at the prompt. /exit or Ctrl+D to leave)")
-            continue
+            print()
+            return 0
         if line and (not repl_history or repl_history[-1] != line):
             repl_history.append(line)
             if len(repl_history) > 200:

@@ -219,6 +219,33 @@ class TestPersonaAndEnv(unittest.TestCase):
 
 
 class TestComposer(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX terminal handling")
+    def test_multiline_redraw_uses_carriage_returns_in_raw_mode(self) -> None:
+        import io
+        import termios
+        import tty
+
+        output = io.StringIO()
+        with (
+            patch.object(output, "isatty", return_value=True),
+            patch("sys.stdout", output),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdin.fileno", return_value=0),
+            patch.object(termios, "tcgetattr"),
+            patch.object(termios, "tcsetattr"),
+            patch.object(tty, "setraw"),
+            patch.object(composer.os, "get_terminal_size", return_value=os.terminal_size((80, 24))),
+            patch.object(composer.os, "read", side_effect=[b"a", b"\x1b", b"b", b"\r"]),
+            patch.object(composer, "_read_esc_seq", return_value="\x1b[13;2u"),
+        ):
+            completer = composer.CompletionEngine(Path.cwd(), Path.cwd())
+            result = composer.read_composer_message("\n> ", completer, [])
+
+        self.assertEqual(result, "a\nb")
+        rendered = output.getvalue()
+        self.assertNotIn("\r\x1b[J\n", rendered)
+        self.assertIn("> a\r\n\x1b[2m  \x1b[0mb", rendered)
+
     def test_completion_engine_and_composer_state(self) -> None:
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             root = Path(d)
@@ -261,7 +288,7 @@ class TestComposer(unittest.TestCase):
             self.assertEqual(st.handle_ctrl_c(), "cleared_completions")
             self.assertEqual(st.handle_ctrl_c(), "cleared_draft")
             self.assertEqual(st.buffer, "")
-            self.assertEqual(st.handle_ctrl_c(), "noop")
+            self.assertEqual(st.handle_ctrl_c(), "exit")
 
             _, collapsed, lines, _ = composer._collapse_paste("a\nb\nc\nd\ne")
             self.assertTrue(collapsed)

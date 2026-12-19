@@ -113,6 +113,22 @@ class FakeLLM:
 
 
 class TestCli(unittest.TestCase):
+    def test_auto_routes_each_turn_and_model_reports_last_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as workdir, tempfile.TemporaryDirectory() as home:
+            output = io.StringIO()
+            with (
+                patch("nina.agent.runner.read_composer_message", side_effect=["first", "second", "/model", "/exit"]),
+                patch("nina.agent.runner.models.choose_model", side_effect=["first-model", "second-model"]),
+                patch("nina.core.__main__.llm_from_env", return_value=FakeLLM()) as factory,
+                redirect_stdout(output),
+            ):
+                rc = main(["--model", "auto", "--workdir", workdir, "--home", home])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual([call.args[0] for call in factory.call_args_list], ["first-model", "second-model"])
+        self.assertIn("model: auto", output.getvalue())
+        self.assertIn("last selected: second-model", output.getvalue())
+
     def test_prompt_mode_prints_answer_and_exits_zero(self) -> None:
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             buf = io.StringIO()
@@ -128,6 +144,10 @@ class TestCli(unittest.TestCase):
                 main(["-p", "ping", "--workdir", d, "--home", home, "--json"])
             kinds = [json.loads(l)["kind"] for l in buf.getvalue().splitlines() if l.strip()]
             self.assertIn("turn_end", kinds)
+            events = (Path(home) / "sessions" / "events" / "main.jsonl").read_text().splitlines()
+            usage = next(row for line in events if (row := json.loads(line))["event"] == "model_usage")
+            self.assertEqual(usage["total_tokens"], 7)
+            self.assertNotIn("prompt_tokens", usage)
 
     def test_missing_key_is_a_clear_error_not_a_traceback(self) -> None:
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:

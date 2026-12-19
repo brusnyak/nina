@@ -284,7 +284,7 @@ class ComposerState:
         self.cursor = offset + min(self.preferred_col, len(lines[target_row]))
 
     def handle_ctrl_c(self) -> str:
-        """Clear active completion menu or current draft buffer without exiting REPL."""
+        """Dismiss completion, clear a draft, or exit at an empty prompt."""
         if self.completions:
             self.completions = []
             return "cleared_completions"
@@ -293,7 +293,7 @@ class ComposerState:
             self.cursor = 0
             self.history_idx = -1
             return "cleared_draft"
-        return "noop"
+        return "exit"
 
     def complete(self, engine: CompletionEngine) -> list[str]:
         new_buf, new_cur, cands = engine.complete(self.buffer, self.cursor)
@@ -365,13 +365,14 @@ def read_composer_message(
     fd = sys.stdin.fileno()
     old_attrs = termios.tcgetattr(fd)
     state = ComposerState(history=history)
+    prompt_prefix, _, label = prompt_label.rpartition("\n")
+    plain_label = re.sub(r"\x1b\[[0-9;]*m", "", label)
+    cont_label = " " * _display_width(plain_label)
     last_cursor_row = 1
     last_total_rows = 1
 
     def render() -> None:
         nonlocal last_cursor_row, last_total_rows
-        plain_label = re.sub(r"\x1b\[[0-9;]*m", "", prompt_label).split("\n")[-1]
-        cont_label = " " * _display_width(plain_label)
         cols = max(20, os.get_terminal_size().columns or 80)
         lines = state.buffer.split("\n")
         if last_cursor_row > 1:
@@ -379,14 +380,15 @@ def read_composer_message(
         sys.stdout.write("\r\x1b[J")
         out_parts: list[str] = []
         for idx, ln in enumerate(lines):
-            prefix = prompt_label if idx == 0 else f"\033[2m{cont_label}\033[0m"
+            prefix = label if idx == 0 else f"\033[2m{cont_label}\033[0m"
             out_parts.append(f"{prefix}{ln}")
         if state.completions:
             hint = "  " + "  ".join(state.completions[:8])
             if len(state.completions) > 8:
                 hint += f"  (+{len(state.completions) - 8} more)"
             out_parts.append(f"\033[2m{hint[:cols - 1]}\033[0m")
-        rendered = "\n".join(out_parts)
+        # Raw mode disables the terminal's LF-to-CRLF conversion.
+        rendered = "\r\n".join(out_parts)
         sys.stdout.write(rendered)
 
         pre_lines = state.buffer[: state.cursor].split("\n")
@@ -417,6 +419,8 @@ def read_composer_message(
     try:
         # Enable bracketed paste and xterm modifyOtherKeys / CSI-u hints where supported.
         sys.stdout.write("\x1b[?2004h\x1b[>4;2m")
+        if "\n" in prompt_label:
+            sys.stdout.write(prompt_prefix + "\n")
         sys.stdout.flush()
         tty.setraw(fd)
         render()
@@ -426,15 +430,10 @@ def read_composer_message(
                 raise EOFError
             ch = ch_b.decode("utf-8", errors="replace")
             if ch == "\x03":  # Ctrl+C
-                action = state.handle_ctrl_c()
-                if action == "noop":
-                    down = max(0, last_total_rows - last_cursor_row)
-                    if down > 0:
-                        sys.stdout.write(f"\x1b[{down}B")
-                    sys.stdout.write("\r\n\033[2m(draft empty — use /exit or Ctrl+D to quit)\033[0m\r\n")
+                if state.handle_ctrl_c() == "exit":
+                    sys.stdout.write("\r\n")
                     sys.stdout.flush()
-                    last_cursor_row = 1
-                    last_total_rows = 1
+                    raise EOFError
                 render()
                 continue
             if ch == "\x04":  # Ctrl+D

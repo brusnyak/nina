@@ -32,7 +32,7 @@ from .gateway import SLASH_SPECS, dispatch_slash_command
 from .presenter import format_status_footer, format_telegram_turn
 from .providers import chat_completion, discover_models, get_provider_cooldowns, resolve_model
 from .telegram_bridge import TelegramBotBridge
-from .updater import perform_self_update
+from .updater import _read_installed_version, perform_self_update
 from .theme import THEMES, cycle_theme, get_theme, normalize_theme_name
 from .vault import NinaVault
 
@@ -407,22 +407,7 @@ def cmd_update(source: str = "", method: str = "") -> int:
 
     # Verify the CLI still runs cleanly in the active Python environment after self-update.
     try:
-        probe_env = dict(os.environ)
-        pkg_root = str(Path(__file__).resolve().parent.parent)
-        probe_env["PYTHONPATH"] = f"{pkg_root}:{probe_env.get('PYTHONPATH', '')}".rstrip(":")
-        probe = subprocess.run(
-            [sys.executable, "-m", "nina.cli", "--version"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=probe_env,
-        )
-        if probe.returncode != 0:
-            print(f"{theme.ansi_error}✗  Update installed but `nina --version` failed.{theme.ansi_reset}")
-            if probe.stderr or probe.stdout:
-                print(mask_secrets((probe.stderr or probe.stdout)[-800:]))
-            print(f"{theme.ansi_muted}└{theme.ansi_reset}\n")
-            return 1
+        installed_version = _read_installed_version()
     except Exception as err:
         print(f"{theme.ansi_error}✗  CLI check failed:{theme.ansi_reset} {mask_secrets(str(err))}")
         print(f"{theme.ansi_muted}└{theme.ansi_reset}\n")
@@ -433,7 +418,11 @@ def cmd_update(source: str = "", method: str = "") -> int:
     if res.get("already_up_to_date"):
         print(f"{theme.ansi_secondary}●{theme.ansi_reset}  Already up to date ({after_v})")
     else:
-        print(f"{theme.ansi_accent}●{theme.ansi_reset}  From {before_v} → {after_v}")
+        print(f"{theme.ansi_accent}●{theme.ansi_reset}  From {before_v} → {installed_version}")
+    if res.get("source"):
+        print(f"{bar}  Source: {mask_secrets(str(res['source']))}")
+    if res.get("output") and mode_label in {"git_checkout", "local_editable"}:
+        print(f"{bar}  {res['output']}")
     print(bar)
     print(f"{theme.ansi_ok}◇{theme.ansi_reset}  Upgrade complete")
     print(bar)

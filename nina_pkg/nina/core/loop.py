@@ -111,6 +111,19 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
     def emit(kind: str, **data: Any) -> None:
         ctx.emit(Event(kind, data))
         if kind in LOGGED_EVENTS: session.log_event(kind, **{k: _brief(v) for k, v in data.items() if k != "text"})
+    def account_usage(reply: Any, phase: str) -> None:
+        nonlocal tokens
+        usage = reply.usage or {}
+        consumed = _tok(reply)
+        tokens += consumed
+        counts = {
+            key: usage[key] for key in ("prompt_tokens", "completion_tokens")
+            if isinstance(usage.get(key), int)
+        }
+        session.log_event(
+            "model_usage", phase=phase, model=getattr(llm, "model", ""),
+            total_tokens=consumed, estimated=not bool(usage.get("total_tokens")), **counts,
+        )
     def inject(text: str) -> None:
         m = {"role": "user", "content": text}; msgs.append(m); session.append(m)
     def read_steer() -> None:
@@ -127,7 +140,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
         head = msgs[:-8]
         try:
             reply = llm.chat([{"role": "system", "content": build_summary_prompt(head)}] + compact(head, 6000), None)
-            tokens += _tok(reply)
+            account_usage(reply, "compaction")
             summary = (reply.text or "").strip()
         except LLMError:
             summary = ""
@@ -154,7 +167,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
             if tokens >= hard_tokens: raise LLMError("hard token ceiling reached")
             read_steer()
             reply = llm.chat([{"role": "system", "content": WRAP_SYSTEM}] + compact(msgs, 6000), None)
-            tokens += _tok(reply); msgs.append(reply.raw); session.append(reply.raw); text = trim_repeats(reply.text)
+            account_usage(reply, "wrap_up"); msgs.append(reply.raw); session.append(reply.raw); text = trim_repeats(reply.text)
         except LLMError: text = ""
         if not text:
             used = [m.get("tool_calls") for m in msgs if m.get("role") == "assistant" and m.get("tool_calls")]
@@ -168,7 +181,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
             check_cancel(); read_steer(); maybe_compact()
             names = ", ".join(d["function"]["name"] for d in registry.declarations(ctx.loaded))
             pr = llm.chat([{"role": "system", "content": f"{PLAN_ASK}\nTools: {names}"}] + compact(msgs, prof.compact_budget), None)
-            tokens += _tok(pr); kind, plan_text = parse_plan(pr.text)
+            account_usage(pr, "plan"); kind, plan_text = parse_plan(pr.text)
             if plan_text: emit("plan", plan_kind=kind, text=plan_text)
         except LLMError: pass
     b_steps, b_toks = KINDS[kind]
@@ -208,7 +221,7 @@ def run_turn(prompt: str, *, llm: Any, registry: Registry, session: Session, ctx
         except LLMError as err:
             emit("turn_end", stop="error", error=redact(str(err))[:300])
             return Turn(f"Model call failed: {err}", step, tokens, "error", verified, edited, "edited existing test without request" if untrusted_tests else "")
-        tokens += _tok(reply)
+        account_usage(reply, "turn")
         if reply.reasoning: emit("reasoning", text=reply.reasoning)
         if (clean := trim_repeats(reply.text)) != reply.text: reply.text, reply.raw = clean, {**reply.raw, "content": clean}
         msgs.append(reply.raw); session.append(reply.raw)

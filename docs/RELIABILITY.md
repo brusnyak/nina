@@ -1,35 +1,61 @@
 # Nina reliability: current truth, operating model, and the bar
 
-Updated 2026-12-19 (after gen4 merge). Read this instead of the older handoffs
+Updated 2026-12-19 after the Orca CLI check. Read this instead of the older handoffs
 (`docs/archive/handoffs/`, `docs/HANDOFF-*.md` are history, not current state).
 
-## Current truth (verified this session)
+## Continue here
+
+The installed `nina` command now includes the composer and Ctrl+C fixes.
+To start Nina from a fresh Orca terminal:
+
+```sh
+cd ~/Developer/nina
+nina
+```
+
+Use the CLI for supervised work. The Orca screen confirmed live inference and
+correct Shift+Enter alignment after the raw-mode redraw fix. The terminal prints
+the answer after the turn and shows a short reasoning preview. The transport
+already emits text deltas, but the terminal renderer does not display them.
+CLI presentation and the measured reliability battery are the next lanes.
+
+## Current state
 
 | Thing | State |
 |---|---|
-| `origin/main` | `c4a8354` = Google Studio gen4 (`46aa212`, `6f173ee`) + intake fix + bridge-test fix + `core/todo.py` + `core/permissions.py` + merged research docs. **458 tests pass.** |
-| `~/Developer/nina` checkout | `main` @ `c4a8354`. Crush's legacy-CLI WIP preserved on local branch `agent/crush-legacy-cli-wip-backup` (`1ffe663`, not pushed — obsolete on gen4). Untracked `bench/results/` left alone. |
-| Installed `nina` (pipx) | gen4, reinstalled from this checkout. Live smoke on NIM_2: edit task fixed + `verified`, independently re-checked with pytest. |
-| Default model | `nvidia/nemotron-3.5-super-vl-120b-a12b` (owner config); `--model auto` routes per measured stats. |
+| `origin/main` | `94cda06` per `git ls-remote`. Streaming and permission test patches landed, along with the earlier streaming, todo and compaction wiring. |
+| Checkout suite | **496 passed** with `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -q -p no:cacheprovider`. |
+| Installed `nina` (pipx) | Linked to the local checkout. Verified bare `nina update` outside the repo and bare `nina` with model Auto in Orca. Earlier Orca verification confirmed Ctrl+C clears a draft, then exits the empty prompt with code 0. |
+| Model routing | The banner and `/model` show the active mode. Auto resolves each turn by task type. Bare `/model` also shows the last selected model for the session. Use `/model <id>` for an explicit pin and `/model auto` to restore routing. |
+| CPU | Three process snapshots found transient pytest children. After pytest, a Brave renderer (~31%) and WindowServer (~23%) led that sample, with Orca (~0.6%) and J Code (~1.5%). The earlier fan incident was not reproduced. |
 
-### The `nina update` trap (bit us 2026-12-19)
+### Updating Nina
 
-`nina update` uses the **git_checkout method from the current directory's repo**.
-Running it in a stale checkout silently *downgrades* the installed binary to that
-checkout's HEAD (happened: gen4 install replaced by `57aa45a` old-CORE REPL, which
-is why the UI looked old again). Rules:
+The installed launcher is linked to `~/Developer/nina/nina_pkg`. Start a new
+process to pick up local changes. `nina update` follows that source from any
+directory, fast-forwards a clean checkout with an upstream, and reports when
+local changes prevent a pull. `nina --version` shows the checkout revision and
+`+local` when the package tree has changes. A packaged VCS install reports the
+commit recorded by the installer.
 
-- Only run `nina update` inside `~/Developer/nina` on `main` @ current `origin/main`.
-- Or reinstall explicitly: `pipx install --force './nina_pkg[all]'` from this checkout.
-- After any update: `nina --version` + check `…/site-packages/nina/agent/runner.py` exists.
+Select a different local source with `nina update --from /path/to/nina`.
+Select packaged remote main with `NINA_INSTALL_CHANNEL=main nina update`.
+This explicitly switches the launcher to remote main. Local edits become
+available to remote installs once they are committed and published there.
 
-### UI known issues (Google Studio lane, not yet fixed)
+The launcher's provenance comes from its loaded checkout or installer metadata.
+Update verification runs in isolated Python, so the current directory and
+`PYTHONPATH` cannot mask a stale package. The old updater looked for a checkout
+in the caller's working directory, which caused the downgrade to `57aa45a`.
 
-- In Orca panes (piped stdin, not a real tty) the gen4 composer prints
-  `(draft empty — use /exit or Ctrl+D to quit)` under the prompt. In a real
-  terminal the composer (Tab complete, Shift+Enter, bracketed paste) works.
-- Reasoning still renders as 160-char one-liners in the trace; no token streaming
-  yet (see gaps below). These are presentation items — the event seam exists.
+### Terminal UI follow-up
+
+- In the installed launcher, Ctrl+C dismisses an open completion menu, clears a
+  draft, or exits an empty prompt. A separate Orca pane verified draft clearing
+  and exit. The running-turn handler cancels the turn and keeps the session.
+  Restart any running session to load the fix.
+- Review the busy-turn interaction and transcript presentation against the
+  gen4 design. Take an Orca screen reading after each interaction change.
 
 ## Operating model: who decides, who observes
 
@@ -60,8 +86,7 @@ never self-certify; a green gate + my re-run is the evidence standard.
 
 ## The reliability bar (what "trust her" requires)
 
-Unit tests green (458 now) is necessary, not sufficient — the owner is right not
-to feel certain from that. Before daily-driver trust, measure on gen4:
+The daily-driver gate requires measured outcomes in addition to the passing suite.
 
 1. **Bench gate**: `bench/agent_bench.py --repeats 5` on 120b + 30b vs pi —
    criteria in `docs/specs/minimal-core.md` (within 10 pts of pi per scenario,
@@ -77,19 +102,45 @@ tasks in scratch/sandbox dirs, not for unattended work on real projects.
 
 ## Known gaps before the bar is reachable (core lane, ordered)
 
-1. Wire `core/todo.py` + `core/permissions.py` into the loop/prompt/safety
-   (modules exist, tested, unused — `agent/permissions` ask-mode needs the
-   `permission_request` event for the UI lane).
-2. Token-streaming LLM (`core/llm.py` still reads whole responses; SSE decode).
-3. Summarising compaction + model `ctx` in catalog (patterns doc §1/§8) —
-   replaces silent 120-char stubs; largest single reliability lever for long tasks.
-4. Last-step tool-less handover note (patterns doc §9).
-5. Snapshot/rewind via shadow git (owner decision, patterns doc §6).
+The [foundation audit](research/nina-foundation-audit-2026-12-19.md) covers the
+GitHub and sibling-project failures, provider usage evidence, CodeGraph and voice relay.
+
+1. Render live `text_delta` events in the CLI with correct interrupt, tool and
+   final-answer behavior. Provider streaming and plain-JSON fallback already have tests.
+2. Measure long-turn behavior with the wired summarising compaction and catalog context limits.
+3. Last-step tool-less handover note (patterns doc §9).
+4. Snapshot/rewind via shadow git (owner decision, patterns doc §6).
+
+## Proactive reliability milestones
+
+1. Make tool denials actionable. Carry the structured reason into the next
+   decision. After a protected-branch denial, stop the write attempt and request
+   an authorized worktree. The reported model investigation took 28 steps and
+   kept trying writes after the denial. Capture that as a regression case.
+2. Record routing and verification as evidence. Surface requested mode, fallback,
+   selected model and route reason. Bind completion to the acceptance check and
+   the exact revision or artifact. Compare fixed-model runs against another
+   harness on the same fixtures, then evaluate escalation separately.
+3. Exercise an approved goal through interruption and recovery. The existing
+   intake, SQLite proposal and lease queue, and independent verifier provide the
+   pieces. Verify pause, restart, lease expiry, stable action IDs and one
+   completion notification on a real recurring workflow before expanding it.
+4. Give each connector explicit read, draft and execute permissions. Show the
+   approval, evidence and result in one timeline. Add connectors when a workflow
+   needs them.
+
+Comparison references: [Claude Code lifecycle controls](https://code.claude.com/docs/en/features-overview),
+[OpenCode permissions](https://opencode.ai/docs/permissions/),
+[Gemini agent](https://blog.google/intl/en-au/products/explore-get-answers/the-new-gemini-agent-australia/),
+[OpenAI dots](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot),
+and [Meta Muse](https://about.fb.com/news/2026/11/muse-is-rolling-out-to-more-people-around-the-world-muse-does-the-work-you-stay-in-control/).
 
 ## Pending owner decisions
 
 - ~~Register NIM_7 (and NIM_6) in `~/.config/fnox/config.toml`; add lbx J-Code workers for NIM_2/3/4/7~~ — **done 2026-12-19** (keys registered + injection verified; workers `jcode-nim_1..7` in `~/.lbx/workers.json`).
-- Multi-provider JCode workers (Groq/OpenRouter/Google via `lbx-jcode-worker-p`): script delegated; entries to add per provider once a live tiny run passes its gate (Groq free TPM may block JCode's large prompt — see inventory).
+- The multi-provider J Code script landed in ai-context at `b85707c`. Configured
+  worker names observed here are `jcode-google`, `jcode-google3`, and
+  `jcode-openrouter`. Live probe evidence is in the inventory above.
 - Run the full reliability battery (bench repeats + 12 showcase tasks, Nina on
   one key vs Pi on another) now for a baseline, then fix gaps and re-measure —
   recommended — or wire gaps first and measure once.

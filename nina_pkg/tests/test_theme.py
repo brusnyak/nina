@@ -1,6 +1,9 @@
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from nina.config import NinaConfig, load_config, save_config
+from nina.config import NinaConfig, load_config
 from nina.gateway import dispatch_slash_command
 from nina.theme import THEMES, cycle_theme, get_theme, normalize_theme_name
 from nina.vault import NinaVault
@@ -32,6 +35,8 @@ class TestThemeSystem(unittest.TestCase):
         self.assertEqual(cycle_theme("warm"), "night")
 
     def test_theme_slash_command_dispatch(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"NINA_HOME": home}))
         cfg = NinaConfig(theme="night")
         vault = NinaVault()
 
@@ -53,6 +58,7 @@ class TestThemeSystem(unittest.TestCase):
         self.assertTrue(res3.handled)
         self.assertTrue(res3.ok)
         self.assertEqual(res3.data.get("theme"), "warm")
+        self.assertEqual(load_config().theme, "warm")
 
     def test_ansi_tokens_non_empty(self):
         night = get_theme("night")

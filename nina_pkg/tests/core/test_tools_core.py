@@ -41,6 +41,10 @@ class TestCoreTools(Base):
             self.w(f, "x")
         self.assertEqual(self.run_tool("fs_glob", pattern="*.py")["files"], ["a.py", "pkg/b.py"])
         self.assertEqual(self.run_tool("fs_glob", pattern="pkg/*.py")["total"], 1)
+        self.assertEqual(self.run_tool("fs_glob", pattern=f"{self.root}/pkg/*.py")["files"], ["pkg/b.py"])
+        outside = self.run_tool("fs_glob", pattern=str(self.root.parent / "nina-voice" / "**"))
+        self.assertFalse(outside["ok"])
+        self.assertIn("--workdir", outside["error"])
 
     def test_read_cap_has_continue_note(self) -> None:
         self.w("big.txt", "\n".join(f"l{i}" for i in range(1000)))

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +26,11 @@ class ReplState:
     info: Callable[[], dict[str, Any]]
     default_model: str = ""
     approval_mode: str = "auto"
+    last_selected: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def model_mode(self) -> str:
+        return self.model or self.default_model or "auto"
 
 
 @dataclass
@@ -36,7 +41,8 @@ class Result:
 
 def _model(st: ReplState, arg: str) -> Result:
     if not arg:
-        return Result(f"model: {st.model or st.default_model or 'auto'}\nusage: /model <id|auto>   (see /models)")
+        selected = st.last_selected.get(st.session, "none yet")
+        return Result(f"model: {st.model_mode}\nlast selected: {selected}\nusage: /model <id|auto>   (see /models)")
     st.model = arg.split()[0]
     return Result(f"model set to {st.model}")
 

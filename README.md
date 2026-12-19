@@ -25,7 +25,7 @@ provider=nim · model=auto (measured routing) · facts=1 · rules=4 · /help
 | **Verified self-development** | Path-confined reads/patches/writes, allowlisted multi-language commands (`python3`, `pytest`, `git`, `pip`, `node`, `npm`, `npx`, `tsc`, `eslint`, `vite`, `ruff`, `mypy`, `cargo`, `go`, `make`, `gh`, `uv`, `uvx`), auto-detected project checks, syntax regression blocking, interactive REPL `/approve [auto|prompt|plan]`, checkpoint rollback, and `nina approve-merge` human gate (never commits or pushes directly to `main`/`master`). |
 | **Dual proactive daemon & Telegram** | Always-on Expected Value of Information (EVI) watcher sweeps (including `workspace_drift` scanning) with adaptive feedback calibration paired with bounded idle goal cycles; Telegram bot bridge with allowlists (`TELEGRAM_ALLOWED_CHAT_IDS`) and inline action buttons. |
 | **Web Workspace UI** | React + Express server (`server.ts`, port `3000`) backed by `python3 -m nina.bridge`: live SSE core trace drawer, model & approval selectors, Durable Goals & Intake queue, EVI `act`/`mute` feedback controls, Persona Editor, Daily Digest & Runway, and Measured Model Matrix. |
-| **Self-update** | `nina update` upgrades cleanly via npm (`npm install -g nina-agent`), local git checkout, or `pipx` and verifies `nina --version` afterward. |
+| **Self-update** | `nina update` follows the installed source and verifies the active interpreter. Use `--from /path/to/nina` to select a local checkout. |
 
 ## Personality
 
@@ -46,7 +46,7 @@ nina -p "Summarize this repository"  # run one turn and exit
 Upgrade anytime with:
 
 ```bash
-nina update                 # auto-detects npm / git checkout / pipx (or `--method npm`)
+nina update                 # follows the installed source, even from another directory
 ```
 
 > **Releasing via GitHub Actions:** Pushing a semver tag (`git tag v0.4.2 && git push origin v0.4.2`) runs all tests, bundles `nina_pkg` into the npm tarball, publishes to npm (using `NPM_TOKEN` repository secret), creates a GitHub Release, and publishes to PyPI (if `PYPI_API_TOKEN` is set).

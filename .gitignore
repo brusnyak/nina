@@ -11,6 +11,9 @@ coverage/
 agent_workspace/
 data/
 
+# Local code index
+.codegraph/
+
 # Python artifacts & virtual environments
 __pycache__/
 *.py[cod]

@@ -49,7 +49,10 @@ def fs_read(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
     return out
 
 def fs_glob(ctx: ToolCtx, a: dict[str, Any]) -> dict[str, Any]:
-    files, pat = _iter_repo_files(ctx.workdir), str(a.get("pattern") or "").strip()
+    pat = _rel(ctx, str(a.get("pattern") or ""))
+    if Path(pat).is_absolute():
+        return _err(f"Glob is scoped to {ctx.workdir}. To inspect another project, open Nina there with --workdir.")
+    files = _iter_repo_files(ctx.workdir)
     if pat:
         rx = _glob_to_regex(pat) if any(c in pat for c in "*?[") else None
         files = [f for f in files if (rx.match(f) if rx else pat.lower() in f.lower())]
@@ -212,7 +215,7 @@ def core_tools() -> list[Tool]:
         Tool("fs_grep", "Search file contents with regex (max 100 matches).", _obj({"query": S, "path_prefix": S}, ["query"]), fs_grep, "read"),
         Tool("fs_patch", "Replace one exact snippet in a file.", _obj({"path": S, "old": S, "new": S}, ["path", "old", "new"]), fs_patch, "write"),
         Tool("fs_write", "Create or overwrite a file.", _obj({"path": S, "content": S}, ["path", "content"]), fs_write, "write"),
-        Tool("run_command", "Run an allowed command, read-only pipeline, or workspace cd && command.", _obj({"cmd": S, "timeout": I}, ["cmd"]), run_command, "exec"),
+        Tool("run_command", "Run one allowed command with capped output. For GitHub try gh --version, then a gh read command. Use bare commands without redirects or fallback chains; pipes are limited to read-only Unix commands.", _obj({"cmd": S, "timeout": I}, ["cmd"]), run_command, "exec"),
         Tool("run_checks", "Run the project's check command (.nina/checks or test suite).", _obj({"path": S}, []), run_checks, "exec"),
         Tool("todo", "Track multi-step work: send the FULL list every call, each {content, status} with status pending|in_progress|completed|cancelled and exactly one in_progress. Call first on 3+ step tasks; update as items finish.", _obj({"todos": {"type": "array", "items": {"type": "object", "properties": {"content": S, "status": S}, "required": ["content", "status"]}}}, ["todos"]), _todo_run, "read"),
         *web_tools(),

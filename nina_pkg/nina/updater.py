@@ -15,8 +15,10 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.request import url2pathname
 
-from . import __version__, get_repo_root, get_version_info
+from . import __version__, get_repo_root, get_version_info, install_origin as _install_origin
 from .config import NinaConfig, get_nina_home
 
 _META_FILE = "install_meta.json"
@@ -86,17 +88,16 @@ def _discover_local_repo(cfg: NinaConfig) -> Path | None:
     return None
 
 
-def _is_editable_match(repo_root: Path) -> bool:
-    """Return True if the currently imported `nina` module already executes from repo_root."""
-    import nina
+def _is_editable_match(pkg_dir: Path) -> bool:
+    """Check where the installed interpreter loads Nina without PYTHONPATH."""
+    probe = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", "import nina; print(nina.__file__)"],
+        capture_output=True, text=True, timeout=10,
+    )
+    return probe.returncode == 0 and Path(probe.stdout.strip()).resolve().parent == (pkg_dir / "nina").resolve()
 
-    loaded_path = Path(nina.__file__).resolve()
-    expected_prefix = (repo_root / "nina_pkg" / "nina").resolve()
-    return loaded_path.parent == expected_prefix
 
-
-def _install_local_editable(repo_root: Path) -> None:
-    pkg_dir = repo_root / "nina_pkg"
+def _install_local_editable(pkg_dir: Path) -> None:
     spec = f"{pkg_dir}[tui]"
     proc = subprocess.run(
         [sys.executable, "-m", "pip", "install", "--no-deps", "--quiet", "-e", spec],
@@ -118,18 +119,15 @@ def _install_local_editable(repo_root: Path) -> None:
 
 def _read_installed_version(python_exe: str | None = None) -> str:
     py = python_exe or sys.executable
-    try:
-        proc = subprocess.run(
-            [py, "-c", "from nina import get_version_info; print(get_version_info()['display'])"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
-    except Exception:
-        pass
-    return get_version_info()["display"]
+    proc = subprocess.run(
+        [py, "-I", "-B", "-m", "nina.cli", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if proc.returncode or not proc.stdout.startswith("nina "):
+        raise RuntimeError(f"Installed Nina failed its version check: {(proc.stderr or proc.stdout).strip()}")
+    return proc.stdout.strip().removeprefix("nina ")
 
 
 def _remote_git_head(repo_url: str, branch: str = "HEAD") -> str:
@@ -154,6 +152,14 @@ def _remote_git_head(repo_url: str, branch: str = "HEAD") -> str:
     except Exception:
         pass
     return ""
+
+
+def _git_requirement(url: str) -> str:
+    source, _, fragment = url.partition("#")
+    options = dict(parse_qsl(fragment))
+    options.pop("egg", None)
+    options.setdefault("subdirectory", "nina_pkg")
+    return f"nina-agent[tui] @ {source}#{urlencode(options)}"
 
 
 def _npm_global_pkg_dir(npm_bin: str) -> Path | None:
@@ -326,43 +332,32 @@ def perform_self_update(
     before = get_version_info()["display"]
     explicit = (source_override or cfg.update_source or "").strip()
     method = (method_override or "").strip().lower()
+    origin = _install_origin()
+    main_channel = os.environ.get("NINA_INSTALL_CHANNEL") == "main"
+    local_repo = None
+    if not explicit and not main_channel and method in {"", "auto", "git"}:
+        local_repo = get_repo_root()
+        if local_repo is None and "dir_info" in origin:
+            url = urlsplit(origin.get("url") or "")
+            if url.scheme == "file" and url.netloc in {"", "localhost"}:
+                source = Path(url2pathname(url.path))
+                local_repo = source.parent if source.name == "nina_pkg" else source
+        if method == "git" and local_repo is None:
+            local_repo = _discover_local_repo(cfg)
+            if local_repo is None:
+                raise RuntimeError("No Nina checkout found. Pass --from /path/to/nina.")
 
     # 0. Explicit npm method
     if method == "npm":
         return _update_via_npm(before)
 
-    # 1. Explicit local directory override
-    if explicit and Path(explicit).expanduser().exists():
-        cand = Path(explicit).expanduser().resolve()
-        repo = cand.parent if cand.name == "nina_pkg" else cand
-        if (repo / ".git").exists():
-            proc = subprocess.run(
-                ["git", "pull", "--ff-only"],
-                cwd=str(repo),
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"git pull failed in {repo}: {(proc.stderr or proc.stdout).strip()}")
-        pkg_dir = repo / "nina_pkg" if (repo / "nina_pkg" / "nina").is_dir() else repo
-        if not compileall.compile_dir(str(pkg_dir / "nina"), quiet=1):
-            raise RuntimeError("Post-update Python syntax verification failed.")
-        _install_local_editable(repo if (repo / "nina_pkg").is_dir() else pkg_dir.parent)
-        after = _read_installed_version()
-        _save_install_meta({"method": "local_editable", "version": after})
-        return {
-            "ok": True,
-            "mode": "local_editable",
-            "source": str(repo),
-            "before_version": before,
-            "after_version": after,
-            "already_up_to_date": False,
-            "output": "Synced editable install from local repository.",
-        }
+    # Treat explicit local directories and recorded local installs the same way.
+    explicit_local = bool(explicit and Path(explicit).expanduser().is_dir())
+    if explicit_local:
+        local_repo = Path(explicit).expanduser().resolve()
 
     # 2. Explicit zipball or bundle URL
-    if explicit and (explicit.endswith(".zip") or "zipball" in explicit or explicit.endswith(".json")):
+    if explicit and not explicit_local and (explicit.endswith(".zip") or "zipball" in explicit or explicit.endswith(".json")):
         pkg_root = Path(__file__).resolve().parent.parent
         res = sync_from_source(
             NinaConfig(provider=cfg.provider, update_source=explicit, workdir=cfg.workdir),
@@ -380,62 +375,52 @@ def perform_self_update(
             "output": f"Synced {res.get('updated_count', 0)} file(s) from {explicit}.",
         }
 
-    # 3. Auto-detected local git checkout (most common developer / push-then-update path)
-    if not explicit and method in {"", "auto", "git"}:
-        repo = _discover_local_repo(cfg)
-        if repo is not None:
-            git_out = "Already up to date."
-            changed = False
-            has_remote = subprocess.run(
-                ["git", "remote"],
-                cwd=str(repo),
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if has_remote.returncode == 0 and has_remote.stdout.strip():
-                dirty = subprocess.run(
-                    ["git", "status", "--porcelain"],
-                    cwd=str(repo),
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
+    if local_repo is not None:
+        pkg_dir = local_repo / "nina_pkg" if (local_repo / "nina_pkg").is_dir() else local_repo
+        repo = pkg_dir.parent if pkg_dir.name == "nina_pkg" else local_repo
+        if not (pkg_dir / "nina" / "__init__.py").is_file() or not (pkg_dir / "pyproject.toml").is_file():
+            raise RuntimeError(f"Nina's local source is unavailable: {pkg_dir}. Pass --from to select a source.")
+
+        note = "Local source is current."
+        if (repo / ".git").exists():
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", *args], cwd=repo, capture_output=True, text=True, timeout=30,
                 )
-                if dirty.returncode == 0 and dirty.stdout.strip():
-                    git_out = "Local working tree has uncommitted changes; refreshed editable link."
-                else:
-                    pull = subprocess.run(
-                        ["git", "pull", "--ff-only"],
-                        cwd=str(repo),
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    if pull.returncode != 0:
-                        raise RuntimeError(f"git pull failed in {repo}: {(pull.stderr or pull.stdout).strip()}")
-                    git_out = pull.stdout.strip() or "Already up to date."
-                    changed = "Already up to date" not in git_out
+                if proc.returncode:
+                    raise RuntimeError(f"git {args[0]} failed in {repo}: {(proc.stderr or proc.stdout).strip()}")
+                return proc.stdout.strip()
 
-            if not compileall.compile_dir(str(repo / "nina_pkg" / "nina"), quiet=1):
-                raise RuntimeError("Post-pull Python syntax verification failed.")
+            old_head = git("rev-parse", "HEAD")
+            if git("status", "--porcelain"):
+                note = "Using local working changes. Skipped pulling because the checkout is dirty."
+            elif (branch := git("branch", "--show-current")) and git(
+                "for-each-ref", "--format=%(upstream:short)", f"refs/heads/{branch}"
+            ):
+                git("pull", "--ff-only")
+            changed = old_head != git("rev-parse", "HEAD")
+        else:
+            changed = False
 
-            relinked = False
-            if not _is_editable_match(repo):
-                _install_local_editable(repo)
-                relinked = True
-
-            after = _read_installed_version()
-            _save_install_meta({"method": "git_checkout", "version": after})
-            note = f"{git_out} (relinked active venv to {repo / 'nina_pkg'})" if relinked else git_out
-            return {
-                "ok": True,
-                "mode": "git_checkout",
-                "source": str(repo),
-                "before_version": before,
-                "after_version": after,
-                "already_up_to_date": (not changed and not relinked and before == after),
-                "output": note,
-            }
+        if not compileall.compile_dir(str(pkg_dir / "nina"), quiet=1):
+            raise RuntimeError("Local Python syntax verification failed.")
+        relinked = not _is_editable_match(pkg_dir)
+        if relinked:
+            _install_local_editable(pkg_dir)
+            if not _is_editable_match(pkg_dir):
+                raise RuntimeError(f"Active launcher did not load from {pkg_dir}.")
+        after = _read_installed_version()
+        mode = "local_editable" if explicit_local else "git_checkout"
+        _save_install_meta({"method": mode, "version": after, "source": str(pkg_dir), "commit": ""})
+        return {
+            "ok": True,
+            "mode": mode,
+            "source": str(pkg_dir),
+            "before_version": before,
+            "after_version": after,
+            "already_up_to_date": not changed and not relinked and before == after,
+            "output": note,
+        }
 
     # 4. npm launcher / global npm fallback when not inside a git checkout or pipx venv
     in_pipx = "pipx" in Path(sys.executable).parts
@@ -450,12 +435,18 @@ def perform_self_update(
     pipx_bin = shutil.which("pipx")
     meta = _load_install_meta()
     remote_sha = ""
+    vcs = origin.get("vcs_info") or {}
+    if not explicit and not main_channel and vcs.get("vcs") == "git" and origin.get("url"):
+        revision = vcs.get("requested_revision")
+        git_url = origin["url"] + (f"@{revision}" if revision else "")
+        explicit = f"git+{git_url}#subdirectory={origin.get('subdirectory') or 'nina_pkg'}"
     if explicit:
         spec = explicit if explicit.startswith("git+") or "://" not in explicit else f"git+{explicit}"
-        if "subdirectory=" not in spec and spec.startswith("git+"):
-            spec = f"{spec}#egg=nina-agent[tui]&subdirectory=nina_pkg"
+        is_vcs = spec.startswith("git+")
+        if is_vcs:
+            spec = _git_requirement(spec)
         remote_sha = _remote_git_head(explicit)
-        if remote_sha and meta.get("commit") == remote_sha and meta.get("source") == spec:
+        if remote_sha and str(vcs.get("commit_id") or "").startswith(remote_sha) and meta.get("source") == spec:
             ver_label = f"{__version__} ({remote_sha[:7]})"
             return {
                 "ok": True,
@@ -468,17 +459,16 @@ def perform_self_update(
             }
     else:
         default_repo = os.environ.get("NINA_REPO_URL", "https://github.com/brusnyak/nina.git").strip()
-        spec = (
-            f"git+{default_repo}@main#egg=nina-agent[tui]&subdirectory=nina_pkg"
-            if os.environ.get("NINA_INSTALL_CHANNEL") == "main"
-            else "nina-agent[tui]"
-        )
+        is_vcs = main_channel
+        spec = _git_requirement(f"git+{default_repo}@main") if main_channel else "nina-agent[tui]"
 
     if in_pipx and pipx_bin:
-        cmd = [pipx_bin, "install", "--force", spec] if explicit else [pipx_bin, "upgrade", "nina-agent"]
+        cmd = [pipx_bin, "install", "--force", spec] if explicit or main_channel else [pipx_bin, "upgrade", "nina-agent"]
         mode = "pipx"
     else:
         cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", spec]
+        if is_vcs:
+            cmd[4:4] = ["--force-reinstall"]
         mode = "pip"
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)

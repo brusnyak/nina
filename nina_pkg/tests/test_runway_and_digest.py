@@ -248,6 +248,7 @@ class TestRunwayAndDigest(unittest.TestCase):
 
             pkg_dir = seed / "nina_pkg" / "nina"
             pkg_dir.mkdir(parents=True)
+            (pkg_dir.parent / "pyproject.toml").write_text("[project]\nname = 'nina-agent'\n", encoding="utf-8")
             (pkg_dir / "__init__.py").write_text('__version__ = "0.4.0"\n', encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=str(seed), check=True)
             subprocess.run(["git", "commit", "-m", "initial"], cwd=str(seed), check=True, capture_output=True)
@@ -261,15 +262,22 @@ class TestRunwayAndDigest(unittest.TestCase):
             subprocess.run(["git", "push", "origin", "HEAD"], cwd=str(seed), check=True, capture_output=True)
 
             cfg = NinaConfig(workdir=str(local))
-            with patch("nina.updater._discover_local_repo", return_value=local), patch(
-                "nina.updater._is_editable_match", return_value=True
+            with (
+                patch("nina.updater.get_repo_root", return_value=None),
+                patch("nina.updater._install_origin", return_value={"url": (local / "nina_pkg").as_uri(), "dir_info": {}}),
+                patch("nina.updater._discover_local_repo") as discover,
+                patch("nina.updater._is_editable_match", return_value=True),
+                patch("nina.updater._read_installed_version", return_value="0.4.0"),
+                patch.dict(os.environ, {"NINA_HOME": str(root / "nina-home"), "NINA_INSTALL_CHANNEL": ""}),
             ):
                 res = perform_self_update(cfg)
+            discover.assert_not_called()
             self.assertTrue(res["ok"])
             self.assertEqual(res["mode"], "git_checkout")
             self.assertTrue((local / "nina_pkg" / "nina" / "marker.py").is_file())
+            self.assertTrue((root / "nina-home" / "install_meta.json").is_file())
 
-        with patch(
+        with patch("nina.cli._read_installed_version", return_value=__version__), patch(
             "nina.cli.perform_self_update",
             return_value={
                 "ok": True,
@@ -280,6 +288,31 @@ class TestRunwayAndDigest(unittest.TestCase):
             },
         ):
             self.assertEqual(cmd_update(), 0)
+
+    def test_pipx_main_channel_uses_main_spec_without_discovering_cwd(self) -> None:
+        import subprocess
+        from nina.updater import perform_self_update
+
+        with (
+            patch.dict(os.environ, {"NINA_INSTALL_CHANNEL": "main"}),
+            patch("nina.updater._install_origin", return_value={}),
+            patch("nina.updater.get_repo_root", return_value=None),
+            patch("nina.updater.sys.executable", "/tmp/pipx/venvs/nina-agent/bin/python"),
+            patch("nina.updater.shutil.which", return_value="/usr/bin/pipx"),
+            patch("nina.updater._discover_local_repo", return_value=None) as discover,
+            patch("nina.updater._load_install_meta", return_value={}),
+            patch("nina.updater._save_install_meta"),
+            patch("nina.updater._read_installed_version", return_value="0.4.1"),
+            patch("nina.updater.get_version_info", return_value={"display": "0.4.1"}),
+            patch("nina.updater.subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run,
+        ):
+            perform_self_update(NinaConfig())
+
+        discover.assert_not_called()
+        command = run.call_args.args[0]
+        self.assertEqual(command[:3], ["/usr/bin/pipx", "install", "--force"])
+        self.assertTrue(command[-1].startswith("nina-agent[tui] @ git+"))
+        self.assertIn("@main", command[-1])
 
     def test_embed_text_and_kb_search_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
