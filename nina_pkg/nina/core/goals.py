@@ -5,7 +5,7 @@ All state is persisted in sqlite3 (stdlib only): a ``goals`` table plus a
 argument, so tests are deterministic and the store never depends on the
 system clock.
 
-Statuses: ``open`` | ``leased`` | ``done`` | ``blocked``.
+Statuses: ``proposed`` | ``open`` | ``leased`` | ``done`` | ``blocked``.
 
 ``add`` rejects an empty acceptance and requires non-empty provenance; ``complete``
 requires non-empty evidence (produced by a verifier -- the model itself can never
@@ -23,11 +23,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+import re
 from typing import Any
 
 _GOAL_COLUMNS = (
     "id, title, acceptance, status, priority, provenance, next_action, "
-    "attempts, blocker, due_ts, lease_until, evidence"
+    "attempts, blocker, due_ts, lease_until, evidence, dedupe_key, needs_owner"
 )
 _INSERT_COLUMNS = (
     "title, acceptance, status, priority, provenance, next_action, "
@@ -76,6 +77,10 @@ class GoalStore:
                 );
                 """
             )
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(goals)")}
+            for name, definition in (("dedupe_key", "TEXT"), ("needs_owner", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE goals ADD COLUMN {name} {definition}")
             conn.commit()
 
     def add(self, *, title: str, acceptance: str, provenance: str, priority: int = 0,
@@ -96,6 +101,58 @@ class GoalStore:
             )
             conn.commit()
             return int(cur.lastrowid)
+
+    def propose(self, title: str, acceptance: str, provenance: str,
+                priority: int = 0, dedupe_key: str = "") -> int | None:
+        """Insert an unapproved proposal, deduplicating all non-done work."""
+        if not acceptance.strip() or not provenance.strip() or not dedupe_key.strip():
+            raise ValueError("acceptance, provenance and dedupe_key are required")
+        outbound = bool(re.search(r"\b(send|post|email|deploy|install|buy|push)(?:s|ed|ing)?\b",
+                                  title + " " + acceptance, re.I))
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT id FROM goals WHERE dedupe_key = ? AND status != 'done'",
+                            (dedupe_key,)).fetchone():
+                return None
+            cur = conn.execute(
+                "INSERT INTO goals (title, acceptance, provenance, priority, dedupe_key, needs_owner, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'proposed')",
+                (title, acceptance, provenance, priority, dedupe_key, int(outbound)))
+            conn.commit()
+            return int(cur.lastrowid)
+
+    def proposals(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(
+                f"SELECT {_GOAL_COLUMNS} FROM goals WHERE status = 'proposed' ORDER BY id")]
+
+    def approve(self, goal_id: int, *, yes_outbound: bool = False) -> None:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE goals SET status = 'open' WHERE id = ? AND status = 'proposed' "
+                "AND (needs_owner = 0 OR ?)", (goal_id, int(yes_outbound)))
+            if not cur.rowcount:
+                raise ValueError("proposal missing, already decided, or requires --yes-outbound")
+            conn.commit()
+
+    def reject(self, goal_id: int, reason: str) -> None:
+        if not reason.strip():
+            raise ValueError("reason is required")
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE goals SET status = 'blocked', blocker = ?, lease_until = NULL "
+                "WHERE id = ? AND status = 'proposed'", (reason, goal_id))
+            if not cur.rowcount:
+                raise ValueError("proposal missing or already decided")
+            conn.commit()
+
+    def trim_proposals(self, cap: int = 20) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE goals SET status = 'blocked', blocker = 'stale' WHERE id IN "
+                "(SELECT id FROM goals WHERE status = 'proposed' ORDER BY id DESC LIMIT -1 OFFSET ?)",
+                (cap,))
+            conn.commit()
 
     def get(self, goal_id: int) -> dict[str, Any] | None:
         """Return a goal row by id, or None."""
@@ -176,7 +233,7 @@ class GoalStore:
         """Return a leased or blocked goal to ``open`` (clears lease and cooldown)."""
         with self._conn() as conn:
             cur = conn.execute(
-                "UPDATE goals SET status = 'open', lease_until = NULL, blocker = NULL WHERE id = ?",
+                "UPDATE goals SET status = 'open', lease_until = NULL, blocker = NULL WHERE id = ? AND (status = 'leased' OR (status = 'blocked' AND lease_until IS NOT NULL))",
                 (goal_id,),
             )
             conn.commit()

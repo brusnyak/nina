@@ -805,10 +805,12 @@ def _core_argv(args: argparse.Namespace) -> list[str]:
         out.append("--json")
     if getattr(args, "list_models", False):
         out.append("--list-models")
-    for flag in ("goals", "idle_once"):
+    for flag in ("goals", "idle_once", "proposals", "yes_outbound"):
         if getattr(args, flag, False):
             out.append("--" + flag.replace("_", "-"))
-    for flag in ("goal_add", "acceptance", "provenance"):
+    for flag in ("goal_add", "acceptance", "provenance", "approve", "reject", "reason"):
+        if flag == "approve" and getattr(args, flag, "") in {"auto", "prompt", "plan"}:
+            continue
         if getattr(args, flag, None):
             out += ["--" + flag.replace("_", "-"), str(getattr(args, flag))]
     if getattr(args, "daily_tokens", None):
@@ -828,7 +830,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-p", "--prompt", help="Run a single prompt non-interactively and exit")
     parser.add_argument("--workdir", help="Override working directory for file & check tools")
     parser.add_argument("--session", default="cli_main", help="Session ID for conversation memory")
-    parser.add_argument("--approve", choices=["auto", "prompt", "plan"], default="", help="Override tool approval mode (auto, prompt, or read-only plan)")
+    parser.add_argument("--approve", default="", help="Override tool approval mode (auto, prompt, or read-only plan)")
     parser.add_argument("--repl", action="store_true", help="Inline REPL (default; kept for compatibility)")
     parser.add_argument("--tui", action="store_true", help="Opt in to the legacy full-screen TUI")
     parser.add_argument("--legacy", action="store_true", help="Opt in to the retired legacy kernel for turns")
@@ -837,6 +839,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=None, help="Model id, or 'auto' (core runtime)")
     parser.add_argument("--max-steps", type=int, default=40, help="Max steps per core turn (default 40)")
     parser.add_argument("--list-models", action="store_true", help="Print core model catalog and measured stats")
+    parser.add_argument("--proposals", action="store_true")
+    parser.add_argument("--reject", type=int)
+    parser.add_argument("--reason", default="")
+    parser.add_argument("--yes-outbound", action="store_true")
     parser.add_argument("--goals", action="store_true", help="List durable goals (core runtime)")
     parser.add_argument("--goal-add", metavar="TITLE", help="Add a durable goal; needs --acceptance and --provenance")
     parser.add_argument("--acceptance", default="", help="How the goal is proven done; 'cmd: <command>' is checked by the supervisor")
@@ -915,7 +921,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.workdir:
         os.environ["NINA_WORKDIR"] = str(Path(args.workdir).expanduser().resolve())
-    if getattr(args, "approve", ""):
+    if getattr(args, "approve", "") in {"auto", "prompt", "plan"}:
         os.environ["NINA_APPROVAL_MODE"] = str(args.approve)
 
     try:
