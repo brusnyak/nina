@@ -37,6 +37,8 @@ def from_overseer(findings_path: str | Path, since: float = 0) -> list[dict]:
                          else datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp())
                 if stamp < since:
                     continue
+            if "/bench-" in row["session"] or row["check"] == "benchmark":
+                continue  # benchmark runs are measurements, not work to do
             key = json.dumps([row["check"], row["session"]])
             if key in seen:
                 continue

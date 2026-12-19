@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import sys
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -151,3 +152,18 @@ def test_idle_cli_calls_intake_before_lease(tmp_path, monkeypatch):
     assert rc == 0 and 'idle' in out
     assert calls == [tmp_path]
     assert len(GoalStore(tmp_path / 'goals.db').proposals()) == 1
+
+
+class TestBenchNoise:
+    def test_benchmark_sessions_are_not_proposed(self):
+        import tempfile
+        from nina.core.intake import from_overseer
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "f.jsonl"
+            base = dict(severity="high", what="w", should="s", evidence="e")
+            p.write_text("\n".join(json.dumps(r) for r in [
+                dict(base, check="success-without-check", session="/x/sessions/bench-1.jsonl"),
+                dict(base, check="benchmark", session="/x/results/h.jsonl"),
+                dict(base, check="stopped", session="/x/sessions/main.jsonl")]))
+            got = from_overseer(p)
+        assert [g["dedupe_key"] for g in got] == ["overseer:" + json.dumps(["stopped", "/x/sessions/main.jsonl"])]
